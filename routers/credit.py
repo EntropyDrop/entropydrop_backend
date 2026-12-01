@@ -1,5 +1,6 @@
 """Credit purchase / top-up endpoints."""
 from credit_balance import lock_balance
+from credit_payments import PAYPAL_CREDIT_SOURCE, PAYPAL_ORDER_ID, verified_credit_order
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
@@ -102,7 +103,7 @@ def capture_credits(
 ):
     """Capture a PayPal order and award credits."""
     paypal_order_id = req.paypal_order_id.strip()
-    if not paypal_order_id or len(paypal_order_id) > 100 or not paypal_order_id.isascii():
+    if not PAYPAL_ORDER_ID.fullmatch(paypal_order_id):
         raise HTTPException(status_code=400, detail="Invalid PayPal order ID")
 
     # Fetch the PayPal order to verify it and extract metadata
@@ -150,7 +151,8 @@ def capture_credits(
     if paypal_order.get("status") == "COMPLETED":
         capture_completed = True
     else:
-        captures = unit.get("payments", {}).get("captures", [])
+        captured_units = paypal_order.get("purchase_units") or [{}]
+        captures = (captured_units[0].get("payments") or {}).get("captures") or []
         if captures and captures[0].get("status") == "COMPLETED":
             capture_completed = True
 
@@ -164,7 +166,7 @@ def capture_credits(
         .filter(
             models.CreditLog.user_id == current_user.id,
             models.CreditLog.action == "purchase",
-            models.CreditLog.source == f"PayPal: {paypal_order_id}",
+            models.CreditLog.source == f"{PAYPAL_CREDIT_SOURCE}{paypal_order_id}",
         )
         .first()
     )
@@ -183,9 +185,13 @@ def capture_credits(
         user_id=current_user.id,
         amount=credits_to_award,
         action="purchase",
-        source=f"PayPal: {paypal_order_id}",
+        source=f"{PAYPAL_CREDIT_SOURCE}{paypal_order_id}",
     )
     db.add(log)
+    db.flush()
+    payment = verified_credit_order(paypal_order, log)
+    if payment:
+        db.add(payment)
     db.commit()
     db.refresh(current_user)
 

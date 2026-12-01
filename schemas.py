@@ -243,6 +243,7 @@ class OrderResponse(OrderBase):
     items: List[OrderItemResponse] = []
     address: Optional[ShippingAddressResponse] = None
     paypal_order_id: Optional[str] = None
+    paypal_capture_id: Optional[str] = None
     goods_status: Optional[str] = None
     figure_review_status: Optional[str] = None
     figure_review_reason: Optional[str] = None
@@ -262,8 +263,19 @@ class SubscriptionCreateRequest(BaseModel):
     tier: str
     return_url: str
 
+class CreditPurchaseOrder(BaseModel):
+    id: str
+    order_type: Literal["credits"] = "credits"
+    status: str
+    credits: int
+    created_at: datetime
+    paid_at: Optional[datetime] = None
+    total_price: Optional[float] = None
+    paypal_order_id: str
+    paypal_capture_id: Optional[str] = None
+
 class PaginatedOrders(BaseModel):
-    items: List[OrderResponse]
+    items: List[OrderResponse | CreditPurchaseOrder]
     total: int
     page: int
     page_size: int

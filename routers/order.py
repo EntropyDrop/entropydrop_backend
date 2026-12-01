@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import literal
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from decimal import Decimal, InvalidOperation
@@ -22,6 +23,9 @@ from payment_utils import (
 )
 import backend_utils
 import generation_priority
+from credit_payments import (
+    CREDIT_ORDER_PREFIX, PAYPAL_ORDER_ID, credit_purchase_logs, credit_purchase_order, verified_credit_order,
+)
 from order_stickers import sticker_snapshot
 from paypal_shipping import paypal_address_snapshot
 from shipping_address_rules import ADDRESS_FIELDS, ShippingAddressError, normalize_address, paypal_shipping_address, validate_address
@@ -367,18 +371,35 @@ router = APIRouter(prefix="/api/orders", tags=["order"])
 def get_orders(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
+    include_credit_purchases: bool = False,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
-    """Get all orders for current user"""
-    query = db.query(models.Order).filter(
-        models.Order.user_id == current_user.id
-    ).order_by(models.Order.created_at.desc())
-    
-    total = query.count()
-    orders = query.offset((page - 1) * page_size).limit(page_size).all()
-    
-    return backend_utils.paginate_response([order_response(db, o) for o in orders], total, page, page_size)
+    """Get the current user's orders, optionally including cash credit purchases."""
+    order = models.Order
+    orders = db.query(order).filter(order.user_id == current_user.id)
+    cash_orders = orders.filter(order.order_type.is_distinct_from("credits"))
+    offset = (page - 1) * page_size
+    if not include_credit_purchases:
+        rows = cash_orders.order_by(order.created_at.desc(), order.id.desc()).offset(offset).limit(page_size)
+        return backend_utils.paginate_response([order_response(db, row) for row in rows], cash_orders.count(), page, page_size)
+
+    log = models.CreditLog
+    purchases = credit_purchase_logs(db, current_user.id)
+    entries = cash_orders.with_entities(order.id.label("id"), order.created_at.label("created_at"), literal(False).label("is_credit")).union_all(
+        purchases.with_entities(log.id, log.created_at, literal(True))
+    ).subquery()
+    rows = db.query(entries).order_by(entries.c.created_at.desc(), entries.c.id.desc(), entries.c.is_credit).offset(offset).limit(page_size).all()
+    order_ids = [row.id for row in rows if not row.is_credit]
+    credit_ids = [row.id for row in rows if row.is_credit]
+    order_rows = {row.id: row for row in cash_orders.filter(order.id.in_(order_ids))} if order_ids else {}
+    credit_rows = {row.id: row for row in purchases.filter(log.id.in_(credit_ids))} if credit_ids else {}
+    payments = {row.id: row for row in orders.filter(order.order_type == "credits", order.id.in_(credit_ids))} if credit_ids else {}
+    items = [
+        credit_purchase_order(credit_rows[row.id], payments.get(row.id)) if row.is_credit else order_response(db, order_rows[row.id])
+        for row in rows if row.id in (credit_rows if row.is_credit else order_rows)
+    ]
+    return backend_utils.paginate_response(items, cash_orders.count() + purchases.count(), page, page_size)
 
 @router.get("/model-stock", response_model=list[schemas.ModelStockResponse])
 def get_model_stock(order_type: Optional[str] = None, db: Session = Depends(get_db)):
@@ -423,6 +444,7 @@ def create_order(
     
     order_count = db.query(models.Order).filter(
         models.Order.user_id == current_user.id,
+        models.Order.order_type.is_distinct_from("credits"),
         models.Order.created_at >= today_start
     ).count()
     
@@ -654,17 +676,54 @@ def update_creator_code(id: str, req: CreatorCodeUpdate, db: Session = Depends(g
     raise HTTPException(409, "creator_code_locked")
 
 
-@router.get("/{id}", response_model=schemas.OrderResponse)
+@router.get("/{id}", response_model=schemas.OrderResponse | schemas.CreditPurchaseOrder)
 def get_order(
     id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
     """Get order details"""
+    if id.startswith(CREDIT_ORDER_PREFIX):
+        purchase, payment = _credit_purchase(db, current_user.id, id)
+        return credit_purchase_order(purchase, payment)
     order = lock_order(db, id, current_user.id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     return order_response(db, order)
+
+
+def _credit_purchase(db, user_id, order_id):
+    if not order_id.startswith(CREDIT_ORDER_PREFIX):
+        raise HTTPException(status_code=404, detail="Order not found")
+    purchase = credit_purchase_logs(db, user_id).filter_by(id=order_id.removeprefix(CREDIT_ORDER_PREFIX)).first()
+    if not purchase:
+        raise HTTPException(status_code=404, detail="Order not found")
+    payment = db.query(models.Order).filter_by(id=purchase.id, user_id=user_id, order_type="credits").first()
+    return purchase, payment
+
+
+@router.get("/{id}/credit-payment", response_model=schemas.CreditPurchaseOrder)
+@limiter.limit("20/minute; 150/hour", key_func=get_authenticated_or_remote_address, override_defaults=False)
+def get_credit_payment(
+    request: Request,
+    id: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """Read a historical credit capture when its cash amount was never stored."""
+    purchase, payment = _credit_purchase(db, current_user.id, id)
+    if not payment:
+        paypal_order_id = credit_purchase_order(purchase).paypal_order_id
+        if not PAYPAL_ORDER_ID.fullmatch(paypal_order_id):
+            raise HTTPException(status_code=409, detail="Payment details are unavailable")
+        try:
+            payload = get_paypal_order_api(paypal_order_id)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Unable to retrieve payment details")
+        payment = verified_credit_order(payload, purchase)
+        if not payment:
+            raise HTTPException(status_code=409, detail="Payment details could not be verified")
+    return credit_purchase_order(purchase, payment)
 
 @router.put("/{id}/cancel", response_model=schemas.OrderResponse)
 def cancel_order(
