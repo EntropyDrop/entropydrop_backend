@@ -1760,7 +1760,7 @@ def test_get_discovery_random(client, db):
 
     response = client.get("/skin/api/discovery")
     assert response.status_code == 200
-    assert response.headers["cache-control"] == "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
+    assert response.headers["cache-control"] == "no-store"
     assert response.headers["content-encoding"] == "gzip"
     data = response.json()
     assert len(data) >= 3

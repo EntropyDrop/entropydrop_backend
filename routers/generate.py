@@ -1238,7 +1238,7 @@ async def get_history(
             "creator": {
                 "id": log.user_id,
                 "username": current_user.username,
-                "avatar_url": current_user.picture,
+                "avatar_url": current_user.public_picture,
                 "skin_url": current_user.skin_url
             },
             "timestamp": log.created_at.replace(tzinfo=None).isoformat() + "Z",
@@ -1324,22 +1324,19 @@ def update_discovery_cache():
         )
         all_ids = [row[0] for row in eligible_ids_query.all()]
         
-        logs_with_users = []
+        logs = []
         if all_ids:
             # 2. Randomly pick up to 180 IDs in Python
             sample_size = min(180, len(all_ids))
             sampled_ids = random.sample(all_ids, sample_size)
 
             # 3. Batch query details based on selected IDs
-            query = db.query(models.GenerationLog, models.User.username, models.User.id, models.User.picture, models.User.skin_url).join(
-                models.User, models.GenerationLog.user_id == models.User.id, isouter=True
-            ).filter(
+            logs = db.query(models.GenerationLog).filter(
                 models.GenerationLog.id.in_(sampled_ids)
-            )
-            logs_with_users = query.all()
+            ).all()
         
         results = []
-        for log, username, user_id, picture, skin_url in logs_with_users:
+        for log in logs:
             result_url = get_cdn_url(log.result, bucket=settings.AWS_BUCKET_NAME)
                 
             results.append({
@@ -1349,12 +1346,7 @@ def update_discovery_cache():
                 "result": result_url,
                 "is_public": log.is_public,
                 "likes_count": log.likes_count or 0,
-                "creator": {
-                    "id": user_id,
-                    "username": username or "Unknown",
-                    "avatar_url": picture,
-                    "skin_url": skin_url
-                },
+                "creator": {"id": log.user_id},
                 "license": licenses.license_payload(log)
             })
             
@@ -1381,11 +1373,24 @@ async def start_discovery_cache_job():
         await asyncio.sleep(300)
 
 @router.get("/discovery")
-async def get_discovery_logs(response: Response):
-    response.headers["Cache-Control"] = (
-        "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
-    )
-    return get_discovery_cache_items()
+def get_discovery_logs(response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    items = get_discovery_cache_items()
+    creator_ids = {item["creator"]["id"] for item in items} - {None}
+    creators = {
+        user.id: {
+            "id": user.id,
+            "username": user.username or "Unknown",
+            "avatar_url": user.public_picture,
+            "skin_url": user.skin_url,
+        }
+        for user in db.query(models.User).filter(models.User.id.in_(creator_ids)).all()
+    } if creator_ids else {}
+    # Older cache entries may still contain unconfirmed Google account images.
+    return [
+        {**item, "creator": creators.get(item["creator"]["id"], {"id": None, "username": "Unknown"})}
+        for item in items
+    ]
 
 @router.get("/discovery/search")
 @limiter.limit(
@@ -1448,7 +1453,7 @@ async def search_discovery_logs(
         
         user = db.query(models.User).filter(models.User.id == log.user_id).first()
         username = user.username if user else "Unknown"
-        avatar_url = user.picture if user else None
+        avatar_url = user.public_picture if user else None
         skin_url = user.skin_url if user else None
         
         is_liked = False
@@ -1530,7 +1535,7 @@ async def get_log(
         "creator": {
             "id": log.user_id,
             "username": username,
-            "avatar_url": user.picture if user else None,
+            "avatar_url": user.public_picture if user else None,
             "skin_url": user.skin_url if user else None
         },
         "timestamp": log.created_at.replace(tzinfo=None).isoformat() + "Z",

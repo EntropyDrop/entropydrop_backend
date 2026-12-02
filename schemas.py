@@ -1,6 +1,6 @@
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
-from typing import Optional, List, Literal
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
+from typing import Annotated, Optional, List, Literal
 from datetime import datetime
 
 class GoogleAuthRequest(BaseModel):
@@ -9,6 +9,11 @@ class GoogleAuthRequest(BaseModel):
 
 class UpdateUsernameRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=100)
+
+class UpdateProfileRequest(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    avatar_source: Literal["default", "google"]
+    model_config = ConfigDict(extra="forbid")
 
 class UpdateMinecraftSkinRequest(BaseModel):
     skin_url: Optional[str] = Field(None, min_length=1, max_length=500)
@@ -30,6 +35,9 @@ class UserResponse(BaseModel):
     username: Optional[str] = None
     picture: Optional[str] = None
     google_id: Optional[str] = None
+    google_name: Optional[str] = None
+    avatar_source: Literal["default", "google"] = "default"
+    profile_setup_completed: bool = True
     skin_url: Optional[str] = None
     skin_type: Optional[str] = "strong"
     

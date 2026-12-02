@@ -4,7 +4,7 @@ from datetime import timezone
 import uuid
 import random
 import secrets
-from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, Text, JSON, Boolean, Float, Numeric, Index, UniqueConstraint, CheckConstraint, Date, ForeignKey, Uuid, LargeBinary
+from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, Text, JSON, Boolean, Float, Numeric, Index, UniqueConstraint, CheckConstraint, Date, ForeignKey, Uuid, LargeBinary, true
 from database import Base
 
 from ids import generate_base58_id
@@ -15,8 +15,11 @@ class User(Base):
 
     id = Column(String(16), primary_key=True, default=generate_base58_id, index=True)
     email = Column(String(100), unique=True, index=True, nullable=False)
-    username = Column(String(100), nullable=True) # User's name from Google
-    picture = Column(String(500), nullable=True)  # User's profile picture
+    username = Column(String(100), nullable=True)  # Public site nickname
+    picture = Column(String(500), nullable=True)  # Private Google picture
+    google_name = Column(String(100), nullable=True)
+    avatar_source = Column(String(10), nullable=False, default="default", server_default="default")
+    profile_setup_completed = Column(Boolean, nullable=False, default=True, server_default=true())
     google_id = Column(String(100), unique=True, index=True, nullable=True) # Unique Google ID
     skin_url = Column(String(500), nullable=True) # User's current Minecraft skin image URL
     skin_type = Column(String(20), default="strong", nullable=False, server_default="strong") # User's Minecraft skin type: 'strong' (Steve) or 'slim' (Alex)
@@ -36,6 +39,12 @@ class User(Base):
     paypal_subscription_status = Column(String(50), nullable=True) # ACTIVE, CANCELLED, etc
     subscription_cancel_requested_at = Column(DateTime(timezone=True), nullable=True)
     
+    @property
+    def public_picture(self):
+        if self.avatar_source == "google" and not self.skin_url:
+            return self.picture
+        return None
+
     @property
     def is_pro(self):
         if not self.pro_expires_at:

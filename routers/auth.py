@@ -49,68 +49,16 @@ def login_configuration(response: Response):
     return {"google_client_id": settings.GOOGLE_CLIENT_ID}
 
 
-@router.post("/api/auth/google", response_model=schemas.TokenResponse)
-@limiter.limit("10/minute; 100/hour", override_defaults=False)
-def google_login(
-    req: schemas.GoogleAuthRequest,
-    request: Request,
-    response: Response,
-    db: Session = Depends(get_db),
-):
-    _validate_session_request_origin(request)
-    # Verify Google token...
-    id_info = auth.verify_google_token(req.token)
-    email = id_info.get("email")
-    google_id = id_info.get("sub")
-    name = id_info.get("name")
-    picture = id_info.get("picture")
-    email_verified = id_info.get("email_verified")
-    
-    if not email:
-        raise HTTPException(status_code=400, detail="Google token does not contain email")
-
-    if email_verified is not True and str(email_verified).lower() != "true":
-        raise HTTPException(status_code=400, detail="Google email is not verified")
-
-    email = email.strip().lower()
-    if not google_id:
-        raise HTTPException(status_code=400, detail="Google token does not contain subject")
-        
-    user = db.query(models.User).filter(func.lower(models.User.email) == email).first()
-    if not user:
-        user = models.User(email=email, username=name, picture=picture, google_id=google_id, priority_points=0, terms_agreed=False)
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-    else:
-        if user.google_id and user.google_id != google_id:
-            raise HTTPException(status_code=403, detail="Google account does not match this user")
-        user.google_id = google_id
-        user.username = user.username or name
-        user.picture = picture or user.picture
-        db.commit()
-        db.refresh(user)
-        
-    if req.referral_token:
-        from creator_referrals import bind_referral
-        bind_referral(db, user.id, req.referral_token)
-        db.commit()
-    session, raw_session_token = auth.create_auth_session(db, user.id)
-    auth.set_auth_session_cookie(
-        response,
-        raw_session_token,
-        session.expires_at,
-        path=_cookie_path_for_request(request),
-    )
-    access_token = auth.create_access_token(data={"sub": user.id}, session_id=session.id)
-    import backend_utils
-    backend_utils.award_daily_login_credits(db, user)
-    user_res = {
+def _my_profile(user: models.User):
+    return {
         "id": user.id,
         "email": user.email,
         "username": user.username,
         "picture": user.picture,
         "google_id": user.google_id,
+        "google_name": user.google_name,
+        "avatar_source": user.avatar_source,
+        "profile_setup_completed": user.profile_setup_completed,
         "is_pro": user.is_pro,
         "is_admin": user.is_admin,
         "is_creator": user.is_creator,
@@ -127,11 +75,71 @@ def google_login(
         "skin_url": user.skin_url,
         "skin_type": user.skin_type or "strong"
     }
+
+
+@router.post("/api/auth/google", response_model=schemas.TokenResponse)
+@limiter.limit("10/minute; 100/hour", override_defaults=False)
+def google_login(
+    req: schemas.GoogleAuthRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    _validate_session_request_origin(request)
+    # Verify Google token...
+    id_info = auth.verify_google_token(req.token)
+    email = id_info.get("email")
+    google_id = id_info.get("sub")
+    name = (id_info.get("name") or "").strip()[:100] or None
+    picture = id_info.get("picture")
+    email_verified = id_info.get("email_verified")
+    
+    if not email:
+        raise HTTPException(status_code=400, detail="Google token does not contain email")
+
+    if email_verified is not True and str(email_verified).lower() != "true":
+        raise HTTPException(status_code=400, detail="Google email is not verified")
+
+    email = email.strip().lower()
+    if not google_id:
+        raise HTTPException(status_code=400, detail="Google token does not contain subject")
+        
+    user = db.query(models.User).filter(func.lower(models.User.email) == email).first()
+    if not user:
+        user = models.User(
+            email=email, google_name=name, picture=picture, google_id=google_id,
+            priority_points=0, terms_agreed=False, profile_setup_completed=False,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    else:
+        if user.google_id and user.google_id != google_id:
+            raise HTTPException(status_code=403, detail="Google account does not match this user")
+        user.google_id = google_id
+        user.google_name = name or user.google_name
+        user.picture = picture or user.picture
+        db.commit()
+        db.refresh(user)
+        
+    if req.referral_token:
+        from creator_referrals import bind_referral
+        bind_referral(db, user.id, req.referral_token)
+        db.commit()
+    session, raw_session_token = auth.create_auth_session(db, user.id)
+    auth.set_auth_session_cookie(
+        response,
+        raw_session_token,
+        session.expires_at,
+        path=_cookie_path_for_request(request),
+    )
+    access_token = auth.create_access_token(data={"sub": user.id}, session_id=session.id)
+    backend_utils.award_daily_login_credits(db, user)
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "expires_in_seconds": auth.ACCESS_TOKEN_EXPIRE_SECONDS,
-        "user": user_res,
+        "user": _my_profile(user),
     }
 
 
@@ -204,62 +212,21 @@ def get_public_profile(
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
-    return user
+    return schemas.PublicUserProfile(
+        id=user.id, username=user.username, picture=user.public_picture, skin_url=user.skin_url,
+    )
 
 
 @router.get("/api/users/me", response_model=schemas.UserResponse)
 def get_my_profile(db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
-    user_res = {
-        "id": current_user.id,
-        "email": current_user.email,
-        "username": current_user.username,
-        "picture": current_user.picture,
-        "google_id": current_user.google_id,
-        "is_pro": current_user.is_pro,
-        "is_admin": current_user.is_admin,
-        "is_creator": current_user.is_creator,
-        "pro_expires_at": current_user.pro_expires_at,
-        "terms_agreed": current_user.terms_agreed,
-        "text_to_skin_enabled": is_text_to_skin_enabled(),
-        "image_to_skin_enabled": is_image_to_skin_enabled(),
-        "image_edit_to_skin_enabled": is_image_edit_to_skin_enabled(),
-        "payment_enabled": is_payment_enabled(),
-        "pro_level": current_user.pro_level,
-        "credits": current_user.credits,
-        "paypal_subscription_id": current_user.paypal_subscription_id,
-        "paypal_subscription_status": current_user.paypal_subscription_status,
-        "skin_url": current_user.skin_url,
-        "skin_type": current_user.skin_type or "strong"
-    }
-    return user_res
+    return _my_profile(current_user)
+
 
 @router.post("/api/users/agree_terms", response_model=schemas.UserResponse)
 def agree_terms(db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
     current_user.terms_agreed = True
     db.commit()
-    db.refresh(current_user)
-    return {
-        "id": current_user.id,
-        "email": current_user.email,
-        "username": current_user.username,
-        "picture": current_user.picture,
-        "google_id": current_user.google_id,
-        "is_pro": current_user.is_pro,
-        "is_admin": current_user.is_admin,
-        "is_creator": current_user.is_creator,
-        "pro_expires_at": current_user.pro_expires_at,
-        "terms_agreed": current_user.terms_agreed,
-        "text_to_skin_enabled": is_text_to_skin_enabled(),
-        "image_to_skin_enabled": is_image_to_skin_enabled(),
-        "image_edit_to_skin_enabled": is_image_edit_to_skin_enabled(),
-        "payment_enabled": is_payment_enabled(),
-        "pro_level": current_user.pro_level,
-        "credits": current_user.credits,
-        "paypal_subscription_id": current_user.paypal_subscription_id,
-        "paypal_subscription_status": current_user.paypal_subscription_status,
-        "skin_url": current_user.skin_url,
-        "skin_type": current_user.skin_type or "strong"
-    }
+    return _my_profile(current_user)
 
 @router.post("/api/users/me/cancel_subscription")
 @limiter.limit(
@@ -276,6 +243,21 @@ def cancel_subscription(
     return cancel_all(db, current_user.id)
 
 
+@router.post("/api/users/me/profile", response_model=schemas.UserResponse)
+def update_profile(
+    req: schemas.UpdateProfileRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    if req.avatar_source == "google" and not current_user.picture:
+        raise HTTPException(status_code=400, detail={"code": "GOOGLE_AVATAR_UNAVAILABLE"})
+    current_user.username = req.username
+    current_user.avatar_source = req.avatar_source
+    current_user.profile_setup_completed = True
+    db.commit()
+    return _my_profile(current_user)
+
+
 @router.post("/api/users/me/username", response_model=schemas.UserResponse)
 def update_username(
     req: schemas.UpdateUsernameRequest,
@@ -284,29 +266,7 @@ def update_username(
 ):
     current_user.username = req.username
     db.commit()
-    db.refresh(current_user)
-    return {
-        "id": current_user.id,
-        "email": current_user.email,
-        "username": current_user.username,
-        "picture": current_user.picture,
-        "google_id": current_user.google_id,
-        "is_pro": current_user.is_pro,
-        "is_admin": current_user.is_admin,
-        "is_creator": current_user.is_creator,
-        "pro_expires_at": current_user.pro_expires_at,
-        "terms_agreed": current_user.terms_agreed,
-        "text_to_skin_enabled": is_text_to_skin_enabled(),
-        "image_to_skin_enabled": is_image_to_skin_enabled(),
-        "image_edit_to_skin_enabled": is_image_edit_to_skin_enabled(),
-        "payment_enabled": is_payment_enabled(),
-        "pro_level": current_user.pro_level,
-        "credits": current_user.credits,
-        "paypal_subscription_id": current_user.paypal_subscription_id,
-        "paypal_subscription_status": current_user.paypal_subscription_status,
-        "skin_url": current_user.skin_url,
-        "skin_type": current_user.skin_type or "strong"
-    }
+    return _my_profile(current_user)
 
 @router.post("/api/users/me/minecraft_skin", response_model=schemas.UserResponse)
 def update_minecraft_skin(
@@ -358,29 +318,7 @@ def update_minecraft_skin(
     if req.skin_type is not None:
         current_user.skin_type = "slim" if req.skin_type.lower() in ["slim", "alex"] else "strong"
     db.commit()
-    db.refresh(current_user)
-    return {
-        "id": current_user.id,
-        "email": current_user.email,
-        "username": current_user.username,
-        "picture": current_user.picture,
-        "google_id": current_user.google_id,
-        "is_pro": current_user.is_pro,
-        "is_admin": current_user.is_admin,
-        "is_creator": current_user.is_creator,
-        "pro_expires_at": current_user.pro_expires_at,
-        "terms_agreed": current_user.terms_agreed,
-        "text_to_skin_enabled": is_text_to_skin_enabled(),
-        "image_to_skin_enabled": is_image_to_skin_enabled(),
-        "image_edit_to_skin_enabled": is_image_edit_to_skin_enabled(),
-        "payment_enabled": is_payment_enabled(),
-        "pro_level": current_user.pro_level,
-        "credits": current_user.credits,
-        "paypal_subscription_id": current_user.paypal_subscription_id,
-        "paypal_subscription_status": current_user.paypal_subscription_status,
-        "skin_url": current_user.skin_url,
-        "skin_type": current_user.skin_type or "strong"
-    }
+    return _my_profile(current_user)
 
 @router.get("/api/users/me/credits/history")
 def get_my_credit_history(
