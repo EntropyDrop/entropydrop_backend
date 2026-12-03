@@ -11,6 +11,8 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 os.environ.setdefault('SPACE_SERVICE_URL', '')
 # TestClient uses HTTP; do not inherit the developer's HTTPS cookie setting.
 os.environ.setdefault('AUTH_SESSION_COOKIE_SECURE', 'false')
+# Override developer .env CORS_ORIGINS so both entropydrop.com and localhost are allowed in tests.
+os.environ['CORS_ORIGINS'] = ''
 os.environ.setdefault('DATABASE_URL', 'sqlite:///:memory:')
 os.environ.setdefault('JWT_SECRET_KEY', 'test-secret-key-32-bytes-long-for-tests-1234')
 os.environ.setdefault('JWT_ALGORITHM', 'HS256')
@@ -58,6 +60,9 @@ class FakeRedis(MagicMock):
     def expire(self, name, time):
         return True
 
+    def ttl(self, name):
+        return 60 if name in self._store else -2
+
 _fake_redis_instance = FakeRedis()
 redis.Redis.from_url = classmethod(lambda cls, *args, **kwargs: _fake_redis_instance)
 
@@ -93,6 +98,7 @@ def withdrawal_storage(monkeypatch):
 
 @pytest.fixture(scope="function")
 def db():
+    _fake_redis_instance._store.clear()
     # Create tables before each test
     Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()
@@ -102,6 +108,7 @@ def db():
         db.close()
         # Drop tables after each test
         Base.metadata.drop_all(bind=engine)
+        _fake_redis_instance._store.clear()
 
 @pytest.fixture(scope="function")
 def client(db):

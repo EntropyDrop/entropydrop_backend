@@ -65,8 +65,21 @@ def test_retirement_removes_sales_entry_and_preserves_history(client, db, catalo
     item = historical.json()['items'][0]
     assert (item['model_type'], item['price']) == ('Figure10cm', 60)
     assert (item['kit_specifications_snapshot'] is not None) == has_snapshot
-    unavailable = client.post('/api/orders', json={
-        'model_type': 'Figure10cm', 'order_type': 'print', 'shipping_source': 'paypal',
+    address = models.ShippingAddress(
+        id="retire-addr",
+        user_id=catalog["order"].user_id,
+        recipient_name="Test Buyer",
+        country="US",
+        state="WY",
+        city="Sheridan",
+        zip_code="82801",
+        detail_address="30 N Gould St Ste N",
+        phone="+1 307 555 0100",
+    )
+    db.add(address)
+    db.commit()
+    unavailable = client.post("/api/orders", json={
+        "model_type": "Figure10cm", "order_type": "print", "shipping_source": "address_book", "address_id": address.id,
     })
     assert unavailable.status_code == 400
     assert unavailable.json()['detail'] == 'Invalid model type'

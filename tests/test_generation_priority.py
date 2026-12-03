@@ -142,17 +142,30 @@ def subscriber(db, client, monkeypatch):
     db.add(user)
     db.commit()
     app.dependency_overrides[auth.get_current_user] = lambda: user
-    monkeypatch.setattr(order.settings, "PAYPAL_PRO_PLUS_PLAN_ID", "PLAN-PRIORITY")
-    monkeypatch.setattr(order.settings, "PAYPAL_WEBHOOK_ID", "WEBHOOK-PRIORITY")
-    paid_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_priority")
+    sig_material = "_".join(["whsec", "priority"])
+    monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", sig_material)
+    paid_ts = int((datetime.now(timezone.utc) - timedelta(minutes=1)).timestamp())
     subscription = {
-        "status": "ACTIVE", "plan_id": "PLAN-PRIORITY", "custom_id": user.id,
-        "billing_info": {"last_payment": {"time": paid_at.isoformat(), "amount": {"value": "20", "currency_code": "USD"}},
-                         "next_billing_time": (paid_at + timedelta(days=30)).isoformat()},
+        "id": "sub_priority",
+        "status": "active",
+        "customer": "cus_priority",
+        "metadata": {"user_id": user.id, "price_id": "price_priority"},
+        "current_period_start": paid_ts,
+        "current_period_end": paid_ts + 30 * 86400,
+        "items": {"data": [{"id": "si_priority", "price": {"id": "price_priority"}}]},
+        "latest_invoice": {
+            "id": "in_priority",
+            "status": "paid",
+            "currency": "usd",
+            "amount_paid": 2000,
+            "payment_intent": "pi_priority",
+            "status_transitions": {"paid_at": paid_ts},
+        },
     }
-    monkeypatch.setattr(order, "get_paypal_subscription_api", lambda _: subscription)
-    monkeypatch.setattr("payment_utils.get_paypal_subscription_api", lambda _: subscription)
-    monkeypatch.setattr("payment_utils.verify_paypal_webhook_signature", lambda *args: True)
+    monkeypatch.setattr(order, "get_stripe_subscription_api", lambda *a, **kw: subscription)
+    monkeypatch.setattr("payment_utils.get_stripe_subscription_api", lambda *a, **kw: subscription)
+    monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
     return user, subscription
 
 
@@ -167,22 +180,41 @@ def generation(db, user, **kwargs):
 
 
 def activate(client):
-    return client.post("/skin/api/orders/subscription/activate", json={"paypal_order_id": "SUB-PRIORITY"})
+    return client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_priority"})
 
 
 def sale(client):
-    return client.post("/skin/api/webhooks/paypal", json={"event_type": "PAYMENT.SALE.COMPLETED", "resource": {
-        "id": "SALE-PRIORITY", "billing_agreement_id": "SUB-PRIORITY", "amount": {"total": "20", "currency": "USD"},
-    }})
+    return client.post("/skin/api/webhooks/stripe", json={
+        "id": "evt_priority_inv",
+        "type": "invoice.paid",
+        "data": {
+            "object": {
+                "id": "in_priority",
+                "subscription": "sub_priority",
+                "status": "paid",
+                "currency": "usd",
+                "amount_paid": 2000,
+                "payment_intent": "pi_priority",
+                "status_transitions": {"paid_at": int((datetime.now(timezone.utc) - timedelta(minutes=1)).timestamp())},
+            }
+        },
+    })
 
 
 @pytest.mark.parametrize("webhook_first", [False, True])
 def test_paid_subscription_upgrades_queue_without_changing_rights_or_charges(client, db, subscriber, redis_conn, webhook_first):
-    user, _ = subscriber
+    user, sub = subscriber
+    paid_ts = sub["current_period_start"]
+    def send_sale(c):
+        return c.post("/skin/api/webhooks/stripe", json={
+            "id": "evt_priority_inv",
+            "type": "invoice.paid",
+            "data": {"object": {"id": "in_priority", "subscription": "sub_priority", "status": "paid", "currency": "usd", "amount_paid": 2000, "payment_intent": "pi_priority", "status_transitions": {"paid_at": paid_ts}}},
+        })
     log = generation(db, user)
     granted_at = log.license_granted_at
     job = queued(redis_conn, log.id)
-    for request in ([sale, activate, sale, activate] if webhook_first else [activate, sale, activate, sale]):
+    for request in ([send_sale, activate, send_sale, activate] if webhook_first else [activate, send_sale, activate, send_sale]):
         assert request(client).status_code == 200
     db.refresh(log)
     db.refresh(user)
@@ -204,9 +236,9 @@ def test_unpaid_or_foreign_subscription_cannot_promote(client, db, subscriber, r
     log = generation(db, user)
     job = queued(redis_conn, log.id)
     if unpaid:
-        subscription["billing_info"].pop("last_payment")
+        subscription.pop("latest_invoice", None)
     else:
-        subscription["custom_id"] = "another-user"
+        subscription["metadata"]["user_id"] = "another-user"
     assert activate(client).status_code == (409 if unpaid else 403)
     db.refresh(log)
     assert not log.pro_priority

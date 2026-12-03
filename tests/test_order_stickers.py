@@ -70,12 +70,22 @@ def test_private_order_copy_and_sticker_survive_source_withdrawal_and_profile_re
     assert client.delete(address_path).status_code == 200
     # Even after all source records disappear, checkout uses the order's saved
     # recipient/address and production uses its independent files and text.
-    create_payment = Mock(return_value={"id": "PAYPAL-SAVED-SOURCE", "status": "CREATED"})
-    monkeypatch.setattr("routers.order.create_paypal_order_api", create_payment)
-    payment = client.post(f"/api/orders/{data['id']}/create-paypal-order")
+    create_payment = Mock(return_value={"id": "cs_test_saved_source", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_saved_source"})
+    monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create_payment)
+    payment = client.post(f"/api/orders/{data['id']}/create-checkout-session")
     assert payment.status_code == 200, payment.text
-    create_payment.assert_called_once_with(70, data["id"],
-        shipping_name=saved_address["recipient_name"], shipping_address={"country_code": "US", "admin_area_1": "NY", "admin_area_2": "NYC", "address_line_1": "Test address", "postal_code": "10001"})
+    assert sum(li["price_data"]["unit_amount"] for li in create_payment.call_args.kwargs["line_items"]) == 7000
+    assert create_payment.call_args.kwargs["payment_intent_data"]["shipping"] == {
+        "name": saved_address["recipient_name"],
+        "phone": "123456",
+        "address": {
+            "country": "US",
+            "state": "NY",
+            "city": "NYC",
+            "line1": "Test address",
+            "postal_code": "10001",
+        },
+    }
     order = db.query(models.Order).filter_by(id=data["id"]).one()
     order.status = "paid"
     order.figure_review_status = "approved"
@@ -219,3 +229,30 @@ def test_sticker_visibility_stays_unknown_without_a_saved_boolean(client, db, qu
     response = client.get(f"/api/orders/{data['id']}")
     assert response.status_code == 200
     assert response.json()["items"][0]["sticker_snapshot"]["source_is_public"] is None
+
+
+def test_legacy_order_label_hides_unconfirmed_google_publisher_name(client, db, quantity_order):
+    source = db.query(models.GenerationLog).filter_by(id=quantity_order["log_id"]).one()
+    name = "Private former Google name"
+    maker = models.User(id="legacy-maker", username=name, google_id="maker-google-id", email="maker@example.test")
+    db.add(maker)
+    source.user_id = maker.id
+    db.commit()
+    response = client.post("/api/orders", json=quantity_order)
+    assert response.status_code == 200
+    order_id = response.json()["id"]
+    item = db.query(models.OrderItem).filter_by(order_id=order_id).one()
+    item.sticker_snapshot = {key: value for key, value in item.sticker_snapshot.items() if key != "publisher_name_verified"}
+    item.source_snapshot = {key: value for key, value in item.source_snapshot.items() if key != "publisher_name_verified"}
+    maker.profile_setup_completed = False
+    db.commit()
+    buyer = client.get(f"/api/orders/{order_id}")
+    assert buyer.json()["items"][0]["sticker_snapshot"]["publisher_name"] == "Unknown publisher"
+    app.dependency_overrides[auth.get_current_admin] = lambda: db.query(models.User).filter_by(id="1").one()
+    admin = client.get("/api/figure/orders", params={"stage": "all", "order_id": order_id})
+    assert admin.json()["items"][0]["items"][0]["source_snapshot"]["publisher_name"] == "Unknown publisher"
+    maker.profile_setup_completed = True
+    maker.username = "Confirmed publisher"
+    db.commit()
+    assert client.get(f"/api/orders/{order_id}").json()["items"][0]["sticker_snapshot"]["publisher_name"] == "Confirmed publisher"
+    assert item.sticker_snapshot["publisher_name"] == name

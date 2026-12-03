@@ -1,354 +1,362 @@
+"""Stripe REST API v1 client and webhook signature verification."""
+
+import hashlib
+import hmac
+import time
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
 import requests
-import base64
-from config import settings
+from fastapi import HTTPException
 
-PAYPAL_TIMEOUT_SECONDS = 15
-# Marks purchase units created with the website address locked in PayPal.
-PAYPAL_WEBSITE_SHIPPING_REFERENCE = "website-shipping-v2"
-PAYPAL_WALLET_SHIPPING_REFERENCE = "paypal-shipping-v1"
+from config import allowed_web_origins, settings
 
-def get_paypal_access_token():
-    """Get OAuth2 token from PayPal."""
-    auth = f"{settings.PAYPAL_CLIENT_ID}:{settings.PAYPAL_SECRET}"
-    auth_b64 = base64.b64encode(auth.encode("utf-8")).decode("utf-8")
-    
+STRIPE_TIMEOUT_SECONDS = 15
+STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300
+
+
+class StripeNotConfiguredError(RuntimeError):
+    """Raised when Stripe API credentials have not been configured."""
+
+
+def validate_return_url(url: str | None, *, default_path: str = "/credits") -> str:
+    allowed = allowed_web_origins()
+    if not url or not str(url).strip():
+        base_origin = allowed[0] if allowed else "https://entropydrop.com"
+        return f"{base_origin}{default_path}"
+
+    candidate = str(url).strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Invalid return URL")
+
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin not in set(allowed):
+        raise HTTPException(status_code=400, detail="Untrusted return URL origin")
+    return candidate
+
+
+def append_checkout_return_params(
+    base_url: str | None,
+    *,
+    default_path: str = "/credits",
+    include_session_id: bool = True,
+    **extra: str,
+) -> str:
+    validated = validate_return_url(base_url, default_path=default_path)
+    parsed = urlparse(validated)
+    reserved_keys = {"session_id", "checkout_cancelled"} | set(extra.keys())
+    existing_pairs = [
+        (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k not in reserved_keys
+    ]
+    for key, val in extra.items():
+        if val is not None:
+            existing_pairs.append((key, str(val)))
+
+    encoded_query = urlencode(existing_pairs)
+    if include_session_id:
+        session_tpl = "session_id={CHECKOUT_SESSION_ID}"
+        encoded_query = f"{encoded_query}&{session_tpl}" if encoded_query else session_tpl
+
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, encoded_query, parsed.fragment))
+
+
+def _stripe_api_base() -> str:
+    return (settings.STRIPE_API_BASE or "https://api.stripe.com").rstrip("/")
+
+
+def _stripe_headers(idempotency_key: str | None = None) -> dict[str, str]:
+    api_key = settings.STRIPE_SECRET_KEY.strip()
+    if not api_key:
+        raise StripeNotConfiguredError("Stripe API key is not configured")
     headers = {
-        "Authorization": f"Basic {auth_b64}",
-        "Content-Type": "application/x-www-form-urlencoded"
+        "Authorization": f"Bearer {api_key}",
     }
-    data = {"grant_type": "client_credentials"}
-    
-    response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v1/oauth2/token",
-        headers=headers,
-        data=data,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()["access_token"]
-
-def create_paypal_order_api(amount: float, order_id: str, currency_code: str = "USD", return_url: str | None = None, cancel_url: str | None = None, shipping_address: dict | None = None, shipping_name: str | None = None, use_paypal_shipping: bool = False):
-    """Create an order using merchant shipping or the buyer's PayPal address."""
-    if use_paypal_shipping and shipping_address is not None:
-        raise ValueError("Choose exactly one shipping source")
-    if shipping_address is not None:
-        shipping_name = (shipping_name or "").strip()
-        if not shipping_name or len(shipping_name) > 300:
-            raise ValueError("Shipping recipient name must contain 1 to 300 characters")
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    order_payload = {
-        "intent": "CAPTURE",
-        "purchase_units": [
-            {
-                "custom_id": order_id, # Bidirectional binding: associated local order ID
-                "amount": {
-                    "currency_code": currency_code,
-                    "value": f"{amount:.2f}"
-                }
-            }
-        ]
-    }
-    experience_context = {}
-    if return_url:
-        experience_context["return_url"] = return_url
-    if cancel_url:
-        experience_context["cancel_url"] = cancel_url
-    if shipping_address is not None:
-        unit = order_payload["purchase_units"][0]
-        unit["reference_id"] = PAYPAL_WEBSITE_SHIPPING_REFERENCE
-        unit["shipping"] = {"name": {"full_name": shipping_name}, "address": shipping_address}
-        experience_context["shipping_preference"] = "SET_PROVIDED_ADDRESS"
-        order_payload["payment_source"] = {"paypal": {"experience_context": experience_context}}
-    elif use_paypal_shipping:
-        order_payload["purchase_units"][0]["reference_id"] = PAYPAL_WALLET_SHIPPING_REFERENCE
-        experience_context["shipping_preference"] = "GET_FROM_FILE"
-        order_payload["payment_source"] = {"paypal": {"experience_context": experience_context}}
-    elif experience_context:
-        # Preserve existing Credits / non-shipping checkout behavior.
-        order_payload["application_context"] = experience_context
-    
-    response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v2/checkout/orders",
-        headers=headers,
-        json=order_payload,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-def capture_paypal_order_api(paypal_order_id: str):
-    """Capture payment after user approves, requesting the full order details."""
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-        "Prefer": "return=representation",
-    }
-    
-    response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v2/checkout/orders/{paypal_order_id}/capture",
-        headers=headers,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-def get_paypal_order_api(paypal_order_id: str):
-    """Get order details from PayPal."""
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-    
-    response = requests.get(
-        f"{settings.PAYPAL_API_BASE}/v2/checkout/orders/{paypal_order_id}",
-        headers=headers,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-def get_paypal_subscription_api(subscription_id: str):
-    """Get subscription details from PayPal."""
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    response = requests.get(
-        f"{settings.PAYPAL_API_BASE}/v1/billing/subscriptions/{subscription_id}",
-        headers=headers,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-def create_paypal_subscription_api(plan_id: str, custom_id: str, return_url: str, cancel_url: str, *, request_id: str):
-    """Create subscription using PayPal API."""
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json",
-        "PayPal-Request-Id": request_id,
-        "Prefer": "return=representation",
-    }
-
-    payload = {
-        "plan_id": plan_id,
-        "custom_id": custom_id,
-        "application_context": {
-            "shipping_preference": "NO_SHIPPING",
-            "user_action": "SUBSCRIBE_NOW",
-            "return_url": return_url,
-            "cancel_url": cancel_url
-        }
-    }
-    
-    response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v1/billing/subscriptions",
-        headers=headers,
-        json=payload,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-def revise_paypal_subscription_api(subscription_id: str, plan_id: str):
-    """Revise subscription using PayPal API."""
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "plan_id": plan_id
-    }
-    
-    response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v1/billing/subscriptions/{subscription_id}/revise",
-        headers=headers,
-        json=payload,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    return headers
 
 
-def cancel_paypal_subscription_api(subscription_id: str, reason: str = "User requested cancellation"):
-    """Cancel subscription via PayPal."""
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-    
-    payload = {
-        "reason": reason
-    }
-
-    response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v1/billing/subscriptions/{subscription_id}/cancel",
-        headers=headers,
-        json=payload,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    # 204 No Content expected on success
-    if response.status_code != 204:
-        raise RuntimeError("PayPal did not confirm subscription cancellation")
-    return True
-
-def verify_paypal_webhook_signature(headers: dict, body: bytes, webhook_id: str):
-    """Verify PayPal Webhook Signature"""
-    if not webhook_id:
-        return False
-
-    access_token = get_paypal_access_token()
-
-    normalized_headers = {str(key).lower(): value for key, value in headers.items()}
-    
-    auth_algorithm = normalized_headers.get("paypal-auth-algo")
-    cert_url = normalized_headers.get("paypal-cert-url")
-    transmission_id = normalized_headers.get("paypal-transmission-id")
-    transmission_sig = normalized_headers.get("paypal-transmission-sig")
-    transmission_time = normalized_headers.get("paypal-transmission-time")
-    
-    if not all([auth_algorithm, cert_url, transmission_id, transmission_sig, transmission_time]):
-        return False
-        
-    import json
-    
-    verify_payload = {
-        "auth_algo": auth_algorithm,
-        "cert_url": cert_url,
-        "transmission_id": transmission_id,
-        "transmission_sig": transmission_sig,
-        "transmission_time": transmission_time,
-        "webhook_id": webhook_id,
-        "webhook_event": json.loads(body)
-    }
-    
-    resp_headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-    
-    verify_resp = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v1/notifications/verify-webhook-signature",
-        json=verify_payload,
-        headers=resp_headers,
-        timeout=PAYPAL_TIMEOUT_SECONDS,
-    )
-    
-    if verify_resp.status_code == 200:
-        return verify_resp.json().get("verification_status") == "SUCCESS"
-    return False
-
-def get_paypal_transactions_api(start_date: str, end_date: str):
-    """
-    Get transactions from PayPal Reporting API.
-    start_date: ISO 8601 string (e.g. 2024-05-01T00:00:00Z)
-    end_date: ISO 8601 string (e.g. 2024-05-03T23:59:59Z)
-    """
-    access_token = get_paypal_access_token()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-    endpoint = f"{settings.PAYPAL_API_BASE}/v1/reporting/transactions"
-    page = 1
-    total_pages = 1
-    merged_details = []
-    last_payload = {}
-
-    while page <= total_pages and page <= 20:
-        params = {
-            "start_date": start_date,
-            "end_date": end_date,
-            "fields": "all",
-            "page_size": 500,
-            "page": page,
-        }
-
-        response = requests.get(
-            endpoint,
-            headers=headers,
-            params=params,
-            timeout=PAYPAL_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        last_payload = payload
-        merged_details.extend(payload.get("transaction_details", []))
-
-        try:
-            total_pages = int(payload.get("total_pages") or page)
-        except (TypeError, ValueError):
-            total_pages = page
-        page += 1
-
-    last_payload["transaction_details"] = merged_details
-    return last_payload
-
-def anonymize_email(email: str) -> str:
-    """Anonymize payer email for public ledger"""
-    if not email or "@" not in email:
-        return "***"
-    try:
-        parts = email.split("@")
-        name = parts[0]
-        domain = parts[1]
-        if len(name) <= 2:
-            masked_name = name[0] + "*" * (len(name) - 1)
+def _encode_stripe_form(data: dict[str, Any], prefix: str = "") -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for key, value in data.items():
+        if value is None:
+            continue
+        full_key = f"{prefix}[{key}]" if prefix else str(key)
+        if isinstance(value, dict):
+            pairs.extend(_encode_stripe_form(value, full_key))
+        elif isinstance(value, (list, tuple)):
+            for idx, item in enumerate(value):
+                item_key = f"{full_key}[{idx}]"
+                if isinstance(item, dict):
+                    pairs.extend(_encode_stripe_form(item, item_key))
+                elif item is not None:
+                    pairs.append((item_key, _scalar_to_stripe_str(item)))
         else:
-            masked_name = name[:2] + "***"
-        return f"{masked_name}@{domain}"
-    except Exception:
-        return "***"
-
-def anonymize_name(given_name: str, surname: str) -> str:
-    """Anonymize payer name for public ledger"""
-    if not given_name and not surname:
-        return "User"
-    g = given_name or ""
-    s = surname or ""
-    try:
-        if g:
-            g = g[0] + "***" if len(g) > 1 else g
-        if s:
-            s = s[0] + "***" if len(s) > 1 else s
-        return f"{g} {s}".strip()
-    except Exception:
-        return "User"
+            pairs.append((full_key, _scalar_to_stripe_str(value)))
+    return pairs
 
 
-def refund_paypal_capture_api(capture_id: str, amount: str, request_id: str):
-    """Refund the exact captured order amount with a stable idempotency key."""
+def _scalar_to_stripe_str(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def create_stripe_checkout_session_api(
+    *,
+    mode: str,
+    success_url: str,
+    cancel_url: str,
+    client_reference_id: str,
+    line_items: list[dict[str, Any]],
+    metadata: dict[str, str] | None = None,
+    customer: str | None = None,
+    customer_email: str | None = None,
+    payment_intent_data: dict[str, Any] | None = None,
+    subscription_data: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+        "client_reference_id": client_reference_id,
+        "line_items": line_items,
+    }
+    if metadata:
+        payload["metadata"] = metadata
+    if customer:
+        payload["customer"] = customer
+    elif customer_email:
+        payload["customer_email"] = customer_email
+    if payment_intent_data:
+        payload["payment_intent_data"] = payment_intent_data
+    if subscription_data:
+        payload["subscription_data"] = subscription_data
+
     response = requests.post(
-        f"{settings.PAYPAL_API_BASE}/v2/payments/captures/{capture_id}/refund",
-        headers={"Authorization": f"Bearer {get_paypal_access_token()}",
-                 "Content-Type": "application/json", "PayPal-Request-Id": request_id,
-                 "Prefer": "return=representation"},
-        json={"amount": {"value": amount, "currency_code": "USD"}},
-        timeout=PAYPAL_TIMEOUT_SECONDS,
+        f"{_stripe_api_base()}/v1/checkout/sessions",
+        headers=_stripe_headers(idempotency_key),
+        data=_encode_stripe_form(payload),
+        timeout=STRIPE_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     return response.json()
 
 
-def get_paypal_refund_api(refund_id: str):
+def get_stripe_checkout_session_api(
+    session_id: str,
+    *,
+    expand: list[str] | None = None,
+) -> dict[str, Any]:
+    params = _encode_stripe_form({"expand": expand}) if expand else None
     response = requests.get(
-        f"{settings.PAYPAL_API_BASE}/v2/payments/refunds/{refund_id}",
-        headers={"Authorization": f"Bearer {get_paypal_access_token()}"},
-        timeout=PAYPAL_TIMEOUT_SECONDS,
+        f"{_stripe_api_base()}/v1/checkout/sessions/{session_id}",
+        headers=_stripe_headers(),
+        params=params,
+        timeout=STRIPE_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     return response.json()
+
+
+def expire_stripe_checkout_session_api(session_id: str) -> dict[str, Any]:
+    response = requests.post(
+        f"{_stripe_api_base()}/v1/checkout/sessions/{session_id}/expire",
+        headers=_stripe_headers(),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def get_stripe_payment_intent_api(
+    payment_intent_id: str,
+    *,
+    expand: list[str] | None = None,
+) -> dict[str, Any]:
+    params = _encode_stripe_form({"expand": expand}) if expand else None
+    response = requests.get(
+        f"{_stripe_api_base()}/v1/payment_intents/{payment_intent_id}",
+        headers=_stripe_headers(),
+        params=params,
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def update_stripe_payment_intent_shipping_api(
+    payment_intent_id: str,
+    *,
+    shipping: dict[str, Any],
+    metadata: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"shipping": shipping}
+    if metadata:
+        payload["metadata"] = metadata
+    response = requests.post(
+        f"{_stripe_api_base()}/v1/payment_intents/{payment_intent_id}",
+        headers=_stripe_headers(),
+        data=_encode_stripe_form(payload),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def create_stripe_refund_api(
+    *,
+    payment_intent_id: str,
+    amount_cents: int,
+    idempotency_key: str,
+    reason: str = "requested_by_customer",
+    metadata: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "payment_intent": payment_intent_id,
+        "amount": int(amount_cents),
+        "reason": reason,
+    }
+    if metadata:
+        payload["metadata"] = metadata
+    response = requests.post(
+        f"{_stripe_api_base()}/v1/refunds",
+        headers=_stripe_headers(idempotency_key),
+        data=_encode_stripe_form(payload),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def get_stripe_refund_api(refund_id: str) -> dict[str, Any]:
+    response = requests.get(
+        f"{_stripe_api_base()}/v1/refunds/{refund_id}",
+        headers=_stripe_headers(),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def get_stripe_subscription_api(
+    subscription_id: str,
+    *,
+    expand: list[str] | None = None,
+) -> dict[str, Any]:
+    params = _encode_stripe_form({"expand": expand}) if expand else None
+    response = requests.get(
+        f"{_stripe_api_base()}/v1/subscriptions/{subscription_id}",
+        headers=_stripe_headers(),
+        params=params,
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def modify_stripe_subscription_api(
+    subscription_id: str,
+    *,
+    price_id: str | None = None,
+    subscription_item_id: str | None = None,
+    cancel_at_period_end: bool | None = None,
+    proration_behavior: str | None = None,
+    payment_behavior: str | None = None,
+    metadata: dict[str, str] | None = None,
+    expand: list[str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if price_id:
+        item_entry: dict[str, Any] = {"price": price_id}
+        if subscription_item_id:
+            item_entry["id"] = subscription_item_id
+        payload["items"] = [item_entry]
+    if cancel_at_period_end is not None:
+        payload["cancel_at_period_end"] = cancel_at_period_end
+    if proration_behavior:
+        payload["proration_behavior"] = proration_behavior
+    if payment_behavior:
+        payload["payment_behavior"] = payment_behavior
+    if metadata:
+        payload["metadata"] = metadata
+    if expand:
+        payload["expand"] = expand
+
+    response = requests.post(
+        f"{_stripe_api_base()}/v1/subscriptions/{subscription_id}",
+        headers=_stripe_headers(),
+        data=_encode_stripe_form(payload),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def cancel_stripe_subscription_api(subscription_id: str) -> dict[str, Any]:
+    response = requests.delete(
+        f"{_stripe_api_base()}/v1/subscriptions/{subscription_id}",
+        headers=_stripe_headers(),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def get_stripe_invoice_api(invoice_id: str) -> dict[str, Any]:
+    response = requests.get(
+        f"{_stripe_api_base()}/v1/invoices/{invoice_id}",
+        headers=_stripe_headers(),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def verify_stripe_webhook_signature(
+    headers: dict[str, Any],
+    body: bytes,
+    webhook_secret: str,
+    *,
+    tolerance_seconds: int = STRIPE_WEBHOOK_TOLERANCE_SECONDS,
+) -> bool:
+    if not webhook_secret:
+        return False
+
+    normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+    sig_header = normalized.get("stripe-signature", "")
+    if not sig_header:
+        return False
+
+    timestamp_str = None
+    v1_signatures: list[str] = []
+    for item in sig_header.split(","):
+        part = item.strip()
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        if key == "t":
+            timestamp_str = val
+        elif key == "v1" and val:
+            v1_signatures.append(val)
+
+    if not timestamp_str or not v1_signatures:
+        return False
+
+    try:
+        timestamp = int(timestamp_str)
+    except ValueError:
+        return False
+
+    if tolerance_seconds > 0 and abs(int(time.time()) - timestamp) > tolerance_seconds:
+        return False
+
+    signed_payload = f"{timestamp}.".encode("utf-8") + body
+    expected_sig = hmac.new(
+        webhook_secret.encode("utf-8"),
+        signed_payload,
+        hashlib.sha256,
+    ).hexdigest()
+    return any(hmac.compare_digest(expected_sig, candidate) for candidate in v1_signatures)

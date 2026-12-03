@@ -28,25 +28,30 @@ def test_get_addresses_empty(client):
 def test_create_address(client, db):
     payload = {
         "recipient_name": "Test Recipient",
-        "country": "CN",
-        "phone": "13800000000",
-        "zip_code": "100000",
-        "state": "Beijing",
-        "city": "Beijing",
-        "detail_address": "Changan Street No.1",
+        "country": "US",
+        "phone": "+1 4085550100",
+        "zip_code": "95131",
+        "state": "CA",
+        "city": "San Jose",
+        "detail_address": "100 Market St",
         "is_default": True
     }
     response = client.post("/skin/api/addresses", json=payload)
     assert response.status_code == 200
     data = response.json()
-    assert data["country"] == "CN"
-    assert data["phone"] == "13800000000"
+    assert data["country"] == "US"
+    assert data["state"] == "CA"
+    assert data["phone"] == "+1 4085550100"
     assert data["is_default"] is True
+
+    # Non-US destinations are rejected under US-only DDP launch rules
+    non_us_payload = {**payload, "country": "CN", "state": "Beijing", "city": "Beijing", "zip_code": "100000"}
+    assert client.post("/skin/api/addresses", json=non_us_payload).status_code == 422
 
     # Verify in DB
     addr = db.query(ShippingAddress).filter(ShippingAddress.user_id == "1").first()
     assert addr is not None
-    assert addr.city == "Beijing"
+    assert addr.city == "San Jose"
 
 def test_create_address_limit(client, db):
     # Add 10 addresses first
@@ -54,12 +59,12 @@ def test_create_address_limit(client, db):
         addr = ShippingAddress(
             recipient_name="Test Recipient",
             user_id="1",
-            country="CN",
-            phone=f"1380000000{i}",
-            zip_code="100000",
-            state="Beijing",
-            city="Beijing",
-            detail_address=f"Street {i}"
+            country="US",
+            phone=f"+1 408555010{i}",
+            zip_code="95131",
+            state="CA",
+            city="San Jose",
+            detail_address=f"10{i} Market St"
         )
         db.add(addr)
     db.commit()
@@ -67,12 +72,12 @@ def test_create_address_limit(client, db):
     # Try creating the 11th
     payload = {
         "recipient_name": "Test Recipient",
-        "country": "CN",
-        "phone": "13800000000",
-        "zip_code": "100000",
-        "state": "Beijing",
-        "city": "Beijing",
-        "detail_address": "Street 11"
+        "country": "US",
+        "phone": "+1 4085550199",
+        "zip_code": "95131",
+        "state": "CA",
+        "city": "San Jose",
+        "detail_address": "111 Market St"
     }
     response = client.post("/skin/api/addresses", json=payload)
     assert response.status_code == 400
@@ -82,11 +87,11 @@ def test_update_address(client, db):
     addr = ShippingAddress(
         recipient_name="Test Recipient",
         user_id="1",
-        country="CN",
-        phone="13800000000",
-        zip_code="100000",
-        state="Beijing",
-        city="Beijing",
+        country="US",
+        phone="+1 4085550100",
+        zip_code="95131",
+        state="CA",
+        city="San Jose",
         detail_address="Old Street"
     )
     db.add(addr)
@@ -108,11 +113,11 @@ def test_delete_address(client, db):
     addr = ShippingAddress(
         recipient_name="Test Recipient",
         user_id="1",
-        country="CN",
-        phone="13800000000",
-        zip_code="100000",
-        state="Beijing",
-        city="Beijing",
+        country="US",
+        phone="+1 4085550100",
+        zip_code="95131",
+        state="CA",
+        city="San Jose",
         detail_address="To Delete"
     )
     db.add(addr)

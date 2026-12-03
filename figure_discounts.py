@@ -1,7 +1,12 @@
-"""Global figure promotions, independent of creator attribution."""
+"""Global figure promotions and order repricing."""
+from decimal import Decimal, ROUND_HALF_UP
+
 from fastapi import HTTPException
 import models
-from creator_referrals import money
+
+
+def money(value) -> Decimal:
+    return Decimal(str(value or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def current_discount(db, expected_version=None):
@@ -13,4 +18,17 @@ def current_discount(db, expected_version=None):
 
 
 def discount_amount(subtotal, bps):
-    return money(money(subtotal) * bps / 10000)
+    return money(money(subtotal) * int(bps or 0) / 10000)
+
+
+def reprice_order(order):
+    subtotal = money(order.price)
+    disc = discount_amount(subtotal, order.global_discount_bps or 0)
+    shipping = money(order.shipping_fee or 0)
+    order.discount_amount = float(disc)
+    order.total_price = float(max(Decimal("0.00"), subtotal - disc) + shipping)
+
+
+def ensure_discounted_items_editable(order):
+    if order.global_discount_bps and order.stripe_checkout_session_id:
+        raise HTTPException(409, "Cancel this checkout to change items on a discounted order")

@@ -9,7 +9,7 @@ import math
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone, timedelta
 from auth import get_current_admin
-from models import User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback, Collection, ShippingAddress, OrderItem, ForumPost, ForumComment, ForumPostLike, ForumNotification, CreditLog
+from models import User, StripeSubscription, GenerationLog, Order, CollectionItem, UserLike, UserFeedback, Collection, ShippingAddress, OrderItem, ForumPost, ForumComment, ForumPostLike, ForumNotification, CreditLog
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import get_db
@@ -674,12 +674,13 @@ def admin_delete_user_by_email(
     db.query(UserFeedback).filter(UserFeedback.user_id == user_id).delete(synchronize_session=False)
     db.query(ShippingAddress).filter(ShippingAddress.user_id == user_id).delete(synchronize_session=False)
 
-    # 6. Delete Orders and Order Items
+    # 6. Delete Orders, Order Items, and Stripe Subscriptions
     orders = db.query(Order).filter(Order.user_id == user_id).all()
     order_ids = [o.id for o in orders]
     if order_ids:
         db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).delete(synchronize_session=False)
     db.query(Order).filter(Order.user_id == user_id).delete(synchronize_session=False)
+    db.query(StripeSubscription).filter(StripeSubscription.user_id == user_id).delete(synchronize_session=False)
 
     # 7. Delete Forum Posts, Forum Comments, Forum Post Likes, and Notifications
     # First, comments and likes on the user's posts
@@ -1017,13 +1018,15 @@ def _match_subscription_credit_log(
                 matched_log = log
                 break
 
-    # Priority 2: Match by PayPal sale ID or subscription ID in idempotency_key or source
+    # Priority 2: Match by Stripe invoice/session ID or subscription ID in idempotency_key or source
     if not matched_log:
         identifiers = []
-        if order.paypal_order_id:
-            identifiers.append(order.paypal_order_id)
-        if user and user.paypal_subscription_id:
-            identifiers.append(user.paypal_subscription_id)
+        if order.stripe_checkout_session_id:
+            identifiers.append(order.stripe_checkout_session_id)
+        if order.stripe_payment_intent_id:
+            identifiers.append(order.stripe_payment_intent_id)
+        if user and user.stripe_subscription_id:
+            identifiers.append(user.stripe_subscription_id)
 
         for ident in identifiers:
             for log in user_logs:
@@ -1087,11 +1090,12 @@ async def get_subscription_credit_audits(
         search_term = search.strip()
         query = query.outerjoin(User, User.id == Order.user_id).filter(
             (Order.id.ilike(f"%{search_term}%")) |
-            (Order.paypal_order_id.ilike(f"%{search_term}%")) |
+            (Order.stripe_checkout_session_id.ilike(f"%{search_term}%")) |
+            (Order.stripe_payment_intent_id.ilike(f"%{search_term}%")) |
             (Order.user_id == search_term) |
             (User.email.ilike(f"%{search_term}%")) |
             (User.username.ilike(f"%{search_term}%")) |
-            (User.paypal_subscription_id.ilike(f"%{search_term}%"))
+            (User.stripe_subscription_id.ilike(f"%{search_term}%"))
         )
 
     # Sort descending by payment time
@@ -1172,8 +1176,9 @@ async def get_subscription_credit_audits(
             "user_username": user.username if user else None,
             "user_current_credits": user.credits if user else 0,
             "user_pro_level": user.pro_level if user else None,
-            "paypal_subscription_id": user.paypal_subscription_id if user else None,
-            "paypal_order_id": order.paypal_order_id,
+            "stripe_subscription_id": user.stripe_subscription_id if user else None,
+            "stripe_checkout_session_id": order.stripe_checkout_session_id,
+            "stripe_payment_intent_id": order.stripe_payment_intent_id,
             "plan_type": plan_type,
             "plan_name": plan_name,
             "price": float(order.price or 0.0),
@@ -1269,7 +1274,7 @@ async def compensate_subscription_credits(
         lock_balance(db, user)
         user.credits = (user.credits or 0) + missing_credits
 
-        sub_id_ref = user.paypal_subscription_id or order.paypal_order_id or "Direct"
+        sub_id_ref = user.stripe_subscription_id or order.stripe_checkout_session_id or "Direct"
         comp_log = CreditLog(
             user_id=user.id,
             amount=missing_credits,

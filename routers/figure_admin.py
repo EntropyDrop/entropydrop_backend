@@ -1,18 +1,28 @@
 """Administrator-only human review and physical figure fulfillment."""
 from datetime import datetime, timezone
 from typing import Literal, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
+
 import auth
-import models
-import schemas
+from config import settings
 from database import get_db
 from figure_orders import notify_order, process_refund
+import models
 from order_inventory import lock_order
+from order_stickers import visible_publisher_snapshot
+from payment_utils import update_stripe_payment_intent_shipping_api
 from routers.order import order_response, presign_order_items
+import schemas
+from shipping_address_rules import stripe_shipping_address
 
-router = APIRouter(prefix="/api/figure/orders", tags=["figure-admin"], dependencies=[Depends(auth.get_current_admin)])
+router = APIRouter(
+    prefix="/api/figure/orders",
+    tags=["figure-admin"],
+    dependencies=[Depends(auth.get_current_admin)],
+)
 
 
 class ReviewRequest(BaseModel):
@@ -23,6 +33,7 @@ class ReviewRequest(BaseModel):
 
 class FulfillmentRequest(BaseModel):
     stage: Literal["printing", "shipping", "completed"]
+    shipping_carrier: Optional[str] = Field(None, max_length=100)
     tracking_number: Optional[str] = Field(None, max_length=200)
     model_config = ConfigDict(extra="forbid")
 
@@ -36,33 +47,50 @@ def figure_order(db, order_id):
 
 def admin_response(db, order):
     data = order_response(db, order).model_dump(mode="json")
-    data.update(figure_reviewed_by=order.figure_reviewed_by, refund_error=order.refund_error,
-                paypal_refund_id=order.paypal_refund_id)
+    data.update(
+        figure_reviewed_by=order.figure_reviewed_by,
+        refund_error=order.refund_error,
+        stripe_refund_id=order.stripe_refund_id,
+    )
     source_map = {item.id: item for item in db.query(models.OrderItem).filter_by(order_id=order.id)}
     for item in data["items"]:
-        saved = source_map[item['id']]
-        item.update(refer_log_id=saved.refer_log_id, source_snapshot=saved.source_snapshot)
-        # Explicitly marked as current metadata for older orders without snapshots.
+        saved = source_map[item["id"]]
+        item.update(
+            refer_log_id=saved.refer_log_id,
+            source_snapshot=visible_publisher_snapshot(db, saved.source_snapshot),
+        )
         if not saved.source_snapshot and saved.refer_log_id:
             log = db.query(models.GenerationLog).filter_by(id=saved.refer_log_id).first()
             if log:
-                item['source_current'] = dict(skin_id=log.id, name=log.name, publisher_id=log.user_id,
-                                             parent_id=log.parent, license=log.license, public_license=log.public_license,
-                                             is_public=log.is_public, license_version=log.license_version)
+                item["source_current"] = dict(
+                    skin_id=log.id,
+                    name=log.name,
+                    publisher_id=log.user_id,
+                    parent_id=log.parent,
+                    license=log.license,
+                    public_license=log.public_license,
+                    is_public=log.is_public,
+                    license_version=log.license_version,
+                )
     return data
 
 
 @router.get("")
 def list_orders(
     stage: Literal["review", "production", "shipping", "refunds", "all"] = "review",
-    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=50),
-    order_id: Optional[str] = Query(None, max_length=16), db: Session = Depends(get_db),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=50),
+    order_id: Optional[str] = Query(None, max_length=16),
+    db: Session = Depends(get_db),
 ):
     query = db.query(models.Order).filter(models.Order.order_type == "print")
     if order_id:
         query = query.filter(models.Order.id == order_id)
     if stage == "review":
-        query = query.filter(models.Order.status == "paid", (models.Order.figure_review_status == "pending") | models.Order.figure_review_status.is_(None))
+        query = query.filter(
+            models.Order.status == "paid",
+            (models.Order.figure_review_status == "pending") | models.Order.figure_review_status.is_(None),
+        )
     elif stage == "production":
         query = query.filter(models.Order.status == "paid", models.Order.figure_review_status == "approved")
     elif stage == "shipping":
@@ -70,19 +98,34 @@ def list_orders(
     elif stage == "refunds":
         query = query.filter(models.Order.status.in_(["refund_pending", "refunded"]))
     total = query.count()
-    orders = query.order_by(models.Order.created_at.asc(), models.Order.id.asc()).offset((page-1)*page_size).limit(page_size).all()
-    return {"items": [admin_response(db, order) for order in orders], "total": total, "page": page, "total_pages": max(1, (total+page_size-1)//page_size)}
+    orders = (
+        query.order_by(models.Order.created_at.asc(), models.Order.id.asc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "items": [admin_response(db, order) for order in orders],
+        "total": total,
+        "page": page,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    }
 
 
 @router.post("/{order_id}/review")
-def review_order(order_id: str, req: ReviewRequest, db: Session = Depends(get_db), admin: models.User = Depends(auth.get_current_admin)):
+def review_order(
+    order_id: str,
+    req: ReviewRequest,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(auth.get_current_admin),
+):
     order = figure_order(db, order_id)
     target = "approved" if req.decision == "approve" else "rejected"
     reason = req.reason.strip()
     if target == "rejected" and not reason:
         raise HTTPException(422, "A rejection reason is required")
     if order.figure_review_status == target:
-        return admin_response(db, order)  # Duplicate clicks do not refund or notify twice.
+        return admin_response(db, order)
     if order.status != "paid" or order.figure_review_status not in (None, "pending"):
         raise HTTPException(409, "Only paid orders awaiting review can be reviewed")
     order.figure_review_status = target
@@ -98,7 +141,7 @@ def review_order(order_id: str, req: ReviewRequest, db: Session = Depends(get_db
         order.refund_status = "queued"
         order.refund_requested_at = datetime.now(timezone.utc)
         notify_order(db, order, "rejected", reason)
-    db.commit()  # Durable decision + mailbox BEFORE contacting the payment provider.
+    db.commit()
     if target == "rejected":
         order = process_refund(db, order.id)
     return admin_response(db, order)
@@ -113,6 +156,31 @@ def sync_refund(order_id: str, db: Session = Depends(get_db)):
     return admin_response(db, order)
 
 
+def _sync_tracking_to_stripe(order: models.Order) -> None:
+    if not order.stripe_payment_intent_id:
+        return
+    try:
+        shipping_payload = (
+            stripe_shipping_address(order.address_snapshot)
+            if order.address_snapshot
+            else {"name": "Customer", "address": {"country": "US"}}
+        )
+        shipping_payload["tracking_number"] = order.tracking_number
+        if order.shipping_carrier:
+            shipping_payload["carrier"] = order.shipping_carrier
+        update_stripe_payment_intent_shipping_api(
+            order.stripe_payment_intent_id,
+            shipping=shipping_payload,
+            metadata={
+                "order_id": order.id,
+                "shipping_carrier": order.shipping_carrier or "",
+                "tracking_number": order.tracking_number or "",
+            },
+        )
+    except Exception as exc:
+        print(f"Warning: failed to sync tracking to Stripe PaymentIntent {order.stripe_payment_intent_id}: {exc}")
+
+
 @router.post("/{order_id}/fulfillment")
 def update_fulfillment(order_id: str, req: FulfillmentRequest, db: Session = Depends(get_db)):
     order = figure_order(db, order_id)
@@ -120,21 +188,28 @@ def update_fulfillment(order_id: str, req: FulfillmentRequest, db: Session = Dep
         raise HTTPException(409, "Human approval is required before production or shipment")
     if order.goods_status == req.stage:
         return admin_response(db, order)
+    sync_stripe_tracking = False
     if req.stage == "printing" and order.status == "paid" and order.goods_status == "preparing":
         order.goods_status = "printing"
     elif req.stage == "shipping" and order.status == "paid" and order.goods_status == "printing":
+        carrier = (req.shipping_carrier or "").strip() or None
         tracking = (req.tracking_number or "").strip()
         if not tracking:
             raise HTTPException(422, "A carrier and tracking number are required")
+        order.shipping_carrier = carrier
         order.tracking_number = tracking
         order.goods_status = order.status = "shipping"
-        notify_order(db, order, "shipped", tracking)
+        shipped_label = f"{carrier} · {tracking}" if carrier else tracking
+        notify_order(db, order, "shipped", shipped_label)
+        sync_stripe_tracking = True
     elif req.stage == "completed" and order.status == "shipping":
         order.goods_status = order.status = "completed"
         notify_order(db, order, "completed")
     else:
         raise HTTPException(409, "Invalid fulfillment transition")
     db.commit()
+    if sync_stripe_tracking:
+        _sync_tracking_to_stripe(order)
     return admin_response(db, order)
 
 
@@ -152,5 +227,4 @@ def production_source(order_id: str, item_id: str, db: Session = Depends(get_db)
         raise HTTPException(409, "The saved order skin is unavailable")
     if not item.sticker_snapshot or item.sticker_snapshot.get("missing_fields"):
         raise HTTPException(409, "Sticker snapshot is incomplete; review historical order data")
-    # Sign the independent order copy afresh; never look up the original skin/user.
-    return presign_order_items([item])[0]
+    return presign_order_items(db, [item])[0]

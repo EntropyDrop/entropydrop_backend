@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import get_db
-from config import settings
+from config import allowed_web_origins, settings
 import models
 import schemas
 import auth
@@ -21,18 +21,7 @@ def _validate_session_request_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     if not origin:
         return
-    allowed_origins = {
-        value.strip()
-        for value in os.getenv("CORS_ORIGINS", settings.CORS_ORIGINS).split(",")
-        if value.strip()
-    } or {
-        "https://entropydrop.com",
-        "https://www.entropydrop.com",
-        "https://space.entropydrop.com",
-        "http://localhost:5173",
-        "http://localhost:3000",
-    }
-    if origin not in allowed_origins:
+    if origin not in set(allowed_web_origins()):
         raise HTTPException(status_code=403, detail={"code": "SESSION_ORIGIN_REJECTED"})
 
 
@@ -49,7 +38,10 @@ def login_configuration(response: Response):
     return {"google_client_id": settings.GOOGLE_CLIENT_ID}
 
 
-def _my_profile(user: models.User):
+def _my_profile(user: models.User, response: Response, db: Session | None = None):
+    from subscription_lifecycle import subscription_cancel_at_period_end
+
+    response.headers["Cache-Control"] = "private, no-store"
     return {
         "id": user.id,
         "email": user.email,
@@ -57,11 +49,11 @@ def _my_profile(user: models.User):
         "picture": user.picture,
         "google_id": user.google_id,
         "google_name": user.google_name,
+        "confirmed_google_picture": user.confirmed_google_picture,
         "avatar_source": user.avatar_source,
         "profile_setup_completed": user.profile_setup_completed,
         "is_pro": user.is_pro,
         "is_admin": user.is_admin,
-        "is_creator": user.is_creator,
         "pro_expires_at": user.pro_expires_at,
         "terms_agreed": user.terms_agreed,
         "text_to_skin_enabled": is_text_to_skin_enabled(),
@@ -70,8 +62,9 @@ def _my_profile(user: models.User):
         "payment_enabled": is_payment_enabled(),
         "pro_level": user.pro_level,
         "credits": user.credits,
-        "paypal_subscription_id": user.paypal_subscription_id,
-        "paypal_subscription_status": user.paypal_subscription_status,
+        "stripe_subscription_id": user.stripe_subscription_id,
+        "stripe_subscription_status": user.stripe_subscription_status,
+        "subscription_cancel_at_period_end": subscription_cancel_at_period_end(db, user) if db else False,
         "skin_url": user.skin_url,
         "skin_type": user.skin_type or "strong"
     }
@@ -122,10 +115,6 @@ def google_login(
         db.commit()
         db.refresh(user)
         
-    if req.referral_token:
-        from creator_referrals import bind_referral
-        bind_referral(db, user.id, req.referral_token)
-        db.commit()
     session, raw_session_token = auth.create_auth_session(db, user.id)
     auth.set_auth_session_cookie(
         response,
@@ -139,7 +128,7 @@ def google_login(
         "access_token": access_token,
         "token_type": "bearer",
         "expires_in_seconds": auth.ACCESS_TOKEN_EXPIRE_SECONDS,
-        "user": _my_profile(user),
+        "user": _my_profile(user, response, db),
     }
 
 
@@ -213,20 +202,24 @@ def get_public_profile(
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     return schemas.PublicUserProfile(
-        id=user.id, username=user.username, picture=user.public_picture, skin_url=user.skin_url,
+        id=user.id, username=user.public_username, picture=user.public_picture, skin_url=user.skin_url,
     )
 
 
 @router.get("/api/users/me", response_model=schemas.UserResponse)
-def get_my_profile(db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
-    return _my_profile(current_user)
+def get_my_profile(
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    return _my_profile(current_user, response, db)
 
 
 @router.post("/api/users/agree_terms", response_model=schemas.UserResponse)
-def agree_terms(db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
+def agree_terms(response: Response, db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
     current_user.terms_agreed = True
     db.commit()
-    return _my_profile(current_user)
+    return _my_profile(current_user, response, db)
 
 @router.post("/api/users/me/cancel_subscription")
 @limiter.limit(
@@ -246,31 +239,42 @@ def cancel_subscription(
 @router.post("/api/users/me/profile", response_model=schemas.UserResponse)
 def update_profile(
     req: schemas.UpdateProfileRequest,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    if req.avatar_source == "google" and not current_user.picture:
-        raise HTTPException(status_code=400, detail={"code": "GOOGLE_AVATAR_UNAVAILABLE"})
+    db.refresh(current_user, with_for_update=True)
+    picture = None
+    if req.avatar_source == "google":
+        if req.google_picture is not None and req.google_picture != current_user.picture:
+            raise HTTPException(status_code=409, detail={"code": "GOOGLE_AVATAR_CHANGED"})
+        picture = req.google_picture or current_user.confirmed_google_picture
+        if not picture:
+            code = "GOOGLE_AVATAR_CONFIRMATION_REQUIRED" if current_user.picture else "GOOGLE_AVATAR_UNAVAILABLE"
+            raise HTTPException(status_code=400, detail={"code": code})
     current_user.username = req.username
     current_user.avatar_source = req.avatar_source
+    current_user.confirmed_google_picture = picture
     current_user.profile_setup_completed = True
     db.commit()
-    return _my_profile(current_user)
+    return _my_profile(current_user, response, db)
 
 
 @router.post("/api/users/me/username", response_model=schemas.UserResponse)
 def update_username(
     req: schemas.UpdateUsernameRequest,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
     current_user.username = req.username
     db.commit()
-    return _my_profile(current_user)
+    return _my_profile(current_user, response, db)
 
 @router.post("/api/users/me/minecraft_skin", response_model=schemas.UserResponse)
 def update_minecraft_skin(
     req: schemas.UpdateMinecraftSkinRequest,
+    response: Response,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
@@ -318,7 +322,7 @@ def update_minecraft_skin(
     if req.skin_type is not None:
         current_user.skin_type = "slim" if req.skin_type.lower() in ["slim", "alex"] else "strong"
     db.commit()
-    return _my_profile(current_user)
+    return _my_profile(current_user, response, db)
 
 @router.get("/api/users/me/credits/history")
 def get_my_credit_history(

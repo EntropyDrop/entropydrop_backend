@@ -1,4 +1,4 @@
-"""Order shipping snapshots stay independent of mutable address-book entries."""
+"""Order shipping snapshots stay independent of mutable US address-book entries."""
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -13,23 +13,29 @@ from test_order import mock_auth, quantity_order
 pytestmark = pytest.mark.usefixtures("mock_auth")
 
 
-@pytest.mark.parametrize("changes", [
-    {"recipient_name": "New Recipient"},
-    {"country": "CA", "state": "ON", "zip_code": "M5V 2T6"},
-    {"state": "CA"},
-    {"city": "Albany"},
-    {"zip_code": "10002"},
-    {"detail_address": "A different street"},
-    {"phone": "+1 555 0200"},
-], ids=["recipient", "country", "state", "city", "postal", "street", "phone"])
-def test_changed_shipping_creates_separate_order_and_preserves_original_checkout(client, db, quantity_order, monkeypatch, changes):
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"recipient_name": "New Recipient"},
+        {"state": "CA", "city": "San Jose", "zip_code": "95131"},
+        {"state": "WY", "zip_code": "82801"},
+        {"city": "Albany"},
+        {"zip_code": "10002"},
+        {"detail_address": "A different street"},
+        {"phone": "+1 555 0200"},
+    ],
+    ids=["recipient", "california", "wyoming", "city", "postal", "street", "phone"],
+)
+def test_changed_shipping_creates_separate_order_and_preserves_original_checkout(
+    client, db, quantity_order, monkeypatch, changes
+):
     response = client.post("/api/orders", json=quantity_order)
     assert response.status_code == 200, response.text
     original = response.json()
     order_id = original["id"]
-    create_payment = Mock(return_value={"id": "ORIGINAL-PAYPAL", "status": "CREATED"})
-    monkeypatch.setattr("routers.order.create_paypal_order_api", create_payment)
-    assert client.post(f"/api/orders/{order_id}/create-paypal-order").status_code == 200
+    create_payment = Mock(return_value={"id": "cs_test_orig_1", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_orig_1"})
+    monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create_payment)
+    assert client.post(f"/api/orders/{order_id}/create-checkout-session").status_code == 200
     stored = db.query(models.Order).filter_by(id=order_id).one()
     db.refresh(stored)
     reserved_until = stored.inventory_reserved_until
@@ -46,12 +52,10 @@ def test_changed_shipping_creates_separate_order_and_preserves_original_checkout
     db.refresh(stored)
     assert stored.address_snapshot == original["address"]
     assert stored.total_price == 40
-    assert stored.paypal_order_id == "ORIGINAL-PAYPAL"
+    assert stored.stripe_checkout_session_id == "cs_test_orig_1"
     assert stored.inventory_reserved and stored.inventory_reserved_until == reserved_until
     assert db.query(models.OrderItem).filter_by(order_id=order_id).count() == 1
 
-    # There are now two unpaid orders with the same address ID: select the
-    # matching snapshot, not whichever order happens to be returned first.
     again = client.post("/api/orders", json=quantity_order)
     assert again.status_code == 200, again.text
     assert again.json()["id"] == new["id"]
@@ -95,7 +99,15 @@ def test_address_edit_and_delete_preserve_order_views_and_payment(client, db, qu
     stored.status = status
     db.commit()
     address_url = f"/api/addresses/{quantity_order['address_id']}"
-    changed = {"recipient_name": "Changed Recipient", "country": "CA", "state": "ON", "city": "Toronto", "zip_code": "M5V 2T6", "detail_address": "A different street", "phone": "+1 555 0200"}
+    changed = {
+        "recipient_name": "Changed Recipient",
+        "country": "US",
+        "state": "CA",
+        "city": "Los Angeles",
+        "zip_code": "90001",
+        "detail_address": "A different street",
+        "phone": "+1 555 0200",
+    }
     assert set(changed) == set(ADDRESS_FIELDS)
     assert client.put(address_url, json=changed).status_code == 200
     assert client.get(f"/api/orders/{order_id}").json()["address"] == original["address"]
@@ -110,11 +122,21 @@ def test_address_edit_and_delete_preserve_order_views_and_payment(client, db, qu
     assert admin.json()["items"][0]["address"] == original["address"]
     assert client.post("/api/orders", json=quantity_order).status_code == 400
     if status == "pending_payment":
-        create_payment = Mock(return_value={"id": "PAYPAL-AFTER-DELETE", "status": "CREATED"})
-        monkeypatch.setattr("routers.order.create_paypal_order_api", create_payment)
-        checkout = client.post(f"/api/orders/{order_id}/create-paypal-order")
+        create_payment = Mock(return_value={"id": "cs_test_after_delete", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_after_delete"})
+        monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create_payment)
+        checkout = client.post(f"/api/orders/{order_id}/create-checkout-session")
         assert checkout.status_code == 200, checkout.text
-        create_payment.assert_called_once_with(40, order_id,
-            shipping_name="Test Recipient", shipping_address={"country_code": "US", "admin_area_1": "NY", "admin_area_2": "NYC", "address_line_1": "Test address", "postal_code": "10001"})
+        shipping = create_payment.call_args.kwargs["payment_intent_data"]["shipping"]
+        assert shipping == {
+            "name": "Test Recipient",
+            "phone": "123456",
+            "address": {
+                "country": "US",
+                "state": "NY",
+                "city": "NYC",
+                "line1": "Test address",
+                "postal_code": "10001",
+            },
+        }
     db.refresh(stored)
     assert stored.address_snapshot == original["address"] and stored.status == status

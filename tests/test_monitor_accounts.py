@@ -71,7 +71,7 @@ def test_gift_pro_plus_by_email(client, db, admin, target):
     assert target.pro_level == "pro-plus"
     assert target.pro_expires_at.replace(tzinfo=timezone.utc) == expiry
     assert target.credits == 12
-    assert target.paypal_subscription_id is None
+    assert target.stripe_subscription_id is None
     assert db.query(CreditLog).filter_by(user_id=target.id).count() == 0
 
 
@@ -110,18 +110,27 @@ def test_paid_pro_plus_activation_preserves_later_gift_expiry(client, db, admin,
     response = client.post(GIFT, json={"email": target.email, "expires_at": expiry.isoformat()})
     assert response.status_code == 200
 
-    monkeypatch.setattr("routers.order.settings.PAYPAL_PRO_PLUS_PLAN_ID", "P-PLUS")
-    monkeypatch.setattr("routers.order.get_paypal_subscription_api", lambda _sub_id: {
-        "status": "ACTIVE",
-        "plan_id": "P-PLUS",
-        "subscriber": {"email_address": target.email},
-        "billing_info": {
-            "last_payment": {"time": now.isoformat(), "amount": {"value": "8.00", "currency_code": "USD"}},
-            "next_billing_time": (now + timedelta(days=30)).isoformat(),
+    now_ts = int(now.timestamp())
+    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
+    monkeypatch.setattr("routers.order.get_stripe_subscription_api", lambda *_a, **_kw: {
+        "id": "sub_gift",
+        "status": "active",
+        "customer": "cus_gift",
+        "metadata": {"user_id": target.id, "price_id": "price_plus"},
+        "current_period_start": now_ts,
+        "current_period_end": now_ts + 30 * 86400,
+        "items": {"data": [{"id": "si_gift", "price": {"id": "price_plus"}}]},
+        "latest_invoice": {
+            "id": "in_gift",
+            "status": "paid",
+            "currency": "usd",
+            "amount_paid": 800,
+            "payment_intent": "pi_gift",
+            "status_transitions": {"paid_at": now_ts},
         },
     })
-    response = client.post("/api/orders/subscription/activate", json={"paypal_order_id": "SUB-GIFT"})
+    response = client.post("/api/orders/subscription/activate", json={"subscription_id": "sub_gift"})
     assert response.status_code == 200
     db.refresh(target)
-    assert target.paypal_subscription_id == "SUB-GIFT"
+    assert target.stripe_subscription_id == "sub_gift"
     assert target.pro_expires_at.replace(tzinfo=timezone.utc) == expiry

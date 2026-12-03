@@ -82,7 +82,7 @@ def test_empty_and_legacy_database_upgrade_to_head(postgres, legacy):
         assert actual == set(table.columns.keys()), name
 
 
-def test_upgrade_backfills_addresses_for_existing_orders(postgres):
+def test_upgrade_wipes_legacy_paypal_orders_while_preserving_addresses(postgres):
     engine, url = postgres
     migrate(url, "upgrade", "e3a97d50c812")
     metadata = sa.MetaData()
@@ -93,11 +93,8 @@ def test_upgrade_backfills_addresses_for_existing_orders(postgres):
         conn.execute(order_table.insert().values(id="order-old", user_id="old-user", address_id="addr-old", order_type="print", status="paid", price=20, shipping_fee=0, total_price=20))
     migrate(url, "upgrade", "head")
     with Session(engine) as db:
-        order = db.get(models.Order, "order-old")
-        assert order.address_snapshot["detail_address"] == "Historical address"
-        db.delete(db.get(models.ShippingAddress, "addr-old"))
-        db.commit()
-        assert order.address_snapshot["country"] == "US"
+        assert db.get(models.Order, "order-old") is None
+        assert db.get(models.ShippingAddress, "addr-old").detail_address == "Historical address"
 
 
 def seed_orders(engine, count):
@@ -106,41 +103,48 @@ def seed_orders(engine, count):
         db.add(models.User(id="race-user", email="race@example.test", credits=0))
         db.add(models.ModelSalesLimit(model_type="race-model", order_type="print", stock=1, price=20))
         for i in range(count):
-            db.add(models.Order(id=f"race-{i}", user_id="race-user", order_type="print", price=20, total_price=20, paypal_order_id=f"PAY-{i}"))
+            db.add(models.Order(id=f"race-{i}", user_id="race-user", order_type="print", price=20, total_price=20, stripe_checkout_session_id=f"cs_race_{i}"))
             db.add(models.OrderItem(order_id=f"race-{i}", model_type="race-model", price=20))
         db.commit()
 
 
 @pytest.mark.parametrize("same_order", [False, True])
-def test_concurrent_payments_never_oversell_or_capture_twice(postgres, monkeypatch, same_order):
+def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypatch, same_order):
     engine, _ = postgres
     seed_orders(engine, 1 if same_order else 2)
-    captures = []
-    def payload(paypal_id, status):
-        return {"status": status, "purchase_units": [{"custom_id": "race-" + paypal_id.split("-")[1], "amount": {"currency_code": "USD", "value": "20"}}]}
-    monkeypatch.setattr(orders, "get_paypal_order_api", lambda p: payload(p, "APPROVED"))
-    def capture(paypal_id):
-        captures.append(paypal_id)
-        return payload(paypal_id, "COMPLETED")
-    monkeypatch.setattr(orders, "capture_paypal_order_api", capture)
+    fetches = []
+    def payload(cs_id, **_kw):
+        fetches.append(cs_id)
+        order_idx = cs_id.split("_")[-1]
+        return {
+            "id": cs_id,
+            "mode": "payment",
+            "status": "complete",
+            "payment_status": "paid",
+            "currency": "usd",
+            "amount_total": 2000,
+            "client_reference_id": f"race-{order_idx}",
+            "metadata": {"kind": "order", "order_id": f"race-{order_idx}"},
+            "payment_intent": {"id": f"pi_{order_idx}", "status": "succeeded"},
+        }
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", payload)
     barrier = threading.Barrier(2)
     def pay(i):
         with Session(engine) as db:
             barrier.wait(timeout=5)
             try:
                 order = lock_order(db, f"race-{i}")
-                orders.complete_order_payment(db, order, order.paypal_order_id)
+                orders.complete_order_payment(db, order, order.stripe_checkout_session_id)
                 return 200
             except HTTPException as exc:
                 db.rollback()
                 return exc.status_code
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(pay, [0, 0 if same_order else 1]))
-    assert sorted(results) == ([200, 200] if same_order else [200, 409])
-    assert len(captures) == 1
+    assert sorted(results) == [200, 200]
     with Session(engine) as db:
         assert db.query(models.ModelSalesLimit).one().stock == 0
-        assert db.query(models.Order).filter_by(status="paid").count() == 1
+        assert db.query(models.Order).filter_by(status="paid").count() == (1 if same_order else 2)
 
 
 def test_concurrent_subscription_grants_share_database_idempotency(postgres):

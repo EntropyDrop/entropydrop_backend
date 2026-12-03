@@ -110,17 +110,19 @@ class Settings(BaseSettings):
     AWS_EC2_SG_NAME: str = "ed-redis-sg"
     AWS_REDIS_PASSWORD: str = ""
 
-    # PayPal Config
-    PAYPAL_CLIENT_ID: str = ""
-    PAYPAL_SECRET: str = ""
-    PAYPAL_API_BASE: str = "" # https://api-m.sandbox.paypal.com for sandbox, https://api-m.paypal.com for prod
-    PAYPAL_PRO_PLUS_PLAN_ID: str = ""
-    PAYPAL_PRO_MAX_PLAN_ID: str = ""
-    PAYPAL_WEBHOOK_ID: str = ""
+    # Stripe Config
+    STRIPE_SECRET_KEY: str = ""
+    STRIPE_PUBLISHABLE_KEY: str = ""
+    STRIPE_WEBHOOK_SECRET: str = ""
+    STRIPE_API_BASE: str = "https://api.stripe.com"
+    STRIPE_PRO_PLUS_PRICE_ID: str = ""
+    STRIPE_PRO_MAX_PRICE_ID: str = ""
+
+    # Fulfillment scope (comma-separated ISO-3166-1 alpha-2 country codes)
+    SUPPORTED_SHIPPING_COUNTRIES: str = "US"
 
     # Public ledger sync
     LEDGER_SYNC_INTERVAL_SECONDS: int = 86400
-    LEDGER_PAYPAL_LOOKBACK_DAYS: int = 3
     LEDGER_AWS_LOOKBACK_DAYS: int = 30
 
     ADMIN_EMAILS: str = "" # Comma separated list of admin emails
@@ -144,6 +146,27 @@ def _production_validation_enabled() -> bool:
         or environment in {"prod", "production"}
         or "prod" in os.path.basename(env_file).lower()
     )
+
+
+def allowed_web_origins() -> list[str]:
+    configured = [
+        value.strip()
+        for value in os.getenv("CORS_ORIGINS", settings.CORS_ORIGINS).split(",")
+        if value.strip()
+    ]
+    if configured:
+        return configured
+    prod_origins = [
+        "https://entropydrop.com",
+        "https://www.entropydrop.com",
+        "https://space.entropydrop.com",
+    ]
+    if _production_validation_enabled():
+        return prod_origins
+    return prod_origins + [
+        "http://localhost:5173",
+        "http://localhost:3000",
+    ]
 
 
 def validate_runtime_settings() -> None:

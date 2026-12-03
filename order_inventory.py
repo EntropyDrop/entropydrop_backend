@@ -1,7 +1,7 @@
 """Inventory holds are durable before capture and consumed exactly once.
 
-Callers lock the order before entering these helpers. An uncertain capture
-keeps its hold until PayPal reconciliation; it must never expire blindly.
+Callers lock the order before entering these helpers. An uncertain payment
+confirmation keeps its hold until Stripe reconciliation; it must never expire blindly.
 """
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -81,7 +81,7 @@ def expire_inventory_holds(db):
             expires = expires.replace(tzinfo=timezone.utc)
         if order.status == "pending_payment" and not order.capture_started and expires and expires <= now:
             release_inventory(db, order)
-            # The old PayPal voucher cannot outlive its uncaptured hold. The
-            # next checkout creates a fresh voucher and rechecks availability.
-            order.paypal_order_id = None
+            # The old Stripe session cannot outlive its unconfirmed hold. The
+            # next checkout creates a fresh session and rechecks availability.
+            order.stripe_checkout_session_id = None
         db.commit()

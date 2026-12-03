@@ -14,11 +14,8 @@ from test_order import mock_auth, quantity_order
 pytestmark = pytest.mark.usefixtures("mock_auth")
 
 
-@pytest.mark.parametrize("shipping_source", ["address_book", "paypal"])
-def test_direct_purchase_is_separate_from_cart_before_and_after_checkout(client, db, quantity_order, monkeypatch, shipping_source):
-    request = {**quantity_order, "shipping_source": shipping_source}
-    if shipping_source == "paypal":
-        request.pop("address_id")
+def test_direct_purchase_is_separate_from_cart_before_and_after_checkout(client, db, quantity_order, monkeypatch):
+    request = {**quantity_order, "shipping_source": "address_book"}
     cart = client.post("/api/orders", json={**request, "quantity": 2}).json()
     direct_response = client.post("/api/orders", json={**request, "quantity": 3, "checkout_mode": "buy_now"})
     assert direct_response.status_code == 200, direct_response.text
@@ -26,17 +23,17 @@ def test_direct_purchase_is_separate_from_cart_before_and_after_checkout(client,
     assert direct["id"] != cart["id"]
     assert direct["checkout_mode"] == "buy_now" and cart["checkout_mode"] == "cart"
     assert len(direct["items"]) == 3 and direct["total_price"] == 100
-    create = Mock(return_value={"id": "DIRECT-PAYPAL", "status": "CREATED"})
-    monkeypatch.setattr("routers.order.create_paypal_order_api", create)
-    assert client.post(f"/api/orders/{direct['id']}/create-paypal-order").status_code == 200
-    assert create.call_args.args == (100, direct["id"])
+    create = Mock(return_value={"id": "cs_test_direct_1", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_direct_1"})
+    monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create)
+    assert client.post(f"/api/orders/{direct['id']}/create-checkout-session").status_code == 200
+    assert sum(li["price_data"]["unit_amount"] for li in create.call_args.kwargs["line_items"]) == 10000
     added = client.post("/api/orders", json=request).json()
     assert added["id"] == cart["id"] and len(added["items"]) == 3
     unchanged = client.get(f"/api/orders/{direct['id']}").json()
     assert len(unchanged["items"]) == 3 and unchanged["total_price"] == 100
     stored = db.query(models.Order).filter_by(id=direct["id"]).one()
     db.refresh(stored)
-    assert stored.paypal_order_id == "DIRECT-PAYPAL" and stored.inventory_reserved
+    assert stored.stripe_checkout_session_id == "cs_test_direct_1" and stored.inventory_reserved
 
 
 def test_cart_creation_does_not_reuse_an_earlier_direct_purchase(client, db, quantity_order):
@@ -51,6 +48,7 @@ def test_cart_creation_does_not_reuse_an_earlier_direct_purchase(client, db, qua
 
 def test_invalid_mode_and_incomplete_address_cannot_create_a_direct_purchase(client, db, quantity_order):
     assert client.post("/api/orders", json={**quantity_order, "checkout_mode": "unknown"}).status_code == 422
+    assert client.post("/api/orders", json={**quantity_order, "shipping_source": "paypal"}).status_code == 422
     assert client.post("/api/orders", json={**quantity_order, "address_id": None, "checkout_mode": "buy_now"}).status_code == 400
     assert db.query(models.Order).count() == 0
 

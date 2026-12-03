@@ -34,7 +34,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             email="plus_ok@example.com",
             username="plus_user",
             pro_level="pro-plus",
-            paypal_subscription_id="SUB-PLUS-OK",
+            stripe_subscription_id="SUB-PLUS-OK",
             credits=80,
         )
         # 2. Normal Pro Max user: paid order + 200 credit grant
@@ -43,7 +43,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             email="max_ok@example.com",
             username="max_user",
             pro_level="pro-max",
-            paypal_subscription_id="SUB-MAX-OK",
+            stripe_subscription_id="SUB-MAX-OK",
             credits=200,
         )
         # 3. Anomaly user: paid order BUT NO credit grant
@@ -52,7 +52,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             email="missing@example.com",
             username="miss_user",
             pro_level="pro-plus",
-            paypal_subscription_id="SUB-MISSING",
+            stripe_subscription_id="SUB-MISSING",
             credits=0,
         )
         # 4. Mismatch user: paid for Pro Max (200 credits expected), but only received 80 credits
@@ -61,7 +61,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             email="mismatch@example.com",
             username="mismatch_user",
             pro_level="pro-max",
-            paypal_subscription_id="SUB-MISMATCH",
+            stripe_subscription_id="SUB-MISMATCH",
             credits=80,
         )
         db.add_all([user_plus, user_max, user_missing, user_mismatch])
@@ -74,7 +74,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             order_type="subscription",
             status="paid",
             price=20.0,
-            paypal_order_id="SALE-PLUS-01",
+            stripe_checkout_session_id="in_plus_01",
             paid_at=now - timedelta(days=2),
         )
         order_max = models.Order(
@@ -83,7 +83,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             order_type="subscription",
             status="paid",
             price=50.0,
-            paypal_order_id="SALE-MAX-01",
+            stripe_checkout_session_id="in_max_01",
             paid_at=now - timedelta(days=1),
         )
         order_missing = models.Order(
@@ -92,7 +92,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             order_type="subscription",
             status="paid",
             price=20.0,
-            paypal_order_id="SALE-MISS-01",
+            stripe_checkout_session_id="in_miss_01",
             paid_at=now - timedelta(hours=5),
         )
         order_mismatch = models.Order(
@@ -101,7 +101,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             order_type="subscription",
             status="paid",
             price=50.0,
-            paypal_order_id="SALE-MISMATCH-01",
+            stripe_checkout_session_id="in_mismatch_01",
             paid_at=now - timedelta(hours=2),
         )
         db.add_all([order_plus, order_max, order_missing, order_mismatch])
@@ -220,7 +220,7 @@ def test_compensate_subscription_credits(client, db, admin_user):
             email="compensate_me@example.com",
             username="comp_user",
             pro_level="pro-plus",
-            paypal_subscription_id="SUB-COMP-01",
+            stripe_subscription_id="SUB-COMP-01",
             credits=10,
         )
         db.add(user)
@@ -232,7 +232,7 @@ def test_compensate_subscription_credits(client, db, admin_user):
             order_type="subscription",
             status="paid",
             price=20.0,
-            paypal_order_id="SALE-COMP-01",
+            stripe_checkout_session_id="in_comp_01",
             paid_at=now,
         )
         db.add(order)

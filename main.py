@@ -14,7 +14,6 @@ from routers import (
     address,
     figure_admin,
     figure_catalog,
-    creators,
     auth,
     collections,
     credit,
@@ -28,7 +27,7 @@ from routers import (
     space_agent_auth,
     webhooks,
 )
-from config import settings
+from config import _production_validation_enabled, allowed_web_origins, settings
 from instance_monitor import run_backend_instance_heartbeat
 
 from slowapi.errors import RateLimitExceeded
@@ -247,18 +246,7 @@ async def unhandled_exception_handler(request, exc):
     )
 
 # CORS configuration
-_default_origins = [
-    "https://entropydrop.com",
-    "https://www.entropydrop.com",
-    "https://space.entropydrop.com",
-    "http://localhost:5173",
-    "http://localhost:3000",
-]
-_cors_origins = [
-    o.strip()
-    for o in os.getenv("CORS_ORIGINS", settings.CORS_ORIGINS).split(",")
-    if o.strip()
-] or _default_origins
+_cors_origins = allowed_web_origins()
 
 app.add_middleware(
     CORSMiddleware,
@@ -280,6 +268,17 @@ app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 app.middleware("http")(ensure_rate_limit_headers)
 
 
+@app.middleware("http")
+async def security_response_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if _production_validation_enabled():
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
 
 # Core routers providing /api/... endpoints
 core_routers = [
@@ -290,7 +289,6 @@ core_routers = [
     order.router,
     figure_admin.router,
     figure_catalog.router,
-    creators.router,
     webhooks.router,
     monitor.router,
     ledger.router,

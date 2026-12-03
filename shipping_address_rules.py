@@ -1,12 +1,15 @@
-"""PayPal shipping rules, supplemented by its referenced postal metadata.
+"""Shipping address validation and Stripe shipping formatting.
 
-No customer address is sent to an external validation service. The frontend
-bundles the same version of data/shipping-address-rules.json.
+No customer address is sent to an external validation service. Physical figure
+fulfillment is scoped to countries listed in settings.SUPPORTED_SHIPPING_COUNTRIES
+(United States DDP at launch).
 """
 import json
 import re
 import unicodedata
 from pathlib import Path
+
+from config import settings
 
 RULES = json.loads((Path(__file__).parent / 'data/shipping-address-rules.json').read_text())
 ADDRESS_FIELDS = ('recipient_name', 'country', 'state', 'city', 'zip_code', 'detail_address', 'phone')
@@ -20,6 +23,15 @@ class ShippingAddressError(ValueError):
     @property
     def detail(self):
         return {'code': 'invalid_shipping_address', 'fields': self.fields}
+
+
+def supported_shipping_countries() -> set[str]:
+    configured = {
+        code.strip().upper()
+        for code in (settings.SUPPORTED_SHIPPING_COUNTRIES or 'US').split(',')
+        if code.strip()
+    }
+    return configured or {'US'}
 
 
 def normalize_address(data):
@@ -48,7 +60,7 @@ def street_lines(street):
     return first, rest
 
 
-def validate_address(data, *, require_phone=True):
+def validate_address(data, *, require_phone=True, enforce_supported_country=True):
     result = normalize_address(data)
     errors = {}
     rule = RULES['countries'].get(result['country'])
@@ -58,10 +70,12 @@ def validate_address(data, *, require_phone=True):
             errors[field] = 'required'
     if result['country'] and not rule:
         errors['country'] = 'country_invalid'
+    elif result['country'] and enforce_supported_country and result['country'] not in supported_shipping_countries():
+        errors['country'] = 'country_unsupported'
     for field, limit in RULES['limits'].items():
         if len(result[field]) > limit:
             errors[field] = 'too_long'
-    if rule:
+    if rule and errors.get('country') is None:
         for field, required in (('state', rule['state_required']), ('city', rule['city_required']), ('zip_code', rule['postal_required'])):
             if required and not result[field]:
                 errors[field] = 'required'
@@ -80,13 +94,25 @@ def validate_address(data, *, require_phone=True):
     return result
 
 
-def paypal_shipping_address(snapshot):
+def stripe_shipping_address(snapshot):
     data = validate_address(snapshot or {})
     first, second = street_lines(data['detail_address'])
-    address = {'country_code': RULES['countries'][data['country']]['paypal_country_code'], 'address_line_1': first}
+    address = {
+        'country': data['country'],
+        'line1': first,
+    }
     if second:
-        address['address_line_2'] = second
-    for source, target in (('state', 'admin_area_1'), ('city', 'admin_area_2'), ('zip_code', 'postal_code')):
-        if data[source]:
-            address[target] = data[source]
-    return address
+        address['line2'] = second
+    if data['city']:
+        address['city'] = data['city']
+    if data['state']:
+        address['state'] = data['state']
+    if data['zip_code']:
+        address['postal_code'] = data['zip_code']
+    shipping = {
+        'name': data['recipient_name'],
+        'address': address,
+    }
+    if data['phone']:
+        shipping['phone'] = data['phone']
+    return shipping

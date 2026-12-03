@@ -1,37 +1,26 @@
+"""Public financial transparency ledger (AWS cloud costs + standardized ledger entries)."""
 import asyncio
 import datetime
+from decimal import Decimal
 import hashlib
 import re
-from decimal import Decimal
 from typing import Any
 
 import boto3
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
-import models
 from config import settings
 from database import SessionLocal, get_db
-from payment_utils import get_paypal_transactions_api, anonymize_email, anonymize_name
+import models
 
 router = APIRouter(prefix="/api/public", tags=["ledger"])
 legacy_open_router = APIRouter(prefix="/api/open", tags=["ledger"])
 
-PAYPAL_SOURCE = "PayPal Reporting API"
 AWS_SOURCE = "AWS Cost Explorer"
-PAYPAL_SUCCESS_STATUSES = {"S", "SUCCESS", "COMPLETED"}
 PUBLIC_LEDGER_STATUSES = {"posted", "estimated"}
-PUBLIC_LEDGER_PROVIDERS = {"paypal", "aws", "bank"}
-PAYPAL_PUBLIC_CATEGORIES = {
-    "payment": "Payments",
-    "refund_reversal": "Refunds and reversals",
-    "fee": "Fees",
-    "transfer": "Transfers",
-    "currency_conversion": "Currency conversions",
-    "other": "Other activity",
-}
+PUBLIC_LEDGER_PROVIDERS = {"aws", "stripe", "bank"}
 
-_paypal_sync_state: dict[str, Any] = {"status": "not_synced", "last_synced_at": None}
 _aws_sync_state: dict[str, Any] = {"status": "not_synced", "last_synced_at": None}
 
 
@@ -74,23 +63,6 @@ def external_ledger_id(provider: str, external_id: str) -> str:
     return f"{provider}:{digest}"
 
 
-def parse_paypal_time(time_str: str | None) -> datetime.datetime:
-    if not time_str:
-        return utc_now()
-
-    cleaned = time_str.replace("Z", "+00:00")
-    if len(cleaned) >= 24 and (cleaned[-5] == "+" or cleaned[-5] == "-") and cleaned[-3] != ":":
-        cleaned = cleaned[:-2] + ":" + cleaned[-2:]
-
-    try:
-        parsed = datetime.datetime.fromisoformat(cleaned)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
-        return parsed
-    except Exception:
-        return utc_now()
-
-
 def parse_aws_date(date_str: str) -> datetime.datetime:
     try:
         parsed = datetime.date.fromisoformat(date_str)
@@ -99,22 +71,18 @@ def parse_aws_date(date_str: str) -> datetime.datetime:
         return utc_now()
 
 
-def paypal_public_status(raw_status: str | None) -> str:
-    if raw_status in PAYPAL_SUCCESS_STATUSES:
-        return "posted"
-    if raw_status in {"P", "PENDING"}:
-        return "pending"
-    return "failed" if raw_status else "unknown"
-
-
 def upsert_external_entry(db: Session, values: dict[str, Any]) -> str:
     provider = values["provider"]
     external_id = values["external_id"]
     entry_id = external_ledger_id(provider, external_id)
-    existing = db.query(models.ExternalLedgerEntry).filter(
-        models.ExternalLedgerEntry.provider == provider,
-        models.ExternalLedgerEntry.external_id == external_id,
-    ).first()
+    existing = (
+        db.query(models.ExternalLedgerEntry)
+        .filter(
+            models.ExternalLedgerEntry.provider == provider,
+            models.ExternalLedgerEntry.external_id == external_id,
+        )
+        .first()
+    )
 
     now = utc_now()
     values = {**values, "id": entry_id, "updated_at": now}
@@ -161,28 +129,31 @@ def record_sync_run(
 
 
 def sync_state_from_db(db: Session, provider: str, fallback: dict[str, Any]) -> dict[str, Any]:
-    run = db.query(models.LedgerSyncRun).filter(
-        models.LedgerSyncRun.provider == provider
-    ).order_by(models.LedgerSyncRun.started_at.desc()).first()
+    run = (
+        db.query(models.LedgerSyncRun)
+        .filter(models.LedgerSyncRun.provider == provider)
+        .order_by(models.LedgerSyncRun.started_at.desc())
+        .first()
+    )
 
-    # Error messages and provider responses can contain customer identifiers.
-    # Keep them in the internal sync log, never in the public response.
     status = run.status if run else fallback.get("status")
     return {
         "status": status if status in {"ok", "error", "not_synced", "not_configured", "skipped"} else "unknown",
         "last_synced_at": (
             isoformat_z(run.finished_at or run.started_at) if run else fallback.get("last_synced_at")
-        ) if status == "ok" else None,
+        )
+        if status == "ok"
+        else None,
     }
 
 
 def public_entry_from_model(entry: models.ExternalLedgerEntry) -> dict[str, Any]:
-    if entry.provider == "paypal":
-        raise ValueError("PayPal entries must be aggregated before publication")
     posted_at = entry.posted_at or entry.created_at or utc_now()
     amount = round(entry.amount or 0.0, 2)
-    public_type = entry.entry_type if entry.entry_type in {"revenue", "expense"} else (
-        "revenue" if amount >= 0 else "expense"
+    public_type = (
+        entry.entry_type
+        if entry.entry_type in {"revenue", "expense"}
+        else ("revenue" if amount >= 0 else "expense")
     )
 
     result = {
@@ -219,68 +190,17 @@ def public_currency(value: str | None) -> str:
     return currency if re.fullmatch(r"[A-Z]{3}", currency) else "XXX"
 
 
-def paypal_public_category(entry: models.ExternalLedgerEntry) -> str:
-    # Existing records all used category=payment. Recover refunds from the
-    # structured event code without ever inspecting or publishing free text.
-    payload = entry.raw_payload if isinstance(entry.raw_payload, dict) else {}
-    event_code = str(payload.get("event_code") or "")
-    if re.fullmatch(r"T[0-9]{4}", event_code):
-        # PayPal's documented accounting event groups:
-        # https://developer.paypal.com/reports/reference/t-codes
-        return {
-            "T00": "payment", "T01": "fee", "T02": "currency_conversion",
-            "T03": "transfer", "T04": "transfer", "T17": "transfer",
-            "T20": "transfer", "T11": "refund_reversal",
-        }.get(event_code[:3], "other")
-    return entry.category if entry.category in PAYPAL_PUBLIC_CATEGORIES else "other"
-
-
-def public_paypal_monthly_entries(rows: list[models.ExternalLedgerEntry]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str, str], dict[str, Decimal]] = {}
-    for row in rows:
-        posted_at = row.posted_at or row.created_at
-        if posted_at is None:
-            continue
-        if posted_at.tzinfo is None:
-            posted_at = posted_at.replace(tzinfo=datetime.timezone.utc)
-        month = posted_at.astimezone(datetime.timezone.utc).strftime("%Y-%m")
-        key = (month, public_currency(row.currency), paypal_public_category(row))
-        totals = groups.setdefault(key, {"revenue": Decimal(0), "expense": Decimal(0)})
-        amount = Decimal(str(row.amount or 0))
-        totals["revenue" if amount >= 0 else "expense"] += amount
-
-    entries = []
-    for (month, currency, category), totals in sorted(groups.items(), reverse=True):
-        revenue = round(totals["revenue"], 2)
-        expense = round(totals["expense"], 2)
-        amount = revenue + expense
-        # Explicit allowlist: no fields are copied from a transaction record.
-        entries.append({
-            "id": f"paypal-monthly:{month}:{currency}:{category}",
-            "date": month,
-            "aggregation": "monthly",
-            "type": "revenue" if amount >= 0 else "expense",
-            "provider": "paypal",
-            "category": category,
-            "source": PAYPAL_SOURCE,
-            "desc": PAYPAL_PUBLIC_CATEGORIES[category],
-            "amount": format_money(amount, currency),
-            "amount_value": float(amount),
-            "revenue_value": float(revenue),
-            "expense_value": float(expense),
-            "currency": currency,
-            "status": "posted",
-        })
-    return entries
-
-
 def public_external_entries(db: Session) -> list[dict[str, Any]]:
-    rows = db.query(models.ExternalLedgerEntry).filter(
-        models.ExternalLedgerEntry.provider.in_(PUBLIC_LEDGER_PROVIDERS),
-        models.ExternalLedgerEntry.status.in_(PUBLIC_LEDGER_STATUSES)
-    ).order_by(models.ExternalLedgerEntry.posted_at.desc()).all()
-    entries = [public_entry_from_model(row) for row in rows if row.provider != "paypal"]
-    entries.extend(public_paypal_monthly_entries([row for row in rows if row.provider == "paypal"]))
+    rows = (
+        db.query(models.ExternalLedgerEntry)
+        .filter(
+            models.ExternalLedgerEntry.provider.in_(PUBLIC_LEDGER_PROVIDERS),
+            models.ExternalLedgerEntry.status.in_(PUBLIC_LEDGER_STATUSES),
+        )
+        .order_by(models.ExternalLedgerEntry.posted_at.desc())
+        .all()
+    )
+    entries = [public_entry_from_model(row) for row in rows]
     return sorted(entries, key=lambda entry: (entry["date"], entry["id"]), reverse=True)
 
 
@@ -309,7 +229,6 @@ def build_summary(entries: list[dict[str, Any]], provider: str | None = None) ->
             "expense": format_money(expense_value, currency),
             "expense_value": expense_value,
         }
-    # Preserve single-currency consumers without inventing an exchange rate.
     single = next(iter(by_currency.values())) if len(by_currency) == 1 else {}
     return {
         "count": len(scoped),
@@ -324,7 +243,9 @@ def build_summary(entries: list[dict[str, Any]], provider: str | None = None) ->
     }
 
 
-def fetch_aws_cost_explorer_entries() -> tuple[list[dict[str, Any]], str, datetime.datetime | None, datetime.datetime | None]:
+def fetch_aws_cost_explorer_entries() -> tuple[
+    list[dict[str, Any]], str, datetime.datetime | None, datetime.datetime | None
+]:
     if not settings.AWS_ACCESS_KEY_ID or not settings.AWS_SECRET_ACCESS_KEY:
         print("[!] AWS credentials not configured. Skipping Cost Explorer query.")
         return [], "not_configured", None, None
@@ -449,148 +370,7 @@ def sync_aws_billing_job() -> None:
         db.close()
 
 
-def sync_paypal_transactions_job() -> None:
-    global _paypal_sync_state
-
-    print("[*] Starting PayPal transactions synchronization job...")
-    db = SessionLocal()
-    started_at = utc_now()
-    now_dt = utc_now()
-    lookback_days = max(1, settings.LEDGER_PAYPAL_LOOKBACK_DAYS)
-    start_dt = now_dt - datetime.timedelta(days=lookback_days)
-
-    try:
-        if not settings.PAYPAL_CLIENT_ID or not settings.PAYPAL_SECRET:
-            print("[!] PayPal credentials are not configured in settings. Skipping reporting query.")
-            record_sync_run(
-                db,
-                provider="paypal",
-                source=PAYPAL_SOURCE,
-                status="not_configured",
-                started_at=started_at,
-                range_start=start_dt,
-                range_end=now_dt,
-                error_message="PayPal credentials are not configured",
-                metadata_json={"lookback_days": lookback_days},
-            )
-            db.commit()
-            _paypal_sync_state = {
-                "status": "not_configured",
-                "last_synced_at": None,
-                "message": "PayPal credentials are not configured",
-            }
-            return
-
-        start_str = start_dt.strftime("%Y-%m-%dT00:00:00Z")
-        end_str = now_dt.strftime("%Y-%m-%dT23:59:59Z")
-
-        print(f"[*] Querying PayPal Reporting API from {start_str} to {end_str}")
-        data = get_paypal_transactions_api(start_str, end_str)
-        details = data.get("transaction_details", [])
-        print(f"[*] Retrieved {len(details)} raw transaction records from PayPal.")
-
-        inserted = 0
-        updated = 0
-        synced_at = utc_now()
-        for item in details:
-            info = item.get("transaction_info", {})
-            payer = item.get("payer_info", {})
-            tx_id = info.get("transaction_id")
-            if not tx_id:
-                continue
-
-            gross_amount = float(info.get("transaction_amount", {}).get("value", 0.0))
-            fee_amount = float(info.get("fee_amount", {}).get("value", 0.0))
-            net_amount = round(gross_amount + fee_amount, 2)
-            currency = info.get("transaction_amount", {}).get("currency_code", "USD")
-
-            payer_email = payer.get("payer_email", "")
-            payer_name_dict = payer.get("payer_name", {})
-            given_name = payer_name_dict.get("given_name", "")
-            surname = payer_name_dict.get("surname", "")
-            masked_email = anonymize_email(payer_email) if payer_email else None
-            masked_name = anonymize_name(given_name, surname) if (given_name or surname) else None
-
-            event_code = info.get("transaction_event_code", "")
-            raw_status = info.get("transaction_status")
-            desc = info.get("transaction_subject", "")
-            if not desc:
-                if event_code.startswith("T00"):
-                    desc = "PayPal Payment"
-                elif event_code.startswith("T11"):
-                    desc = "Refund/Reversal"
-                else:
-                    desc = "PayPal Transaction"
-            if masked_name:
-                desc = f"{desc} - {masked_name}"
-
-            posted_at = parse_paypal_time(info.get("transaction_initiation_date"))
-            result = upsert_external_entry(
-                db,
-                {
-                    "provider": "paypal",
-                    "provider_account": masked_email,
-                    "external_id": tx_id,
-                    "entry_type": "revenue" if net_amount >= 0 else "expense",
-                    "category": "payment",
-                    "amount": net_amount,
-                    "gross_amount": round(gross_amount, 2),
-                    "fee_amount": round(fee_amount, 2),
-                    "net_amount": net_amount,
-                    "currency": currency,
-                    "description": desc,
-                    "public_description": desc,
-                    "status": paypal_public_status(raw_status),
-                    "source": PAYPAL_SOURCE,
-                    "posted_at": posted_at,
-                    "period_start": None,
-                    "period_end": None,
-                    "synced_at": synced_at,
-                    "raw_payload": {
-                        "event_code": event_code,
-                        "raw_status": raw_status,
-                        "masked_payer_email": masked_email,
-                        "masked_payer_name": masked_name,
-                    },
-                },
-            )
-            if result == "inserted":
-                inserted += 1
-            else:
-                updated += 1
-
-        record_sync_run(
-            db,
-            provider="paypal",
-            source=PAYPAL_SOURCE,
-            status="ok",
-            started_at=started_at,
-            range_start=start_dt,
-            range_end=now_dt,
-            records_inserted=inserted,
-            records_updated=updated,
-            metadata_json={"lookback_days": lookback_days},
-        )
-        db.commit()
-
-        _paypal_sync_state = {
-            "status": "ok",
-            "last_synced_at": isoformat_z(started_at),
-            "records_inserted": inserted,
-            "records_updated": updated,
-            "lookback_days": lookback_days,
-        }
-        print(f"[*] PayPal sync complete. Inserted {inserted}, updated {updated}.")
-    except Exception as e:
-        db.rollback()
-        _paypal_sync_state = {"status": "error", "last_synced_at": None, "message": str(e)}
-        print(f"[!] PayPal transactions sync failed: {e}")
-    finally:
-        db.close()
-
-
 def sync_ledger_sources_once() -> None:
-    sync_paypal_transactions_job()
     sync_aws_billing_job()
 
 
@@ -604,10 +384,6 @@ async def start_ledger_sync_job() -> None:
         await asyncio.sleep(settings.LEDGER_SYNC_INTERVAL_SECONDS)
 
 
-async def start_paypal_sync_job() -> None:
-    await start_ledger_sync_job()
-
-
 @legacy_open_router.get("/ledger", include_in_schema=False)
 @router.get("/ledger")
 async def get_public_ledger(response: Response, db: Session = Depends(get_db)):
@@ -618,17 +394,13 @@ async def get_public_ledger(response: Response, db: Session = Depends(get_db)):
         "entries": entries,
         "summaries": {
             "all": build_summary(entries),
-            "paypal": build_summary(entries, "paypal"),
             "aws": build_summary(entries, "aws"),
+            "stripe": build_summary(entries, "stripe"),
         },
         "sync": {
             "mode": "daily_api_snapshot",
             "interval_seconds": settings.LEDGER_SYNC_INTERVAL_SECONDS,
             "generated_at": isoformat_z(),
-            "paypal": {
-                **sync_state_from_db(db, "paypal", _paypal_sync_state),
-                "lookback_days": settings.LEDGER_PAYPAL_LOOKBACK_DAYS,
-            },
             "aws": {
                 **sync_state_from_db(db, "aws", _aws_sync_state),
                 "lookback_days": settings.LEDGER_AWS_LOOKBACK_DAYS,

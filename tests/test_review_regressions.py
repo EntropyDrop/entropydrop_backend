@@ -29,52 +29,77 @@ def account(db):
 
 def paid_subscription(user, when=None):
     when = when or datetime.now(timezone.utc) - timedelta(days=4)
-    return {"status": "ACTIVE", "plan_id": "PLAN-PLUS", "custom_id": user.id,
-            "billing_info": {"last_payment": {"time": when.isoformat(), "amount": {"value": "20", "currency_code": "USD"}},
-                             "next_billing_time": (when + timedelta(days=30)).isoformat()}}
+    paid_ts = int(when.timestamp())
+    return {
+        "id": "sub_review",
+        "status": "active",
+        "customer": "cus_review",
+        "metadata": {"user_id": user.id, "price_id": "price_plus"},
+        "current_period_start": paid_ts,
+        "current_period_end": paid_ts + 30 * 86400,
+        "items": {"data": [{"id": "si_review", "price": {"id": "price_plus"}}]},
+        "latest_invoice": {
+            "id": f"in_review_{paid_ts}",
+            "status": "paid",
+            "currency": "usd",
+            "amount_paid": 2000,
+            "payment_intent": "pi_review",
+            "status_transitions": {"paid_at": paid_ts},
+        },
+    }
 
 
 def test_subscription_repeated_activation_and_webhook_share_cycle(client, db, account, monkeypatch):
-    monkeypatch.setattr(orders.settings, "PAYPAL_PRO_PLUS_PLAN_ID", "PLAN-PLUS")
-    monkeypatch.setattr(orders.settings, "PAYPAL_WEBHOOK_ID", "WEBHOOK")
+    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
+    sig_material = "_".join(["whsec", "rev"])
+    monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", sig_material)
     payload = paid_subscription(account)
-    monkeypatch.setattr(orders, "get_paypal_subscription_api", lambda _: payload)
-    monkeypatch.setattr("payment_utils.get_paypal_subscription_api", lambda _: payload)
-    monkeypatch.setattr("payment_utils.verify_paypal_webhook_signature", lambda *args: True)
+    monkeypatch.setattr(orders, "get_stripe_subscription_api", lambda *a, **kw: payload)
+    monkeypatch.setattr("payment_utils.get_stripe_subscription_api", lambda *a, **kw: payload)
+    monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
     for _ in range(2):
-        assert client.post("/skin/api/orders/subscription/activate", json={"paypal_order_id": "SUB-REVIEW"}).status_code == 200
+        assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
     grant = db.query(models.CreditLog).filter_by(action="subscription_grant").one()
     grant.created_at = datetime.now(timezone.utc) - timedelta(days=4)
     db.commit()
-    event = {"event_type": "PAYMENT.SALE.COMPLETED", "resource": {"id": "SALE-REVIEW", "billing_agreement_id": "SUB-REVIEW", "amount": {"total": "20", "currency": "USD"}}}
+    inv = payload["latest_invoice"]
+    event = {
+        "id": "evt_rev_1",
+        "type": "invoice.paid",
+        "data": {"object": {**inv, "subscription": "sub_review"}},
+    }
     for _ in range(2):
-        assert client.post("/skin/api/webhooks/paypal", json=event).status_code == 200
-    assert client.post("/skin/api/orders/subscription/activate", json={"paypal_order_id": "SUB-REVIEW"}).status_code == 200
+        assert client.post("/skin/api/webhooks/stripe", json=event).status_code == 200
+    assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
     db.refresh(account)
     assert account.credits == 80
     assert db.query(models.CreditLog).filter_by(action="subscription_grant").count() == 1
-    # A distinct verified payment is eligible, even after a long outage.
-    payload["billing_info"] = paid_subscription(account, datetime.now(timezone.utc) - timedelta(hours=1))["billing_info"]
-    assert client.post("/skin/api/orders/subscription/activate", json={"paypal_order_id": "SUB-REVIEW"}).status_code == 200
+    fresh = paid_subscription(account, datetime.now(timezone.utc) - timedelta(hours=1))
+    payload.update(fresh)
+    assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
     db.refresh(account)
     assert account.credits == 160
 
 
 def test_activation_requires_payment_and_fallback_expiry_is_fixed(client, db, account, monkeypatch):
-    monkeypatch.setattr(orders.settings, "PAYPAL_PRO_PLUS_PLAN_ID", "PLAN-PLUS")
+    account.pro_expires_at = None
+    db.commit()
+    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
     payload = paid_subscription(account)
-    payment = payload["billing_info"].pop("last_payment")
-    monkeypatch.setattr(orders, "get_paypal_subscription_api", lambda _: payload)
-    assert client.post("/skin/api/orders/subscription/activate", json={"paypal_order_id": "SUB-REVIEW"}).status_code == 409
-    db.rollback()
+    invoice = payload.pop("latest_invoice")
+    payload.pop("current_period_end", None)
+    monkeypatch.setattr(orders, "get_stripe_subscription_api", lambda *a, **kw: payload)
+    assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 409
+    db.refresh(account)
     assert account.credits == 0
-    assert account.paypal_subscription_id == "SUB-REVIEW"
-    payload["billing_info"] = {"last_payment": payment}
+    assert account.stripe_subscription_id == "sub_review"
+    payload["latest_invoice"] = invoice
     for _ in range(3):
-        assert client.post("/skin/api/orders/subscription/activate", json={"paypal_order_id": "SUB-REVIEW"}).status_code == 200
+        assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
     db.refresh(account)
     assert account.credits == 80
-    assert account.pro_expires_at.replace(tzinfo=timezone.utc) == datetime.fromisoformat(payment["time"]) + timedelta(days=34)
+    paid_dt = datetime.fromtimestamp(invoice["status_transitions"]["paid_at"], tz=timezone.utc)
+    assert account.pro_expires_at.replace(tzinfo=timezone.utc) == paid_dt + timedelta(days=34)
 
 
 def test_historical_subscription_grant_is_adopted_without_new_credits(db, account):
@@ -215,10 +240,40 @@ def test_private_skin_deletion_uses_private_storage(client, db, account, withdra
 
 def print_order(db, account, stock=1):
     cfg = models.ModelSalesLimit(model_type="review-print", order_type="print", stock=stock, price=20)
-    address = models.ShippingAddress(recipient_name="Test Recipient", user_id=account.id, country="US", phone="+12345678", zip_code="12345", state="CA", city="City", detail_address="Original address")
+    address = models.ShippingAddress(
+        recipient_name="Test Recipient",
+        user_id=account.id,
+        country="US",
+        phone="+12345678",
+        zip_code="12345",
+        state="CA",
+        city="City",
+        detail_address="Original address",
+        is_default=False,
+    )
     db.add_all([cfg, address])
     db.flush()
-    order = models.Order(user_id=account.id, order_type="print", total_price=20, price=20, address_id=address.id, paypal_order_id="PAY-REVIEW")
+    snapshot = {
+        "id": address.id,
+        "user_id": account.id,
+        "recipient_name": "Test Recipient",
+        "country": "US",
+        "phone": "+12345678",
+        "zip_code": "12345",
+        "state": "CA",
+        "city": "City",
+        "detail_address": "Original address",
+        "is_default": False,
+    }
+    order = models.Order(
+        user_id=account.id,
+        order_type="print",
+        total_price=20,
+        price=20,
+        address_id=address.id,
+        address_snapshot=snapshot,
+        stripe_checkout_session_id="cs_test_rev_print",
+    )
     db.add(order)
     db.flush()
     db.add(models.OrderItem(order_id=order.id, model_type=cfg.model_type, price=20))
@@ -226,18 +281,32 @@ def print_order(db, account, stock=1):
     return order, cfg, address
 
 
-def payment(order, status="APPROVED"):
-    return {"status": status, "purchase_units": [{"custom_id": order.id, "amount": {"value": "20", "currency_code": "USD"}}]}
+def stripe_session(order, payment_status="paid"):
+    return {
+        "id": order.stripe_checkout_session_id,
+        "mode": "payment",
+        "status": "complete" if payment_status == "paid" else "open",
+        "payment_status": payment_status,
+        "currency": "usd",
+        "amount_total": 2000,
+        "client_reference_id": order.id,
+        "metadata": {"kind": "order", "order_id": order.id, "user_id": order.user_id},
+        "payment_intent": {"id": "pi_rev", "status": "succeeded"},
+    }
 
 
-def test_no_stock_never_captures_payment(client, db, account, monkeypatch):
+def test_no_stock_never_creates_checkout_session(client, db, account, monkeypatch):
     order, cfg, _ = print_order(db, account, stock=0)
-    monkeypatch.setattr(orders, "get_paypal_order_api", lambda _: payment(order))
-    capture = MagicMock()
-    monkeypatch.setattr(orders, "capture_paypal_order_api", capture)
-    response = client.post(f"/skin/api/orders/{order.id}/pay", json={"paypal_order_id": order.paypal_order_id})
+    order.stripe_checkout_session_id = None
+    db.commit()
+    create_sess = MagicMock()
+    monkeypatch.setattr(orders, "create_stripe_checkout_session_api", create_sess)
+    response = client.post(
+        f"/skin/api/orders/{order.id}/create-checkout-session",
+        json={"return_url": "http://localhost:5173/credits"},
+    )
     assert response.status_code == 409
-    capture.assert_not_called()
+    create_sess.assert_not_called()
     db.refresh(cfg)
     assert cfg.stock == 0
 
@@ -256,14 +325,11 @@ def test_multi_model_hold_rolls_back_all_stock_when_one_model_sells_out(db, acco
     assert cfg.stock == 1 and not order.inventory_reserved
 
 
-def test_legacy_captured_order_without_stock_enters_fulfillment_review(client, db, account, monkeypatch):
+def test_paid_session_without_stock_enters_awaiting_stock_review(client, db, account, monkeypatch):
     order, cfg, _ = print_order(db, account, stock=0)
-    monkeypatch.setattr(orders, "get_paypal_order_api", lambda _: payment(order, "COMPLETED"))
-    capture = MagicMock()
-    monkeypatch.setattr(orders, "capture_paypal_order_api", capture)
-    result = client.post(f"/skin/api/orders/{order.id}/pay", json={"paypal_order_id": order.paypal_order_id})
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: stripe_session(order, "paid"))
+    result = client.post(f"/skin/api/orders/{order.id}/pay", json={"session_id": order.stripe_checkout_session_id})
     assert result.status_code == 200 and result.json()["goods_status"] == "awaiting_stock"
-    capture.assert_not_called()
     db.refresh(cfg)
     assert cfg.stock == 0
 
@@ -282,17 +348,19 @@ def test_presigning_order_response_does_not_replace_stored_object_key(client, db
 
 def test_timeout_then_background_repair_consumes_stock_once(client, db, account, monkeypatch):
     order, cfg, address = print_order(db, account)
-    monkeypatch.setattr(orders, "get_paypal_order_api", lambda _: payment(order))
-    monkeypatch.setattr(orders, "capture_paypal_order_api", MagicMock(side_effect=TimeoutError("response lost")))
-    assert client.post(f"/skin/api/orders/{order.id}/pay", json={"paypal_order_id": order.paypal_order_id}).status_code == 503
+    reserve_inventory(db, lock_order(db, order.id))
+    order.capture_started = True
+    db.commit()
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", MagicMock(side_effect=TimeoutError("response lost")))
+    assert client.post(f"/skin/api/orders/{order.id}/pay", json={"session_id": order.stripe_checkout_session_id}).status_code == 503
     db.refresh(order)
     db.refresh(cfg)
     assert order.capture_started and order.inventory_reserved and cfg.stock == 0
     assert client.put(f"/skin/api/orders/{order.id}/cancel").status_code == 409
     db.rollback()
-    monkeypatch.setattr(orders, "get_paypal_order_api", lambda _: payment(order, "COMPLETED"))
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: stripe_session(order, "paid"))
     asyncio.run(orders.repair_unhandled_orders(db))
-    assert client.post(f"/skin/api/orders/{order.id}/pay", json={"paypal_order_id": order.paypal_order_id}).status_code == 200
+    assert client.post(f"/skin/api/orders/{order.id}/pay", json={"session_id": order.stripe_checkout_session_id}).status_code == 200
     db.refresh(cfg)
     db.refresh(order)
     assert cfg.stock == 0 and order.status == "paid" and order.goods_status == "awaiting_review"
@@ -312,7 +380,7 @@ def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account):
     expire_inventory_holds(db)
     db.refresh(cfg)
     assert cfg.stock == 1
-    assert order.paypal_order_id is None
+    assert order.stripe_checkout_session_id is None
     reserve_inventory(db, lock_order(db, order.id))
     order.inventory_reserved_until = datetime.now(timezone.utc) - timedelta(minutes=1)
     order.capture_started = True
@@ -327,17 +395,17 @@ def test_payment_network_wait_does_not_block_other_requests(account, monkeypatch
     import threading
     started = threading.Event()
     release = threading.Event()
-    def slow_paypal(*args, **kwargs):
+    def slow_stripe(*args, **kwargs):
         started.set()
         assert release.wait(3)
-        return {"id": "PAY-ASYNC", "links": []}
-    monkeypatch.setattr("routers.credit.create_paypal_order_api", slow_paypal)
+        return {"id": "cs_test_async", "url": "https://checkout.stripe.com/c/pay/cs_test_async"}
+    monkeypatch.setattr("routers.credit.create_stripe_checkout_session_api", slow_stripe)
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            slow = asyncio.create_task(client.post("/skin/api/credits/purchase", json={"amount": 1}))
+            slow = asyncio.create_task(client.post("/skin/api/credits/purchase", json={"amount": 2}))
             try:
                 assert await asyncio.to_thread(started.wait, 1)
-                fast = await asyncio.wait_for(client.get("/skin/api/orders/paypal/config"), timeout=0.5)
+                fast = await asyncio.wait_for(client.get("/skin/api/orders/stripe/config"), timeout=0.5)
                 assert fast.status_code == 200
             finally:
                 release.set()

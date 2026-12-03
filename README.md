@@ -56,26 +56,12 @@ and `.local/` directories.
   printing download terms are now Section 18 of the Terms of Service, so users
   see the Terms of Service confirmation again at their next sign-in. The reset is
   irreversible. Run migrations, then deploy the API and the frontend together.
-- Revision `d7a2f93e5b14` makes creator withdrawals manual. Requests reserve the creator's balance; an administrator sends
-  the Stripe transfer and records its receipt and fee (`POST /api/creators/manage/payouts/{id}/transfer`), which marks the request
-  paid and deducts the requested amount; the fee is taken out of that amount. PayPal Payouts, its reconciliation job and
-  `PAYPAL_PAYOUTS_ENABLED` are gone. The migration renames `creator_payouts.paypal_email` to `payout_email`; confirm no old PayPal
-  payout is still in flight before deploying.
+- Revision `d4b81f92a3c7` switches the entire payment, subscription, refund, and public ledger stack from PayPal to Stripe, retires creator referral promo codes and creator payouts, and restricts physical figure fulfillment to US-only DDP (`SUPPORTED_SHIPPING_COUNTRIES=US`).
 - Keep real credentials in your deployment secret manager or local `.env` files.
 - Do not commit `.env`, `.env.prod`, private keys, virtualenvs, coverage output, or deployment scripts with environment-specific details.
 - Run migrations with `alembic upgrade head` before starting new API versions.
-- Revision `a8e6c4d20918` adds payment idempotency, inventory holds, shipping
-  address snapshots, and durable skin withdrawal state. Upgrade the database
-  before restarting the API and `background_service.py`. It does not change
-  the monolithic Space Protobuf v5 constraint.
-- Print checkout reserves stock for 30 minutes. A capture with an uncertain
-  result keeps its stock until PayPal reconciliation; do not manually release
-  those holds. The background worker reconciles payments every minute.
-  Historical completed payments without available stock use
-  `goods_status=awaiting_stock` for fulfillment review.
-- Shipping addresses are copied into orders. The migration backfills existing
-  orders from available address-book records; previously deleted addresses
-  cannot be reconstructed from this database.
+- Print checkout reserves stock for 30 minutes. An uncertain confirmation keeps its stock hold until Stripe reconciliation; do not manually release those holds. The background worker reconciles payments every minute. Historical completed payments without available stock use `goods_status=awaiting_stock` for fulfillment review.
+- Shipping addresses are copied into orders from the user's saved US address book (`shipping_source: address_book`).
 - Skin visibility is chosen at creation and cannot be changed afterward.
   There are no public-to-private or private-to-public conversion endpoints.
 - Public skin deletion requires `AWS_CLOUDFRONT_DISTRIBUTION_ID` when
@@ -85,44 +71,18 @@ and `.local/` directories.
   after CloudFront reports completion. Previously downloaded/browser-cached
   copies cannot be recalled. Legacy external asset URLs require storage
   migration before withdrawal.
-- Subscription approval alone does not grant credits. A verified PayPal
-  `billing_info.last_payment` identifies the paid cycle. Approval preceding
-  the first payment preserves the owner binding for the subsequent webhook.
+- Subscription checkout session creation alone does not grant credits. A verified paid Stripe invoice (`invoice.paid` / `latest_invoice`) identifies the paid billing cycle.
 
 ## Subscription cancellation and checkout recovery
 
-Apply migration `e1b75a09c632` before deploying this API and background worker.
-It preserves existing user subscription fields and backfills a separate
-`paypal_subscriptions` contract history. A stored `CANCELLED` display value alone
-is not treated as provider confirmation. The migration does not call PayPal or
-cancel any existing subscriptions. Historical contracts whose IDs were already
-overwritten must be reconciled from PayPal; the migration cannot reconstruct them.
+Apply migration `d4b81f92a3c7` before deploying this API and background worker.
+Checkout requests lock the owner row, persist a request ID before contacting Stripe, and reuse open Checkout Sessions for the same tier. Switching tiers expires any open session for a different tier; active Pro Plus subscriptions upgrade in-place to Pro Max via Stripe Subscription modification.
 
-Checkout requests lock the owner row, persist a request ID before contacting
-PayPal, and reuse pending approval links. Retries keep the same request ID and
-original plan/return URL. An unresolved creation older than 71 hours requires
-manual PayPal reconciliation; it must not be retried with a new request ID.
-PayPal documents a [72-hour idempotency retention period](https://developer.paypal.com/api/subscriptions/v1/subscriptions-create).
+Cancellation records its intent before external calls and attempts every known contract in `stripe_subscriptions`. HTTP 200 means every known contract is confirmed terminal; HTTP 503 means confirmation is incomplete and the worker will retry. `cancellation_pending` is a local display status that keeps the cancellation control available. Paid credits and remaining Pro time are preserved. Keep `background_service.py` running for the one-minute retry job.
 
-Cancellation records its intent before external calls and attempts every known
-contract, including pending and suspended subscriptions. HTTP 200 means every
-known contract is confirmed terminal; HTTP 503 means confirmation is incomplete
-and the worker will retry. `CANCELLATION_PENDING` is a local display status that
-keeps the cancellation control available. Paid credits and remaining Pro time
-are preserved. Keep `background_service.py` running for the one-minute retry job.
+Webhooks (`POST /api/webhooks/stripe`) verify `Stripe-Signature` HMAC-SHA256 (`t=...,v1=...`) and update the matching contract rather than replacing the selected one. Provider-confirmed terminal states cannot be restored by delayed events. These operations stop further renewal; they do not automatically refund a payment already collected by Stripe.
 
-Callbacks update the matching contract rather than replacing the selected one.
-Provider-confirmed terminal states cannot be restored by delayed events. Legacy
-duplicate approvals and approvals predating a user's cancellation request are
-recorded and cancelled; a completed payment still enters the payment ledger.
-These operations stop further renewal; they do not automatically refund a
-payment already collected by PayPal.
-
-Deploy the API and worker with the migration, then the frontend cancellation
-controls. Avoid running the previous billing code concurrently after reopening
-checkout. Regression coverage is in `tests/test_subscription_lifecycle.py` and
-`tests/test_subscription_postgres.py`; the latter uses disposable PostgreSQL
-databases selected by `REVIEW_POSTGRES_URL`.
+Deploy the API and worker with the migration, then the frontend cancellation controls. Regression coverage is in `tests/test_subscription_lifecycle.py` and `tests/test_subscription_postgres.py`; the latter uses disposable PostgreSQL databases selected by `REVIEW_POSTGRES_URL`.
 
 ## Model credit pricing
 
@@ -205,22 +165,9 @@ revocable full-Space key contract. Expired request rows are pruned on new reques
 
 ### Figure kit review and refunds
 
-Apply migration `a4e19c7d8032` before starting this version. Figure orders paid
-through the checkout enter human review. Administrators listed in `ADMIN_EMAILS`
-can use `/figure/manage` and the protected `/api/figure/orders` endpoints to
-approve, reject with a reason, produce, ship with tracking, and complete orders.
-Rejection applies to the entire paid order and requests a full PayPal refund.
-The decision and customer mailbox notification commit before the payment call;
-only a verified completed refund marks the order refunded. Refunds preserve the
-same idempotency key across retries and restore known consumed stock once.
+Figure orders paid through Stripe Checkout enter human review. Administrators listed in `ADMIN_EMAILS` can use `/figure/manage` and the protected `/api/figure/orders` endpoints to approve, reject with a reason, produce, ship with carrier/tracking (synced to the Stripe PaymentIntent), and complete orders. Rejection applies to the entire paid order and requests a full Stripe refund. The decision and customer mailbox notification commit before the payment call; only a verified `succeeded` refund marks the order refunded. Refunds preserve the same idempotency key across retries and restore known consumed stock once.
 
-Keep `background_service.py` running for payment and refund reconciliation.
-Pending refunds are checked at five-minute intervals; administrators can also
-sync them manually. Partial/multiple refunds, mismatched amounts, and unknown
-results older than six hours require manual PayPal reconciliation. Failed refund
-IDs are queried rather than issuing a second refund blindly. Existing orders
-already in production or fulfilled keep their workflow; unstarted paid orders
-enter review. Historical stock deductions without evidence are not restored.
+Keep `background_service.py` running for payment and refund reconciliation. Pending refunds are checked at five-minute intervals; administrators can also sync them manually. Partial/multiple refunds, mismatched amounts, and unknown results older than six hours require manual Stripe reconciliation. Failed refund IDs are queried rather than issuing a second refund blindly.
 
 ### CUTE-7cm kit price
 
@@ -273,46 +220,15 @@ order totals or skin files. Apply migrations before enabling the new API.
 
 The active CUTE-10cm kit catalog is installed by `a9c64e280fb1`: approximately 10 × 6.7 × 4.1 cm, one pre-cut sticker sheet, six printed body parts, one long joint and four short joints. It uses no PTFE tubes. Existing order specifications and sticker snapshots retain the model purchased.
 
-### PayPal shipping address selection
+### US DDP shipping address selection
 
-Apply migration `b7d8e9a10264` (`alembic upgrade head`) before deploying the API.
-The figure checkout defaults to `shipping_source: paypal` without an address ID.
-Legacy clients and existing orders default to `address_book` and retain their
-original shipping snapshots. PayPal and address-book carts merge separately.
-The server validates the approved PayPal order binding, amount, and shipping
-address before capture, then durably stores the address with the inventory hold.
-Missing PayPal phone numbers remain empty; address-book validation still requires
-a phone. Invalid shipping is not captured and a fresh checkout allows correction.
-PayPal addresses are saved on the order without adding them to the address book.
+Figure orders ship from Shanghai, China under Delivered Duty Paid (DDP — customs clearance and US import duties included) exclusively to United States (`US`) destinations (`SUPPORTED_SHIPPING_COUNTRIES=US`). Figure checkout requires a validated US address from the buyer's saved address book (`shipping_source: address_book`), snapshotted into the order at creation and sent to Stripe on the PaymentIntent shipping payload.
 
-Buy Now requires migration `c6a841f2309d`. It creates an order with
-`checkout_mode: buy_now`, which never merges into shopping carts. Existing
-orders and clients retain `checkout_mode: cart`. Deploy the migration and API
-before enabling the new frontend button.
+Buy Now (`checkout_mode: buy_now`) creates a standalone direct order that never merges into shopping carts (`checkout_mode: cart`).
 
 
 ## Public financial ledger
 
-`GET /api/public/ledger` and its `/api/open/ledger` and `/skin` aliases publish
-PayPal totals grouped by UTC calendar month, currency, and a fixed category.
-Categories use structured event codes (including historical refund/reversal
-records) or an allowlisted category; transaction titles are never classifiers.
-Public PayPal rows contain monthly net inflow and positive/negative flow totals,
-not payer names/emails, transaction IDs, original titles, individual timestamps,
-raw payloads or sync error details. `summaries.*.count` counts published rows.
-`by_currency` contains separate totals; legacy scalar totals are null for mixed
-currencies. No currency conversion is performed. AWS rows keep their existing
-format. Responses use `Cache-Control: no-store`.
+`GET /api/public/ledger` and its `/api/open/ledger` and `/skin` aliases publish sanitized AWS Cost Explorer, Stripe, and bank ledger summaries without exposing customer names, emails, or individual payment identifiers. Legacy `paypal` entries are purged by migration `d4b81f92a3c7` and excluded from public projections. `by_currency` contains separate totals per currency; no currency conversion is performed. Responses use `Cache-Control: no-store`.
 
-This is a read-time projection: existing internal `ExternalLedgerEntry` records
-and the PayPal synchronization/reconciliation path are unchanged. No migration
-or deletion of accounting data is needed. Deploy the backend before the updated
-frontend, and invalidate any existing public ledger API caches (including legacy
-URLs). Previously downloaded or externally cached copies cannot be recalled by
-this change. Frontend clients reject legacy individual PayPal rows and render
-fixed category labels; financial charts select a single currency.
-
-Verify with `python -m pytest -q tests/test_ledger.py tests/test_api_routes.py` in
-the isolated test environment. Tests cover all four public route aliases,
-monthly/currency/category separation, refunds, UTC boundaries, private-field
-exclusion, internal-record preservation, and sync errors.
+Verify with `python -m pytest -q tests/test_ledger.py tests/test_api_routes.py` in the isolated test environment.

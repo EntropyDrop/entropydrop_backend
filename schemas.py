@@ -4,7 +4,6 @@ from typing import Annotated, Optional, List, Literal
 from datetime import datetime
 
 class GoogleAuthRequest(BaseModel):
-    referral_token: Optional[str] = Field(None, max_length=2048)
     token: str
 
 class UpdateUsernameRequest(BaseModel):
@@ -13,6 +12,7 @@ class UpdateUsernameRequest(BaseModel):
 class UpdateProfileRequest(BaseModel):
     username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
     avatar_source: Literal["default", "google"]
+    google_picture: Optional[str] = Field(None, min_length=1, max_length=500)
     model_config = ConfigDict(extra="forbid")
 
 class UpdateMinecraftSkinRequest(BaseModel):
@@ -36,6 +36,7 @@ class UserResponse(BaseModel):
     picture: Optional[str] = None
     google_id: Optional[str] = None
     google_name: Optional[str] = None
+    confirmed_google_picture: Optional[str] = None
     avatar_source: Literal["default", "google"] = "default"
     profile_setup_completed: bool = True
     skin_url: Optional[str] = None
@@ -45,7 +46,6 @@ class UserResponse(BaseModel):
     terms_agreed: Optional[bool] = False
     is_pro: bool = False
     is_admin: bool = False
-    is_creator: bool = False
     pro_expires_at: Optional[datetime] = None
     pro_level: str = "free"
     credits: int = 0
@@ -56,8 +56,9 @@ class UserResponse(BaseModel):
     image_edit_to_skin_enabled: Optional[bool] = True
     payment_enabled: Optional[bool] = True
 
-    paypal_subscription_id: Optional[str] = None
-    paypal_subscription_status: Optional[str] = None
+    stripe_subscription_id: Optional[str] = None
+    stripe_subscription_status: Optional[str] = None
+    subscription_cancel_at_period_end: bool = False
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -162,8 +163,7 @@ from datetime import datetime
 
 class OrderBase(BaseModel):
     checkout_mode: Literal["cart", "buy_now"] = "cart"
-    # Legacy clients retain their explicitly selected website address.
-    shipping_source: Literal["address_book", "paypal"] = "address_book"
+    shipping_source: Literal["address_book"] = "address_book"
     address_id: Optional[str] = None
     order_type: str = Field("print", max_length=20) # 'print', 'subscription'
     model_config = ConfigDict(protected_namespaces=())
@@ -171,8 +171,6 @@ class OrderBase(BaseModel):
 class OrderCreate(OrderBase):
     expected_shipping_fee: Optional[Decimal] = Field(None, ge=0, le=Decimal("999999.99"), max_digits=8, decimal_places=2, allow_inf_nan=False)
     global_discount_version: Optional[int] = Field(None, ge=0, strict=True)
-    creator_code: Optional[str] = Field(None, max_length=32)
-    creator_offer_version: Optional[int] = Field(None, ge=1, strict=True)
     sticker_language: Literal["en", "zh-hans"] = "en"
     quantity: int = Field(1, ge=1, le=10, strict=True)
     log_id: Optional[str] = None # Used for direct link/Pro ordering
@@ -236,10 +234,7 @@ class OrderItemResponse(BaseModel):
 class OrderResponse(OrderBase):
     global_discount_bps: int = 0
     global_discount_amount: float = 0
-    creator_discount_amount: float = 0
     discount_amount: float = 0
-    creator_discount: Optional[dict] = None
-    creator_code_locked: bool = True
     id: str
     user_id: str
     status: str
@@ -250,19 +245,21 @@ class OrderResponse(OrderBase):
     paid_at: Optional[datetime] = None
     items: List[OrderItemResponse] = []
     address: Optional[ShippingAddressResponse] = None
-    paypal_order_id: Optional[str] = None
-    paypal_capture_id: Optional[str] = None
+    stripe_checkout_session_id: Optional[str] = None
+    stripe_payment_intent_id: Optional[str] = None
     goods_status: Optional[str] = None
     figure_review_status: Optional[str] = None
     figure_review_reason: Optional[str] = None
     figure_reviewed_at: Optional[datetime] = None
     refund_status: Optional[str] = None
+    shipping_carrier: Optional[str] = None
     tracking_number: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
 class PayRequest(BaseModel):
-    paypal_order_id: Optional[str] = None
+    session_id: Optional[str] = None
+    subscription_id: Optional[str] = None
 
 class OrderCheckoutRequest(BaseModel):
     return_url: HttpUrl
@@ -279,8 +276,8 @@ class CreditPurchaseOrder(BaseModel):
     created_at: datetime
     paid_at: Optional[datetime] = None
     total_price: Optional[float] = None
-    paypal_order_id: str
-    paypal_capture_id: Optional[str] = None
+    stripe_checkout_session_id: str
+    stripe_payment_intent_id: Optional[str] = None
 
 class PaginatedOrders(BaseModel):
     items: List[OrderResponse | CreditPurchaseOrder]

@@ -18,6 +18,7 @@ class User(Base):
     username = Column(String(100), nullable=True)  # Public site nickname
     picture = Column(String(500), nullable=True)  # Private Google picture
     google_name = Column(String(100), nullable=True)
+    confirmed_google_picture = Column(String(500), nullable=True)
     avatar_source = Column(String(10), nullable=False, default="default", server_default="default")
     profile_setup_completed = Column(Boolean, nullable=False, default=True, server_default=true())
     google_id = Column(String(100), unique=True, index=True, nullable=True) # Unique Google ID
@@ -30,19 +31,23 @@ class User(Base):
     credits = Column(Integer, default=0, nullable=False)
     last_login_date = Column(Date, nullable=True)
     terms_agreed = Column(Boolean, default=False) # Whether user agreed to terms of service
-    is_creator = Column(Boolean, nullable=False, default=False, server_default="0")
     
     # Subscription fields
     pro_expires_at = Column(DateTime(timezone=True), nullable=True)
     pro_level = Column(String(20), default="free") # free, pro-plus, pro-max
-    paypal_subscription_id = Column(String(100), unique=True, index=True, nullable=True)
-    paypal_subscription_status = Column(String(50), nullable=True) # ACTIVE, CANCELLED, etc
+    stripe_customer_id = Column(String(100), unique=True, index=True, nullable=True)
+    stripe_subscription_id = Column(String(100), unique=True, index=True, nullable=True)
+    stripe_subscription_status = Column(String(50), nullable=True) # active, canceled, past_due, CANCELLATION_PENDING, etc.
     subscription_cancel_requested_at = Column(DateTime(timezone=True), nullable=True)
     
     @property
+    def public_username(self):
+        return self.username if self.profile_setup_completed else None
+
+    @property
     def public_picture(self):
-        if self.avatar_source == "google" and not self.skin_url:
-            return self.picture
+        if self.profile_setup_completed and self.avatar_source == "google" and not self.skin_url:
+            return self.confirmed_google_picture
         return None
 
     @property
@@ -69,18 +74,22 @@ class User(Base):
         return self.is_pro
 
 
-class PaypalSubscription(Base):
-    """Durable contracts and checkout attempts; User fields are only a display pointer."""
-    __tablename__ = "paypal_subscriptions"
+class StripeSubscription(Base):
+    """Durable Stripe subscription contracts and checkout sessions; User fields are a display pointer."""
+    __tablename__ = "stripe_subscriptions"
 
     id = Column(String(100), primary_key=True, default=lambda: uuid.uuid4().hex)
-    user_id = Column(String(16), ForeignKey("users.id"), nullable=False, index=True)
-    paypal_id = Column(String(100), unique=True, nullable=True)
+    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    stripe_subscription_id = Column(String(100), unique=True, nullable=True)
+    stripe_checkout_session_id = Column(String(120), unique=True, nullable=True)
+    stripe_customer_id = Column(String(100), nullable=True)
     status = Column(String(32), nullable=False, default="CREATE_PENDING")
-    plan_id = Column(String(100), nullable=True)
-    request_id = Column(String(38), unique=True, nullable=True)
+    price_id = Column(String(100), nullable=True)
+    request_id = Column(String(64), unique=True, nullable=True)
     return_url = Column(Text, nullable=True)
-    approval_url = Column(Text, nullable=True)
+    checkout_url = Column(Text, nullable=True)
+    cancel_at_period_end = Column(Boolean, nullable=False, default=False, server_default="0")
+    current_period_end = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
     create_requested_at = Column(DateTime(timezone=True), nullable=True)
     provider_updated_at = Column(DateTime(timezone=True), nullable=True)
@@ -315,29 +324,26 @@ class Order(Base):
     price = Column(Float, nullable=False, default=60.0)
     shipping_fee = Column(Float, nullable=False, default=0.0)
     total_price = Column(Float, nullable=False, default=60.0)
-    creator_code = Column(String(32), nullable=True, index=True)
-    creator_user_id = Column(String(16), ForeignKey("users.id"), nullable=True, index=True)
     global_discount_bps = Column(Integer, nullable=False, default=0, server_default="0")
     global_discount_version = Column(Integer, nullable=False, default=0, server_default="0")
-    creator_snapshot = Column(JSON, nullable=True)
     discount_amount = Column(Float, nullable=False, default=0.0, server_default="0")
-    creator_commission = Column(Float, nullable=False, default=0.0, server_default="0")
-    creator_commission_cents = Column(Integer, nullable=False, default=0, server_default="0")
 
     paid_at = Column(DateTime(timezone=True), nullable=True) # Timestamp of successful payment
-    paypal_order_id = Column(String(100), unique=True, nullable=True, index=True)
+    stripe_checkout_session_id = Column(String(120), unique=True, nullable=True, index=True)
+    stripe_payment_intent_id = Column(String(120), nullable=True, index=True)
+    stripe_charge_id = Column(String(120), nullable=True)
+    stripe_refund_id = Column(String(120), nullable=True, unique=True)
     goods_status = Column(String(50), nullable=True, index=True)
     figure_review_status = Column(String(20), nullable=True, index=True)
     figure_review_reason = Column(Text, nullable=True)
     figure_reviewed_by = Column(String(16), nullable=True)
     figure_reviewed_at = Column(DateTime(timezone=True), nullable=True)
-    paypal_capture_id = Column(String(100), nullable=True)
-    paypal_refund_id = Column(String(100), nullable=True, unique=True)
     refund_status = Column(String(30), nullable=True)
     refund_error = Column(Text, nullable=True)
     refund_requested_at = Column(DateTime(timezone=True), nullable=True)
     refund_checked_at = Column(DateTime(timezone=True), nullable=True)
     inventory_consumed = Column(Boolean, default=False, nullable=False, server_default="0")
+    shipping_carrier = Column(String(100), nullable=True)
     tracking_number = Column(String(200), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
@@ -363,80 +369,6 @@ class FigureDiscount(Base):
         CheckConstraint("id = 1", name="ck_figure_discount_singleton"),
         CheckConstraint("discount_bps >= 0 AND discount_bps <= 9900", name="ck_figure_discount_rate"),
     )
-
-
-class CreatorCode(Base):
-    __tablename__ = "creator_codes"
-    code = Column(String(32), primary_key=True)
-    creator_name = Column(String(100), nullable=False, default="") # Legacy display name; no longer accepted or exposed.
-    creator_user_id = Column(String(16), ForeignKey("users.id"), nullable=True, index=True)
-    discount_bps = Column(Integer, nullable=False)
-    commission_bps = Column(Integer, nullable=False)
-    active = Column(Boolean, nullable=False, default=True, server_default="1")
-    expires_at = Column(DateTime(timezone=True), nullable=True)
-    version = Column(Integer, nullable=False, default=1, server_default="1")
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
-    __table_args__ = (
-        CheckConstraint("discount_bps >= 0 AND discount_bps <= 9900", name="ck_creator_discount"),
-        CheckConstraint("commission_bps >= 0 AND commission_bps <= 10000", name="ck_creator_commission"),
-    )
-
-
-class UserCreatorReferral(Base):
-    __tablename__ = "user_creator_referrals"
-    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    original_code = Column(String(32), nullable=False, index=True)
-    original_at = Column(DateTime(timezone=True), nullable=False)
-    current_code = Column(String(32), nullable=False)
-    current_clicked_at = Column(DateTime(timezone=True), nullable=False)
-    # Retained receipt expiry for audit/compatibility; the bound default never ages out.
-    current_expires_at = Column(DateTime(timezone=True), nullable=False)
-
-
-class CreatorPayout(Base):
-    __tablename__ = "creator_payouts"
-    id = Column(String(16), primary_key=True, default=generate_base58_id)
-    creator_user_id = Column(String(16), ForeignKey("users.id"), nullable=False, index=True)
-    request_key = Column(String(64), nullable=False)
-    amount_cents = Column(Integer, nullable=False)
-    currency = Column(String(3), nullable=False, default="USD")
-    payout_email = Column(String(127), nullable=False)  # Contact email we use to arrange the Stripe transfer
-    status = Column(String(32), nullable=False, default="pending_review", index=True)
-    reviewed_by = Column(String(16), ForeignKey("users.id"), nullable=True)
-    reviewed_at = Column(DateTime(timezone=True), nullable=True)
-    review_note = Column(String(500), nullable=True)
-    # Manual withdrawals: the fee is deducted from amount_cents, so the creator receives amount_cents - fee_cents.
-    fee_cents = Column(Integer, nullable=True)
-    transfer_reference = Column(String(100), nullable=True, unique=True)  # Stripe transfer receipt
-    paid_at = Column(DateTime(timezone=True), nullable=True)
-    # Legacy PayPal Payouts audit and retry fields. No longer written; kept for rows created before manual withdrawals.
-    paypal_batch_id = Column(String(100), nullable=True, unique=True)
-    paypal_item_id = Column(String(100), nullable=True, unique=True)
-    paypal_transaction_id = Column(String(100), nullable=True)
-    paypal_status = Column(String(32), nullable=True)
-    first_sent_at = Column(DateTime(timezone=True), nullable=True)
-    next_check_at = Column(DateTime(timezone=True), nullable=True, index=True)
-    processing_until = Column(DateTime(timezone=True), nullable=True)
-    attempt_count = Column(Integer, nullable=False, default=0)
-    last_error = Column(String(100), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
-    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc), onupdate=lambda: datetime.datetime.now(timezone.utc))
-    __table_args__ = (
-        UniqueConstraint("creator_user_id", "request_key", name="uq_creator_payout_request"),
-        CheckConstraint("amount_cents > 0", name="ck_creator_payout_amount"),
-        CheckConstraint("currency = 'USD'", name="ck_creator_payout_currency"),
-        CheckConstraint("fee_cents IS NULL OR (fee_cents >= 0 AND fee_cents < amount_cents)", name="ck_creator_payout_fee"),
-    )
-
-
-class CreatorPayoutEvent(Base):
-    __tablename__ = "creator_payout_events"
-    id = Column(String(16), primary_key=True, default=generate_base58_id)
-    payout_id = Column(String(16), ForeignKey("creator_payouts.id"), nullable=False, index=True)
-    status = Column(String(32), nullable=False)
-    event = Column(String(100), nullable=False)
-    actor_user_id = Column(String(16), ForeignKey("users.id"), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
 
 
 class OrderItem(Base):
@@ -496,7 +428,7 @@ class ExternalLedgerEntry(Base):
     )
 
     id = Column(String(220), primary_key=True, index=True)
-    provider = Column(String(50), nullable=False, index=True) # paypal, aws, bank, etc.
+    provider = Column(String(50), nullable=False, index=True) # stripe, aws, bank, etc.
     provider_account = Column(String(120), nullable=True)
     external_id = Column(String(180), nullable=False, index=True)
     entry_type = Column(String(50), nullable=False, index=True) # revenue, expense, refund, fee, transfer
