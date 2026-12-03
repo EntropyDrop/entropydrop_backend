@@ -744,7 +744,7 @@ async def get_log_public_collections(
             "user_id": col.user_id,
             "is_public": col.is_public,
             "item_count": count,
-            "username": user.username if user else "Unknown",
+            "username": (user.public_username if user else None) or "Unknown",
             "original_creation": False,
             "previews": previews
         })

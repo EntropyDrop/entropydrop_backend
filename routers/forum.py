@@ -145,7 +145,7 @@ def get_comment_tree(db: Session, post_id: str) -> List[schemas.ForumCommentResp
             replies = build_tree(c.id)
             tree.append(schemas.ForumCommentResponse(
                 id=c.id,
-                author=u.username if u else "GuestMaker",
+                author=(u.public_username if u else None) or "GuestMaker",
                 avatarUrl=u.public_picture if u else None,
                 skinUrl=u.skin_url if u else None,
                 isPro=u.is_pro if u else False,
@@ -236,7 +236,7 @@ async def list_posts(
             category=p.category,
             image=p.image,
             tags=p.tags or [],
-            author=u.username if u else "GuestMaker",
+            author=(u.public_username if u else None) or "GuestMaker",
             authorAvatar=u.public_picture if u else None,
             authorSkinUrl=u.skin_url if u else None,
             isPro=u.is_pro if u else False,
@@ -299,7 +299,7 @@ async def get_post(
         category=post.category,
         image=post.image,
         tags=post.tags or [],
-        author=author.username if author else "GuestMaker",
+        author=(author.public_username if author else None) or "GuestMaker",
         authorAvatar=author.public_picture if author else None,
         authorSkinUrl=author.skin_url if author else None,
         isPro=author.is_pro if author else False,
@@ -360,7 +360,7 @@ async def list_comments(
             child_replies = build_tree(c.id, current_level_comments=replies)
             tree.append(schemas.ForumCommentResponse(
                 id=c.id,
-                author=u.username if u else "GuestMaker",
+                author=(u.public_username if u else None) or "GuestMaker",
                 avatarUrl=u.public_picture if u else None,
                 skinUrl=u.skin_url if u else None,
                 isPro=u.is_pro if u else False,
@@ -553,7 +553,7 @@ async def create_post(
         category=post.category,
         image=post.image,
         tags=post.tags,
-        author=current_user.username or "GuestMaker",
+        author=current_user.public_username or "GuestMaker",
         authorAvatar=current_user.public_picture,
         authorSkinUrl=current_user.skin_url,
         isPro=current_user.is_pro,
@@ -687,7 +687,7 @@ async def create_comment(
 
     return schemas.ForumCommentResponse(
         id=comment.id,
-        author=current_user.username or "GuestMaker",
+        author=current_user.public_username or "GuestMaker",
         avatarUrl=current_user.public_picture,
         skinUrl=current_user.skin_url,
         isPro=current_user.is_pro,
@@ -751,7 +751,7 @@ async def list_notifications(
             gift_msg = gift_log_map.get(n.post_id)
             post_title = f"{n.comment_id or '0'}|{gift_msg or 'Gift'}"
         else:
-            sender_name = sender.username if sender else "Anonymous"
+            sender_name = (sender.public_username if sender else None) or "Anonymous"
             post_title = post.title if post else "Deleted Post"
             
         res.append(schemas.ForumNotificationResponse(
@@ -953,7 +953,7 @@ async def update_post(
         category=post.category,
         image=post.image,
         tags=post.tags or [],
-        author=author.username if author else "GuestMaker",
+        author=(author.public_username if author else None) or "GuestMaker",
         authorAvatar=author.public_picture if author else None,
         authorSkinUrl=author.skin_url if author else None,
         isPro=author.is_pro if author else False,

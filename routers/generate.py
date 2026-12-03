@@ -1380,7 +1380,7 @@ def get_discovery_logs(response: Response, db: Session = Depends(get_db)):
     creators = {
         user.id: {
             "id": user.id,
-            "username": user.username or "Unknown",
+            "username": user.public_username or "Unknown",
             "avatar_url": user.public_picture,
             "skin_url": user.skin_url,
         }
@@ -1452,7 +1452,7 @@ async def search_discovery_logs(
         result_url = log.result_url
         
         user = db.query(models.User).filter(models.User.id == log.user_id).first()
-        username = user.username if user else "Unknown"
+        username = (user.public_username if user else None) or "Unknown"
         avatar_url = user.public_picture if user else None
         skin_url = user.skin_url if user else None
         
@@ -1505,7 +1505,7 @@ async def get_log(
             
     # Get creator info
     user = db.query(models.User).filter(models.User.id == log.user_id).first()
-    username = user.username if user else "Unknown"
+    username = (user.public_username if user else None) or "Unknown"
     
     result_url = log.result_url
     source_url = log.source_url

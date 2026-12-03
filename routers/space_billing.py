@@ -66,7 +66,7 @@ def credential_identity(request: Request, db, credential):
 @limiter.exempt
 def identity(request: Request, payload: Credential, db: Session = Depends(get_db)):
     user, scopes, expires = credential_identity(request, db, payload.credential)
-    result = {"id": user.id, "username": user.username, "skin_url": user.skin_url,
+    result = {"id": user.id, "username": user.public_username, "skin_url": user.skin_url,
               "skin_type": user.skin_type, "is_admin": user.is_admin and scopes is None,
               "credits": available_balance(db, user), "scopes": scopes, "expires_at": expires,
               "api_key_count": db.query(models.SpaceApiKey).filter_by(user_id=user.id).count()}
