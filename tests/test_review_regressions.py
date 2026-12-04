@@ -27,91 +27,85 @@ def account(db):
     app.dependency_overrides.pop(auth.get_current_user, None)
 
 
-def paid_subscription(user, when=None):
+def paid_pro_pass(user, session_id="cs_review_pass", when=None, payment_status="paid"):
     when = when or datetime.now(timezone.utc) - timedelta(days=4)
     paid_ts = int(when.timestamp())
     return {
-        "id": "sub_review",
-        "status": "active",
+        "id": session_id,
+        "mode": "payment",
+        "status": "complete" if payment_status == "paid" else "open",
+        "payment_status": payment_status,
+        "currency": "usd",
+        "amount_total": 800,
+        "created": paid_ts,
         "customer": "cus_review",
-        "metadata": {"user_id": user.id, "price_id": "price_plus"},
-        "current_period_start": paid_ts,
-        "current_period_end": paid_ts + 30 * 86400,
-        "items": {"data": [{"id": "si_review", "price": {"id": "price_plus"}}]},
-        "latest_invoice": {
-            "id": f"in_review_{paid_ts}",
-            "status": "paid",
-            "currency": "usd",
-            "amount_paid": 2000,
-            "payment_intent": "pi_review",
-            "status_transitions": {"paid_at": paid_ts},
+        "metadata": {
+            "kind": "pro_pass",
+            "user_id": user.id,
+            "tier": "pro_plus",
+            "pro_level": "pro-plus",
+            "duration_days": "31",
+            "cycles": "1",
+            "amount_cents": "800",
+        },
+        "payment_intent": {
+            "id": f"pi_{session_id}",
+            "created": paid_ts,
+            "latest_charge": {"id": f"ch_{session_id}"},
         },
     }
 
 
 def test_subscription_repeated_activation_and_webhook_share_cycle(client, db, account, monkeypatch):
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
+    account.pro_level = "free"
+    account.pro_expires_at = None
+    db.commit()
     sig_material = "_".join(["whsec", "rev"])
     monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", sig_material)
-    payload = paid_subscription(account)
-    monkeypatch.setattr(orders, "get_stripe_subscription_api", lambda *a, **kw: payload)
-    monkeypatch.setattr("payment_utils.get_stripe_subscription_api", lambda *a, **kw: payload)
+    payload = paid_pro_pass(account, session_id="cs_rev_1")
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: payload)
     monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
     for _ in range(2):
-        assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
-    grant = db.query(models.CreditLog).filter_by(action="subscription_grant").one()
-    grant.created_at = datetime.now(timezone.utc) - timedelta(days=4)
-    db.commit()
-    inv = payload["latest_invoice"]
+        assert client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_rev_1"}).status_code == 200
     event = {
         "id": "evt_rev_1",
-        "type": "invoice.paid",
-        "data": {"object": {**inv, "subscription": "sub_review"}},
+        "type": "checkout.session.completed",
+        "data": {"object": payload},
     }
     for _ in range(2):
         assert client.post("/skin/api/webhooks/stripe", json=event).status_code == 200
-    assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
     db.refresh(account)
-    assert account.credits == 80
+    assert account.credits == 90
     assert db.query(models.CreditLog).filter_by(action="subscription_grant").count() == 1
-    fresh = paid_subscription(account, datetime.now(timezone.utc) - timedelta(hours=1))
-    payload.update(fresh)
-    assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
-    db.refresh(account)
-    assert account.credits == 160
 
 
-def test_activation_requires_payment_and_fallback_expiry_is_fixed(client, db, account, monkeypatch):
+def test_activation_requires_payment_before_granting_credits(client, db, account, monkeypatch):
+    account.pro_level = "free"
     account.pro_expires_at = None
     db.commit()
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
-    payload = paid_subscription(account)
-    invoice = payload.pop("latest_invoice")
-    payload.pop("current_period_end", None)
-    monkeypatch.setattr(orders, "get_stripe_subscription_api", lambda *a, **kw: payload)
-    assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 409
+    unpaid = paid_pro_pass(account, session_id="cs_rev_unpaid", payment_status="unpaid")
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: unpaid)
+    assert client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_rev_unpaid"}).status_code == 400
     db.refresh(account)
     assert account.credits == 0
-    assert account.stripe_subscription_id == "sub_review"
-    payload["latest_invoice"] = invoice
+    assert account.pro_expires_at is None
+    paid = paid_pro_pass(account, session_id="cs_rev_unpaid", payment_status="paid")
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: paid)
     for _ in range(3):
-        assert client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_review"}).status_code == 200
+        assert client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_rev_unpaid"}).status_code == 200
     db.refresh(account)
-    assert account.credits == 80
-    paid_dt = datetime.fromtimestamp(invoice["status_transitions"]["paid_at"], tz=timezone.utc)
-    assert account.pro_expires_at.replace(tzinfo=timezone.utc) == paid_dt + timedelta(days=34)
+    assert account.credits == 90
+    assert account.pro_level == "pro-plus"
 
 
-def test_historical_subscription_grant_is_adopted_without_new_credits(db, account):
+def test_credit_log_idempotency_key_is_unique(db, account):
     paid_at = datetime.now(timezone.utc) - timedelta(days=10)
-    old = models.CreditLog(user_id=account.id, amount=80, action="subscription_grant", source="Subscription Activation Grant: SUB-OLD", created_at=paid_at + timedelta(minutes=1))
-    account.credits = 80
-    db.add(old)
+    backend_utils.award_subscription_credits(db, account, "pro-plus", "cs_dup", False, paid_at=paid_at)
     db.commit()
-    backend_utils.award_subscription_credits(db, account, "pro-plus", "SUB-OLD", False, paid_at=paid_at)
-    db.commit()
-    assert account.credits == 80 and old.idempotency_key
-    db.add(models.CreditLog(user_id=account.id, amount=80, action="subscription_grant", idempotency_key=old.idempotency_key))
+    assert account.credits == 90
+    first_log = db.query(models.CreditLog).filter_by(user_id=account.id, action="subscription_grant").one()
+    assert first_log.idempotency_key
+    db.add(models.CreditLog(user_id=account.id, amount=90, action="subscription_grant", idempotency_key=first_log.idempotency_key))
     with pytest.raises(IntegrityError):
         db.commit()
     db.rollback()
@@ -402,7 +396,7 @@ def test_payment_network_wait_does_not_block_other_requests(account, monkeypatch
     monkeypatch.setattr("routers.credit.create_stripe_checkout_session_api", slow_stripe)
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            slow = asyncio.create_task(client.post("/skin/api/credits/purchase", json={"amount": 2}))
+            slow = asyncio.create_task(client.post("/skin/api/credits/purchase", json={"amount": 5}))
             try:
                 assert await asyncio.to_thread(started.wait, 1)
                 fast = await asyncio.wait_for(client.get("/skin/api/orders/stripe/config"), timeout=0.5)

@@ -115,8 +115,8 @@ class Settings(BaseSettings):
     STRIPE_PUBLISHABLE_KEY: str = ""
     STRIPE_WEBHOOK_SECRET: str = ""
     STRIPE_API_BASE: str = "https://api.stripe.com"
-    STRIPE_PRO_PLUS_PRICE_ID: str = ""
-    STRIPE_PRO_MAX_PRICE_ID: str = ""
+    # Enable after setting the Terms of Service URL in Stripe Dashboard -> Settings -> Public details.
+    STRIPE_REQUIRE_TOS_CONSENT: bool = False
 
     # Fulfillment scope (comma-separated ISO-3166-1 alpha-2 country codes)
     SUPPORTED_SHIPPING_COUNTRIES: str = "US"

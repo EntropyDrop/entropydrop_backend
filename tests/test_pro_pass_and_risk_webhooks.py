@@ -1,0 +1,627 @@
+"""Tests for 1m/3m/1y (31/93/372d) manual Pro passes, prorated upgrade, rolling credit grants, risk webhooks, and migration."""
+from datetime import datetime, timedelta, timezone
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from unittest.mock import Mock
+
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+import pytest
+import sqlalchemy as sa
+
+import auth
+import backend_utils
+from main import app
+import models
+import payment_utils
+from routers import order as order_router
+import subscription_billing
+
+
+@pytest.fixture
+def pro_user(db, monkeypatch):
+    user = models.User(id="PROPASSUSER00001", email="buyer@example.test", username="Buyer", credits=10)
+    admin = models.User(id="ADMINALERT000001", email="admin@entropydrop.com", username="Admin", credits=0)
+    db.add_all([user, admin])
+    db.commit()
+    app.dependency_overrides[auth.get_current_user] = lambda: user
+    monkeypatch.setattr(order_router.backend_utils, "is_payment_enabled", lambda: True)
+    monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", "whsec_risk_test")
+    monkeypatch.setattr("routers.webhooks.settings.ADMIN_EMAILS", "admin@entropydrop.com")
+    monkeypatch.setattr(payment_utils, "verify_stripe_webhook_signature", lambda *args: True)
+    yield user, admin
+    app.dependency_overrides.pop(auth.get_current_user, None)
+
+
+def _paid_pro_pass_session(
+    session_id: str,
+    *,
+    user_id: str,
+    tier: str = "pro_plus",
+    duration_days: int = 31,
+    pi_id: str = "pi_pass_1",
+    charge_id: str = "ch_pass_1",
+    paid_at: datetime | None = None,
+):
+    plan = subscription_billing.PRO_PASS_CATALOG[(tier, duration_days)]
+    paid_ts = int((paid_at or datetime.now(timezone.utc)).timestamp())
+    return {
+        "id": session_id,
+        "mode": "payment",
+        "status": "complete",
+        "payment_status": "paid",
+        "currency": "usd",
+        "amount_total": plan["amount_cents"],
+        "created": paid_ts,
+        "customer": "cus_pro_buyer",
+        "metadata": {
+            "kind": "pro_pass",
+            "user_id": user_id,
+            "tier": tier,
+            "pro_level": plan["pro_level"],
+            "duration_days": str(plan["duration_days"]),
+            "cycles": str(plan["cycles"]),
+            "amount_cents": str(plan["amount_cents"]),
+        },
+        "payment_intent": {
+            "id": pi_id,
+            "created": paid_ts,
+            "latest_charge": {"id": charge_id},
+        },
+    }
+
+
+def _paid_upgrade_session(
+    session_id: str,
+    *,
+    user_id: str,
+    amount_cents: int,
+    upgrade_credits: int,
+    remaining_days: int,
+    pi_id: str = "pi_upg_1",
+    charge_id: str = "ch_upg_1",
+):
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    return {
+        "id": session_id,
+        "mode": "payment",
+        "status": "complete",
+        "payment_status": "paid",
+        "currency": "usd",
+        "amount_total": amount_cents,
+        "created": now_ts,
+        "customer": "cus_pro_buyer",
+        "metadata": {
+            "kind": "pro_upgrade",
+            "user_id": user_id,
+            "from_level": "pro-plus",
+            "to_level": "pro-max",
+            "amount_cents": str(amount_cents),
+            "upgrade_credits": str(upgrade_credits),
+            "remaining_days": str(remaining_days),
+        },
+        "payment_intent": {
+            "id": pi_id,
+            "created": now_ts,
+            "latest_charge": {"id": charge_id},
+        },
+    }
+
+
+def test_pro_pass_catalog_and_cancel_endpoint_removed(client):
+    res = client.get("/api/orders/pro/plans")
+    assert res.status_code == 200
+    plans = {(p["tier"], p["duration_days"]): p["amount_cents"] for p in res.json()}
+    assert plans == {
+        ("pro_plus", 31): 800,
+        ("pro_plus", 93): 2100,
+        ("pro_plus", 372): 7600,
+        ("pro_max", 31): 2000,
+        ("pro_max", 93): 5400,
+        ("pro_max", 372): 19200,
+    }
+    # Auto-renewal cancel endpoint is completely removed
+    assert client.post("/api/users/me/cancel_subscription").status_code == 404
+
+
+def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client, db, pro_user, monkeypatch):
+    captured = {}
+
+    def fake_post(url, headers=None, data=None, timeout=None):
+        captured["form"] = dict(data)
+        resp = Mock()
+        resp.raise_for_status = Mock()
+        resp.json = Mock(return_value={"id": "cs_pass_90", "url": "https://checkout.stripe.com/c/pay/cs_pass_90"})
+        return resp
+
+    monkeypatch.setattr(payment_utils.settings, "STRIPE_SECRET_KEY", "sk_test_fake")
+    monkeypatch.setattr(payment_utils.settings, "STRIPE_REQUIRE_TOS_CONSENT", True)
+    monkeypatch.setattr(payment_utils.requests, "post", fake_post)
+
+    res = client.post(
+        "/api/orders/subscription/create",
+        json={"tier": "pro_plus", "duration_days": 93, "return_url": "https://entropydrop.com/pro"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["session_id"] == "cs_pass_90"
+    assert body["duration_days"] == 93
+    assert body["cycles"] == 3
+    assert captured["form"]["mode"] == "payment"
+    assert captured["form"]["billing_address_collection"] == "required"
+    assert captured["form"]["consent_collection[terms_of_service]"] == "required"
+    assert captured["form"]["line_items[0][price_data][unit_amount]"] == "2100"
+    assert captured["form"]["metadata[cycles]"] == "3"
+
+
+def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db, pro_user, monkeypatch):
+    user, _ = pro_user
+    base_time = datetime.now(timezone.utc)
+    s_90d = _paid_pro_pass_session(
+        "cs_plus_90d",
+        user_id=user.id,
+        tier="pro_plus",
+        duration_days=93,
+        paid_at=base_time,
+    )
+    monkeypatch.setattr(order_router, "get_stripe_checkout_session_api", lambda sid, **kw: {"cs_plus_90d": s_90d}[sid])
+
+    # 1. Activate 3-month (93-day) Pro-Plus -> Cycle 1 (+90) immediate, 2 cycles scheduled at +31d anchor
+    r1 = client.post("/api/orders/subscription/activate", json={"session_id": "cs_plus_90d"})
+    assert r1.status_code == 200
+    db.refresh(user)
+    assert user.pro_level == "pro-plus"
+    assert user.credits == 100  # 10 + 90
+    assert user.pro_credit_grants_remaining == 2
+    assert user.pro_credit_next_grant_at is not None
+    orig_exp = subscription_billing.utc(user.pro_expires_at)
+
+    # 2. Direct Pro-Max purchase is blocked while >= $2 prorated upgrade applies (anti-arbitrage)
+    r_direct = client.post(
+        "/api/orders/subscription/create",
+        json={"tier": "pro_max", "duration_days": 31, "action": "purchase"},
+    )
+    assert r_direct.status_code == 409
+
+    # 3. Get prorated upgrade quote for ~93 remaining days -> exact $33.00 (54 - 21) & +190 immediate delta
+    quote_res = client.get("/api/orders/pro/upgrade-quote")
+    assert quote_res.status_code == 200
+    quote = quote_res.json()
+    assert quote["eligible"] is True
+    assert 3200 <= quote["amount_cents"] <= 3400
+    assert 185 <= quote["immediate_bonus_credits"] <= 190
+    assert quote["future_cycles"] == 2
+
+    # 4. Fulfill prorated upgrade -> expiration unchanged, immediately Pro-Max, +delta credits granted
+    upg_session = _paid_upgrade_session(
+        "cs_upg_max",
+        user_id=user.id,
+        amount_cents=quote["amount_cents"],
+        upgrade_credits=quote["immediate_bonus_credits"],
+        remaining_days=quote["remaining_days"],
+    )
+    monkeypatch.setattr(order_router, "get_stripe_checkout_session_api", lambda sid, **kw: upg_session)
+    r_upg = client.post("/api/orders/subscription/activate", json={"session_id": "cs_upg_max"})
+    assert r_upg.status_code == 200
+    db.refresh(user)
+    assert user.pro_level == "pro-max"
+    assert subscription_billing.utc(user.pro_expires_at) == orig_exp
+    assert user.credits == 100 + quote["immediate_bonus_credits"]
+    assert user.pro_credit_grants_remaining == 2
+
+    # 5. Downgrading back to Pro-Plus is blocked (409)
+    r_down = client.post(
+        "/api/orders/subscription/create",
+        json={"tier": "pro_plus", "duration_days": 31, "action": "purchase"},
+    )
+    assert r_down.status_code == 409
+
+    # 6. Simulate personal 31-day cycle anchor arriving -> Cycle 2 grants +280 (Pro-Max rate!), 1 cycle left
+    credits_before_cycle2 = user.credits
+    granted_c2 = subscription_billing.award_due_pro_cycle_credits(
+        db,
+        user,
+        now=subscription_billing.utc(user.pro_credit_next_grant_at) + timedelta(seconds=5),
+    )
+    db.commit()
+    db.refresh(user)
+    assert granted_c2 == 280
+    assert user.credits == credits_before_cycle2 + 280
+    assert user.pro_credit_grants_remaining == 1
+
+    # 7. Simulate Cycle 3 anchor arriving -> grants +280, schedule cleared
+    granted_c3 = subscription_billing.award_due_pro_cycle_credits(
+        db,
+        user,
+        now=subscription_billing.utc(user.pro_credit_next_grant_at) + timedelta(seconds=5),
+    )
+    db.commit()
+    db.refresh(user)
+    assert granted_c3 == 280
+    assert user.credits == credits_before_cycle2 + 560
+    assert user.pro_credit_grants_remaining == 0
+    assert user.pro_credit_next_grant_at is None
+
+
+def test_short_remaining_pro_plus_falls_back_to_new_pro_max_pass(client, db, pro_user, monkeypatch):
+    user, _ = pro_user
+    user.pro_level = "pro-plus"
+    user.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=3)
+    db.commit()
+
+    quote = client.get("/api/orders/pro/upgrade-quote").json()
+    assert quote["eligible"] is False
+    assert quote["fallback_to_new_pass"] is True
+
+    # Direct purchase of 1-month (31d) Pro-Max is allowed and upgrades remaining 3 days for free + stacks 31 days
+    s_max = _paid_pro_pass_session("cs_max_fallback", user_id=user.id, tier="pro_max", duration_days=31)
+    monkeypatch.setattr(order_router, "get_stripe_checkout_session_api", lambda sid, **kw: s_max)
+    res = client.post("/api/orders/subscription/activate", json={"session_id": "cs_max_fallback"})
+    assert res.status_code == 200
+    db.refresh(user)
+    assert user.pro_level == "pro-max"
+    assert user.credits == 290  # 10 + 280
+    remaining = subscription_billing.utc(user.pro_expires_at) - datetime.now(timezone.utc)
+    assert timedelta(days=33, hours=20) <= remaining <= timedelta(days=34, hours=1)
+
+
+def test_rolling_31_day_monthly_login_countdown_in_profile(client, db, pro_user):
+    user, _ = pro_user
+    now = datetime.now(timezone.utc)
+    # Claimed 12 days ago -> 19 days remaining (rolling 31-day cycle)
+    db.add(
+        models.CreditLog(
+            user_id=user.id,
+            amount=10,
+            action="monthly_login",
+            source="31-Day Login Reward",
+            created_at=now - timedelta(days=12),
+        )
+    )
+    user.last_login_date = now.date()
+    db.commit()
+
+    me = client.get("/api/users/me").json()
+    assert me["next_monthly_login_days"] == 19
+    assert me["next_monthly_login_at"] is not None
+
+    # At 30 days elapsed -> still 1 day remaining (not yet eligible)
+    db.query(models.CreditLog).filter_by(user_id=user.id, action="monthly_login").update(
+        {models.CreditLog.created_at: now - timedelta(days=30)}
+    )
+    user.last_login_date = (now - timedelta(days=1)).date()
+    db.commit()
+    backend_utils.award_daily_login_credits(db, user)
+    db.refresh(user)
+    assert user.credits == 10
+    assert db.query(models.CreditLog).filter_by(user_id=user.id, action="monthly_login").count() == 1
+
+    # Once 31 days have elapsed, next login grants +10 credits
+    db.query(models.CreditLog).filter_by(user_id=user.id, action="monthly_login").update(
+        {models.CreditLog.created_at: now - timedelta(days=31, minutes=1)}
+    )
+    user.last_login_date = (now - timedelta(days=1)).date()
+    db.commit()
+    backend_utils.award_daily_login_credits(db, user)
+    db.refresh(user)
+    assert user.credits == 10 + 10  # starting 10 + rolling 10 (no daily login credit)
+    assert db.query(models.CreditLog).filter_by(user_id=user.id, action="monthly_login").count() == 2
+    assert db.query(models.CreditLog).filter_by(user_id=user.id, action="daily_login").count() == 0
+    assert backend_utils.get_generation_credit_cost() == 3
+
+
+def test_webhook_ignores_dispute_fraud_and_refund_events_without_mutating_state(client, db, pro_user):
+    user, _ = pro_user
+    user.pro_level = "pro-plus"
+    user.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=85)
+    user.pro_credit_grants_remaining = 2
+    user.pro_credit_next_grant_at = datetime.now(timezone.utc) + timedelta(days=25)
+    user.credits = 150
+
+    pro_order = models.Order(
+        id="ORDPRO0000000001",
+        user_id=user.id,
+        order_type="subscription",
+        status="paid",
+        price=21.0,
+        shipping_fee=0.0,
+        total_price=21.0,
+        stripe_checkout_session_id="cs_pro_noop",
+        stripe_payment_intent_id="pi_pro_noop",
+        stripe_charge_id="ch_pro_noop",
+    )
+    print_order = models.Order(
+        id="ORDPRINT00000001",
+        user_id=user.id,
+        order_type="print",
+        status="paid",
+        goods_status="preparing",
+        figure_review_status="approved",
+        price=15.0,
+        shipping_fee=12.9,
+        total_price=27.9,
+        inventory_consumed=True,
+        stripe_payment_intent_id="pi_print_noop",
+        stripe_charge_id="ch_print_noop",
+    )
+    db.add_all([pro_order, print_order])
+    db.commit()
+
+    for evt in (
+        {
+            "id": "evt_efw_1",
+            "type": "radar.early_fraud_warning.created",
+            "data": {"object": {"id": "issfr_1", "payment_intent": "pi_print_noop", "charge": "ch_print_noop"}},
+        },
+        {
+            "id": "evt_dp_1",
+            "type": "charge.dispute.created",
+            "data": {"object": {"id": "dp_1", "payment_intent": "pi_pro_noop", "charge": "ch_pro_noop"}},
+        },
+        {
+            "id": "evt_dp_2",
+            "type": "charge.dispute.closed",
+            "data": {"object": {"id": "dp_1", "payment_intent": "pi_pro_noop", "charge": "ch_pro_noop", "status": "won"}},
+        },
+        {
+            "id": "evt_ref_1",
+            "type": "charge.refunded",
+            "data": {"object": {"id": "ch_pro_noop", "payment_intent": "pi_pro_noop", "amount": 2100, "amount_refunded": 2100, "refunded": True}},
+        },
+    ):
+        res = client.post("/api/webhooks/stripe", json=evt)
+        assert res.status_code == 200
+        assert res.json() == {"status": "success"}
+
+    db.refresh(user)
+    db.refresh(pro_order)
+    db.refresh(print_order)
+    assert user.pro_level == "pro-plus"
+    assert user.credits == 150
+    assert user.pro_credit_grants_remaining == 2
+    assert pro_order.status == "paid"
+    assert print_order.status == "paid"
+    assert print_order.goods_status == "preparing"
+    assert db.query(models.CreditLog).filter_by(user_id=user.id).count() == 0
+
+
+def test_alembic_migration_9b4e1f7c2a80_drops_auto_sub_and_adds_rolling_credit_columns(monkeypatch):
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic/versions/9b4e1f7c2a80_manual_pro_passes_and_rolling_credits.py"
+    )
+    spec = spec_from_file_location("manual_pro_migration", path)
+    migration = module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    engine = sa.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            """
+            CREATE TABLE users (
+                id VARCHAR(16) PRIMARY KEY,
+                email VARCHAR(100),
+                credits INTEGER NOT NULL DEFAULT 0,
+                stripe_customer_id VARCHAR(100),
+                stripe_subscription_id VARCHAR(100),
+                stripe_subscription_status VARCHAR(50),
+                subscription_cancel_requested_at TIMESTAMP
+            )
+            """
+        )
+        conn.exec_driver_sql("CREATE UNIQUE INDEX ix_users_stripe_subscription_id ON users (stripe_subscription_id)")
+        conn.exec_driver_sql("CREATE TABLE stripe_subscriptions (id VARCHAR(100) PRIMARY KEY, user_id VARCHAR(16))")
+        conn.exec_driver_sql("INSERT INTO users (id, email, credits, stripe_customer_id) VALUES ('u1', 'a@b.c', 42, 'cus_1')")
+
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(conn)))
+        migration.upgrade()
+
+        inspector = sa.inspect(conn)
+        assert "stripe_subscriptions" not in set(inspector.get_table_names())
+        cols = {c["name"] for c in inspector.get_columns("users")}
+        assert {"pro_credit_next_grant_at", "pro_credit_grants_remaining", "stripe_customer_id"} <= cols
+        assert cols.isdisjoint({"stripe_subscription_id", "stripe_subscription_status", "subscription_cancel_requested_at"})
+        assert conn.exec_driver_sql("SELECT credits, pro_credit_grants_remaining FROM users WHERE id = 'u1'").one() == (42, 0)
+    engine.dispose()
+
+
+def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, db, pro_user, monkeypatch):
+    import figure_orders
+    from routers import figure_admin
+
+    user, admin = pro_user
+    kit = models.ModelSalesLimit(
+        model_type="Cute DIY Kit",
+        order_type="print",
+        stock=10,
+        price=15.0,
+        kit_specifications={
+            "product_name": "CUTE-10cm Articulated DIY Kit",
+            "dimensions": "10 cm",
+            "materials": [{"name": "White resin parts", "quantity": 1}],
+            "assembly_note": "Test kit",
+        },
+    )
+    skin_log = models.GenerationLog(
+        id="FIGSKIN000000001",
+        user_id=user.id,
+        mode="edit",
+        status="success",
+        is_public=True,
+        result="generations/fig.png",
+        prompt="Hero",
+    )
+    address = models.ShippingAddress(
+        recipient_name="Alex Buyer",
+        user_id=user.id,
+        country="US",
+        phone="+14155550100",
+        zip_code="94107",
+        state="CA",
+        city="San Francisco",
+        detail_address="100 Main St",
+        is_default=True,
+    )
+    db.add_all([kit, skin_log, address])
+    db.commit()
+
+    monkeypatch.setattr(order_router, "clone_skin_for_order", lambda *a, **kw: "orders/fig/skin.png")
+    monkeypatch.setattr(order_router, "sticker_snapshot", lambda *a, **kw: None)
+
+    base_payload = {
+        "order_type": "print",
+        "payment_method": "credits",
+        "checkout_mode": "buy_now",
+        "model_type": "Cute DIY Kit",
+        "log_id": skin_log.id,
+        "address_id": address.id,
+        "quantity": 1,
+    }
+
+    # 1. Free user blocked (403) even with plenty of credits
+    user.credits = 500
+    user.pro_level = "free"
+    user.pro_expires_at = None
+    db.commit()
+    r_free = client.post("/api/orders", json=base_payload)
+    assert r_free.status_code == 403
+    db.refresh(user)
+    assert user.credits == 500
+
+    # 2. Active Pro with <300 credits blocked (400)
+    user.pro_level = "pro-plus"
+    user.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+    user.credits = 299
+    db.commit()
+    r_low = client.post("/api/orders", json=base_payload)
+    assert r_low.status_code == 400
+    db.refresh(user)
+    assert user.credits == 299
+
+    # 3. Active Pro with 650 credits creates order -> 300 escrowed, price=0, total_price=shipping ($12.90)
+    user.credits = 650
+    db.commit()
+    r_ok = client.post("/api/orders", json=base_payload)
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["payment_method"] == "credits"
+    assert body["credits_charged"] == 300
+    assert body["price"] == 0.0
+    assert body["shipping_fee"] == 12.9
+    assert body["total_price"] == 12.9
+    assert body["status"] == "pending_payment"
+    db.refresh(user)
+    assert user.credits == 350
+
+    # Verify Stripe Checkout charges shipping only (1290 cents)
+    captured = {}
+    def fake_create_session(**kwargs):
+        captured["line_items"] = kwargs["line_items"]
+        return {"id": "cs_fig_ship_1", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_fig_ship_1"}
+
+    monkeypatch.setattr(order_router, "create_stripe_checkout_session_api", fake_create_session)
+    r_sess = client.post(
+        f"/api/orders/{body['id']}/create-checkout-session",
+        json={"return_url": "https://entropydrop.com/skin/orders"},
+    )
+    assert r_sess.status_code == 200
+    assert len(captured["line_items"]) == 1
+    assert captured["line_items"][0]["price_data"]["unit_amount"] == 1290
+
+    # 4. Cancelling unpaid credits order refunds 300 credits idempotently
+    assert client.put(f"/api/orders/{body['id']}/cancel").status_code == 200
+    assert client.put(f"/api/orders/{body['id']}/cancel").status_code == 200
+    db.refresh(user)
+    assert user.credits == 650
+
+    # 5. Create another credits order, pay shipping, then admin rejects -> refunds shipping via Stripe + returns 300 credits
+    r_ok2 = client.post("/api/orders", json=base_payload)
+    assert r_ok2.status_code == 200
+    order2_id = r_ok2.json()["id"]
+    db.refresh(user)
+    assert user.credits == 350
+
+    order2 = db.query(models.Order).filter_by(id=order2_id).one()
+    order2.status = "paid"
+    order2.paid_at = datetime.now(timezone.utc)
+    order2.figure_review_status = "pending"
+    order2.goods_status = "awaiting_review"
+    order2.inventory_consumed = True
+    order2.stripe_payment_intent_id = "pi_fig_ship_2"
+    kit.stock = 9
+    db.commit()
+
+    monkeypatch.setattr(
+        figure_orders,
+        "get_stripe_payment_intent_api",
+        lambda pi_id, **kw: {
+            "id": pi_id,
+            "status": "succeeded",
+            "currency": "usd",
+            "amount": 1290,
+            "amount_received": 1290,
+            "metadata": {"order_id": order2_id},
+            "latest_charge": {"id": "ch_fig_ship_2", "refunds": {"data": []}},
+        },
+    )
+    monkeypatch.setattr(
+        figure_orders,
+        "create_stripe_refund_api",
+        lambda **kw: {
+            "id": "re_fig_ship_2",
+            "status": "succeeded",
+            "currency": "usd",
+            "amount": 1290,
+            "payment_intent": "pi_fig_ship_2",
+        },
+    )
+    app.dependency_overrides[auth.get_current_admin] = lambda: admin
+    try:
+        rej = client.post(
+            f"/api/figure/orders/{order2_id}/review",
+            json={"decision": "reject", "reason": "Test rejection"},
+        )
+        assert rej.status_code == 200
+    finally:
+        app.dependency_overrides.pop(auth.get_current_admin, None)
+
+    db.refresh(user)
+    db.refresh(order2)
+    db.refresh(kit)
+    assert order2.status == "refunded"
+    assert order2.credits_refunded is True
+    assert user.credits == 650
+    assert kit.stock == 10
+
+
+def test_alembic_migration_c7a2d9e41b05_adds_order_credit_cols_and_sets_kit_price_15(monkeypatch):
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic/versions/c7a2d9e41b05_figure_credit_redemption_and_price.py"
+    )
+    spec = spec_from_file_location("figure_credit_migration", path)
+    migration = module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    engine = sa.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE orders (id VARCHAR(16) PRIMARY KEY, price FLOAT)")
+        conn.exec_driver_sql(
+            "CREATE TABLE model_sales_limits (id INTEGER PRIMARY KEY, model_type VARCHAR(100), order_type VARCHAR(20), price FLOAT)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO model_sales_limits (id, model_type, order_type, price) VALUES (1, 'Cute DIY Kit', 'print', 30.0)"
+        )
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(conn)))
+        migration.upgrade()
+
+        inspector = sa.inspect(conn)
+        cols = {c["name"] for c in inspector.get_columns("orders")}
+        assert {"payment_method", "credits_charged", "credits_refunded"} <= cols
+        assert (
+            conn.exec_driver_sql(
+                "SELECT price FROM model_sales_limits WHERE model_type = 'Cute DIY Kit'"
+            ).scalar_one()
+            == 15.0
+        )
+    engine.dispose()

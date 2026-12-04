@@ -22,9 +22,14 @@ def discount_amount(subtotal, bps):
 
 
 def reprice_order(order):
+    shipping = money(order.shipping_fee or 0)
+    if getattr(order, "payment_method", "usd") == "credits":
+        order.price = 0.0
+        order.discount_amount = 0.0
+        order.total_price = float(shipping)
+        return
     subtotal = money(order.price)
     disc = discount_amount(subtotal, order.global_discount_bps or 0)
-    shipping = money(order.shipping_fee or 0)
     order.discount_amount = float(disc)
     order.total_price = float(max(Decimal("0.00"), subtotal - disc) + shipping)
 

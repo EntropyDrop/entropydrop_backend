@@ -630,11 +630,11 @@ def test_daily_login_credits_tier_rewards(client, db):
     db.add(expired_promax_user)
     db.commit()
 
-    # Test get_daily_login_credits
-    assert get_daily_login_credits(free_user) == 1
-    assert get_daily_login_credits(pro_plus_user) == 1
-    assert get_daily_login_credits(pro_max_user) == 4
-    assert get_daily_login_credits(expired_promax_user) == 1
+    # Daily login credit rewards are disabled; rolling 30-day (+10) login reward remains active.
+    assert get_daily_login_credits(free_user) == 0
+    assert get_daily_login_credits(pro_plus_user) == 0
+    assert get_daily_login_credits(pro_max_user) == 0
+    assert get_daily_login_credits(expired_promax_user) == 0
 
     # Test award_daily_login_credits execution
     award_daily_login_credits(db, free_user)
@@ -644,21 +644,23 @@ def test_daily_login_credits_tier_rewards(client, db):
     db.refresh(free_user)
     db.refresh(pro_max_user)
 
-    # Check daily credits awarded: free gets 1 (+10 monthly login on first day of month if fresh),
-    # but specifically check the daily_login CreditLog amount
-    free_daily_log = db.query(models.CreditLog).filter(
-        models.CreditLog.user_id == free_user.id,
-        models.CreditLog.action == "daily_login"
-    ).first()
-    assert free_daily_log is not None
-    assert free_daily_log.amount == 1
+    assert free_user.credits == 10
+    assert pro_max_user.credits == 10
+    assert free_user.last_login_date == now.date()
+    assert pro_max_user.last_login_date == now.date()
 
-    max_daily_log = db.query(models.CreditLog).filter(
+    assert db.query(models.CreditLog).filter(
+        models.CreditLog.user_id == free_user.id,
+        models.CreditLog.action == "daily_login",
+    ).first() is None
+    assert db.query(models.CreditLog).filter(
         models.CreditLog.user_id == pro_max_user.id,
-        models.CreditLog.action == "daily_login"
-    ).first()
-    assert max_daily_log is not None
-    assert max_daily_log.amount == 4
+        models.CreditLog.action == "daily_login",
+    ).first() is None
+    assert db.query(models.CreditLog).filter(
+        models.CreditLog.user_id == free_user.id,
+        models.CreditLog.action == "monthly_login",
+    ).first().amount == 10
 
 
 

@@ -90,6 +90,13 @@ def verified_credit_order(session_payload: dict, log: models.CreditLog) -> model
         return None
 
     pi_id, pi_obj = _extract_payment_intent(session_payload)
+    charge_id = None
+    if isinstance(pi_obj, dict):
+        latest_charge = pi_obj.get("latest_charge")
+        if isinstance(latest_charge, dict):
+            charge_id = latest_charge.get("id")
+        elif isinstance(latest_charge, str) and latest_charge:
+            charge_id = latest_charge
     paid_ts = None
     if isinstance(pi_obj, dict) and pi_obj.get("created"):
         paid_ts = pi_obj.get("created")
@@ -116,6 +123,7 @@ def verified_credit_order(session_payload: dict, log: models.CreditLog) -> model
         paid_at=paid_at or datetime.now(timezone.utc),
         stripe_checkout_session_id=stripe_session_id,
         stripe_payment_intent_id=pi_id,
+        stripe_charge_id=charge_id,
     )
 
 

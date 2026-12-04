@@ -114,7 +114,8 @@ def create_stripe_checkout_session_api(
     customer: str | None = None,
     customer_email: str | None = None,
     payment_intent_data: dict[str, Any] | None = None,
-    subscription_data: dict[str, Any] | None = None,
+    billing_address_collection: str | None = "required",
+    consent_collection: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -130,10 +131,15 @@ def create_stripe_checkout_session_api(
         payload["customer"] = customer
     elif customer_email:
         payload["customer_email"] = customer_email
+    if billing_address_collection:
+        payload["billing_address_collection"] = billing_address_collection
+    effective_consent = consent_collection
+    if effective_consent is None and settings.STRIPE_REQUIRE_TOS_CONSENT:
+        effective_consent = {"terms_of_service": "required"}
+    if effective_consent:
+        payload["consent_collection"] = effective_consent
     if payment_intent_data:
         payload["payment_intent_data"] = payment_intent_data
-    if subscription_data:
-        payload["subscription_data"] = subscription_data
 
     response = requests.post(
         f"{_stripe_api_base()}/v1/checkout/sessions",
@@ -234,80 +240,6 @@ def create_stripe_refund_api(
 def get_stripe_refund_api(refund_id: str) -> dict[str, Any]:
     response = requests.get(
         f"{_stripe_api_base()}/v1/refunds/{refund_id}",
-        headers=_stripe_headers(),
-        timeout=STRIPE_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-def get_stripe_subscription_api(
-    subscription_id: str,
-    *,
-    expand: list[str] | None = None,
-) -> dict[str, Any]:
-    params = _encode_stripe_form({"expand": expand}) if expand else None
-    response = requests.get(
-        f"{_stripe_api_base()}/v1/subscriptions/{subscription_id}",
-        headers=_stripe_headers(),
-        params=params,
-        timeout=STRIPE_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-def modify_stripe_subscription_api(
-    subscription_id: str,
-    *,
-    price_id: str | None = None,
-    subscription_item_id: str | None = None,
-    cancel_at_period_end: bool | None = None,
-    proration_behavior: str | None = None,
-    payment_behavior: str | None = None,
-    metadata: dict[str, str] | None = None,
-    expand: list[str] | None = None,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-    if price_id:
-        item_entry: dict[str, Any] = {"price": price_id}
-        if subscription_item_id:
-            item_entry["id"] = subscription_item_id
-        payload["items"] = [item_entry]
-    if cancel_at_period_end is not None:
-        payload["cancel_at_period_end"] = cancel_at_period_end
-    if proration_behavior:
-        payload["proration_behavior"] = proration_behavior
-    if payment_behavior:
-        payload["payment_behavior"] = payment_behavior
-    if metadata:
-        payload["metadata"] = metadata
-    if expand:
-        payload["expand"] = expand
-
-    response = requests.post(
-        f"{_stripe_api_base()}/v1/subscriptions/{subscription_id}",
-        headers=_stripe_headers(),
-        data=_encode_stripe_form(payload),
-        timeout=STRIPE_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-def cancel_stripe_subscription_api(subscription_id: str) -> dict[str, Any]:
-    response = requests.delete(
-        f"{_stripe_api_base()}/v1/subscriptions/{subscription_id}",
-        headers=_stripe_headers(),
-        timeout=STRIPE_TIMEOUT_SECONDS,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-def get_stripe_invoice_api(invoice_id: str) -> dict[str, Any]:
-    response = requests.get(
-        f"{_stripe_api_base()}/v1/invoices/{invoice_id}",
         headers=_stripe_headers(),
         timeout=STRIPE_TIMEOUT_SECONDS,
     )

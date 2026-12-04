@@ -7,7 +7,7 @@ from main import app
 from models import CreditLog, User
 
 LOOKUP = "/api/monitor/users/lookup"
-GIFT = "/api/monitor/users/gift-pro-plus"
+MEMBERSHIP = "/api/monitor/users/membership"
 
 
 @pytest.fixture
@@ -25,21 +25,29 @@ def admin():
 
 def test_monitor_account_tools_require_admin(client, target):
     expiry = datetime.now(timezone.utc) + timedelta(days=1)
-    payload = {"email": target.email, "expires_at": expiry.isoformat()}
+    payload = {"email": target.email, "pro_level": "pro-plus", "expires_at": expiry.isoformat()}
 
-    assert client.post(LOOKUP, json=payload).status_code == 401
-    assert client.post(GIFT, json=payload).status_code == 401
+    assert client.post(LOOKUP, json={"email": target.email}).status_code == 401
+    assert client.post(MEMBERSHIP, json=payload).status_code == 401
 
     app.dependency_overrides[get_current_user] = lambda: target
-    assert client.post(LOOKUP, json=payload).status_code == 403
-    assert client.post(GIFT, json=payload).status_code == 403
+    assert client.post(LOOKUP, json={"email": target.email}).status_code == 403
+    assert client.post(MEMBERSHIP, json=payload).status_code == 403
 
 
 def test_lookup_account_by_email(client, db, admin, target):
     response = client.post(LOOKUP, json={"email": " TARGET@example.com "})
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert response.json() == {"email": target.email, "username": "Target Player"}
+    assert response.json() == {
+        "email": target.email,
+        "username": "Target Player",
+        "pro_level": "free",
+        "is_pro": False,
+        "pro_expires_at": None,
+        "pro_credit_grants_remaining": 0,
+        "credits": 12,
+    }
 
     target.username = None
     db.commit()
@@ -53,84 +61,144 @@ def test_lookup_account_by_email(client, db, admin, target):
     assert response.json()["detail"]["code"] == "ambiguous_email"
 
 
-def test_gift_pro_plus_by_email(client, db, admin, target):
-    target.pro_level = "pro-max"
-    target.pro_expires_at = datetime.now(timezone.utc) - timedelta(days=1)
-    db.commit()
+def test_set_membership_level_extend_shorten_and_clear(client, db, admin, target):
     local_zone = timezone(timedelta(hours=8))
-    expiry = datetime.now(local_zone) + timedelta(days=30)
-    payload = {"email": "TARGET@example.com", "expires_at": expiry.isoformat()}
+    expiry_plus = datetime.now(local_zone) + timedelta(days=60)
+
+    # 1. Grant Pro-Plus with future expiry
     for _ in range(2):
-        response = client.post(GIFT, json=payload)
+        response = client.post(
+            MEMBERSHIP,
+            json={"email": "TARGET@example.com", "pro_level": "pro-plus", "expires_at": expiry_plus.isoformat()},
+        )
         assert response.status_code == 200
-        assert response.json()["email"] == target.email
-        assert datetime.fromisoformat(response.json()["expires_at"].replace("Z", "+00:00")) == expiry
+        body = response.json()
+        assert body["email"] == target.email
+        assert body["pro_level"] == "pro-plus"
+        assert body["is_pro"] is True
+        assert datetime.fromisoformat(body["pro_expires_at"].replace("Z", "+00:00")) == expiry_plus
 
     db.refresh(target)
     assert target.is_pro
     assert target.pro_level == "pro-plus"
-    assert target.pro_expires_at.replace(tzinfo=timezone.utc) == expiry
     assert target.credits == 12
-    assert target.stripe_subscription_id is None
     assert db.query(CreditLog).filter_by(user_id=target.id).count() == 0
 
-
-def test_gift_pro_plus_rejects_invalid_or_conflicting_expiry(client, db, admin, target):
+    # 2. Switch to Pro-Max and shorten expiry; clears pending grant if next_grant_at >= new expiry
     now = datetime.now(timezone.utc)
-    expiry = now + timedelta(days=30)
-
-    def gift(expires_at, email=target.email):
-        return client.post(GIFT, json={"email": email, "expires_at": expires_at.isoformat()})
-
-    assert gift(now - timedelta(minutes=1)).status_code == 422
-    assert gift(expiry.replace(tzinfo=None)).status_code == 422
-    assert gift(expiry, email="missing@example.com").status_code == 404
-
-    target.pro_level = "pro-max"
-    target.pro_expires_at = expiry
+    target.pro_credit_grants_remaining = 3
+    target.pro_credit_next_grant_at = now + timedelta(days=25)
     db.commit()
-    response = gift(expiry + timedelta(days=1))
-    assert response.status_code == 409
-    assert response.json()["detail"]["code"] == "active_pro_max"
+
+    shorter_expiry = now + timedelta(days=15)
+    response = client.post(
+        MEMBERSHIP,
+        json={"email": target.email, "pro_level": "pro-max", "expires_at": shorter_expiry.isoformat()},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["pro_level"] == "pro-max"
+    assert body["pro_credit_grants_remaining"] == 0
+    db.refresh(target)
     assert target.pro_level == "pro-max"
+    assert target.pro_expires_at.replace(tzinfo=timezone.utc) == shorter_expiry
+    assert target.pro_credit_grants_remaining == 0
+    assert target.pro_credit_next_grant_at is None
 
-    target.pro_level = "pro-plus"
+    # 3. Explicitly clear pending grants while keeping Pro active
+    target.pro_credit_grants_remaining = 2
+    target.pro_credit_next_grant_at = now + timedelta(days=5)
     db.commit()
-    response = gift(expiry - timedelta(days=1))
-    assert response.status_code == 409
-    assert response.json()["detail"]["code"] == "expiry_before_current"
-    assert target.pro_expires_at.replace(tzinfo=timezone.utc) == expiry
-    assert gift(expiry + timedelta(days=1)).status_code == 200
+    response = client.post(
+        MEMBERSHIP,
+        json={
+            "email": target.email,
+            "pro_level": "pro-plus",
+            "expires_at": (now + timedelta(days=40)).isoformat(),
+            "clear_pending_grants": True,
+        },
+    )
+    assert response.status_code == 200
+    db.refresh(target)
+    assert target.pro_level == "pro-plus"
+    assert target.pro_credit_grants_remaining == 0
+    assert target.pro_credit_next_grant_at is None
+
+    # 4. Reset to Free -> clears expiry and any remaining scheduled grants
+    target.pro_credit_grants_remaining = 1
+    target.pro_credit_next_grant_at = now + timedelta(days=10)
+    db.commit()
+    response = client.post(MEMBERSHIP, json={"email": target.email, "pro_level": "free"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["pro_level"] == "free"
+    assert body["is_pro"] is False
+    assert body["pro_expires_at"] is None
+    assert body["pro_credit_grants_remaining"] == 0
+    db.refresh(target)
+    assert not target.is_pro
+    assert target.pro_level == "free"
+    assert target.pro_expires_at is None
+    assert target.pro_credit_grants_remaining == 0
+    assert target.pro_credit_next_grant_at is None
 
 
-def test_paid_pro_plus_activation_preserves_later_gift_expiry(client, db, admin, target, monkeypatch):
+def test_set_membership_rejects_invalid_expiry_for_pro(client, db, admin, target):
+    now = datetime.now(timezone.utc)
+    future = now + timedelta(days=30)
+
+    assert client.post(
+        MEMBERSHIP,
+        json={"email": target.email, "pro_level": "pro-plus", "expires_at": (now - timedelta(minutes=1)).isoformat()},
+    ).status_code == 422
+    assert client.post(
+        MEMBERSHIP,
+        json={"email": target.email, "pro_level": "pro-plus", "expires_at": future.replace(tzinfo=None).isoformat()},
+    ).status_code == 422
+    assert client.post(
+        MEMBERSHIP,
+        json={"email": target.email, "pro_level": "pro-max"},
+    ).status_code == 422
+    assert client.post(
+        MEMBERSHIP,
+        json={"email": "missing@example.com", "pro_level": "pro-plus", "expires_at": future.isoformat()},
+    ).status_code == 404
+
+
+def test_paid_pro_plus_extension_stacks_beyond_admin_expiry(client, db, admin, target, monkeypatch):
     app.dependency_overrides[get_current_user] = lambda: target
     now = datetime.now(timezone.utc)
     expiry = now + timedelta(days=90)
-    response = client.post(GIFT, json={"email": target.email, "expires_at": expiry.isoformat()})
+    response = client.post(
+        MEMBERSHIP,
+        json={"email": target.email, "pro_level": "pro-plus", "expires_at": expiry.isoformat()},
+    )
     assert response.status_code == 200
 
     now_ts = int(now.timestamp())
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
-    monkeypatch.setattr("routers.order.get_stripe_subscription_api", lambda *_a, **_kw: {
-        "id": "sub_gift",
-        "status": "active",
+    monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", lambda *_a, **_kw: {
+        "id": "cs_gift_ext",
+        "mode": "payment",
+        "status": "complete",
+        "payment_status": "paid",
+        "currency": "usd",
+        "amount_total": 800,
+        "created": now_ts,
         "customer": "cus_gift",
-        "metadata": {"user_id": target.id, "price_id": "price_plus"},
-        "current_period_start": now_ts,
-        "current_period_end": now_ts + 30 * 86400,
-        "items": {"data": [{"id": "si_gift", "price": {"id": "price_plus"}}]},
-        "latest_invoice": {
-            "id": "in_gift",
-            "status": "paid",
-            "currency": "usd",
-            "amount_paid": 800,
-            "payment_intent": "pi_gift",
-            "status_transitions": {"paid_at": now_ts},
+        "metadata": {
+            "kind": "pro_pass",
+            "user_id": target.id,
+            "tier": "pro_plus",
+            "pro_level": "pro-plus",
+            "duration_days": "31",
+            "cycles": "1",
+            "amount_cents": "800",
         },
+        "payment_intent": {"id": "pi_gift_ext", "created": now_ts, "latest_charge": {"id": "ch_gift_ext"}},
     })
-    response = client.post("/api/orders/subscription/activate", json={"subscription_id": "sub_gift"})
+    response = client.post("/api/orders/subscription/activate", json={"session_id": "cs_gift_ext"})
     assert response.status_code == 200
     db.refresh(target)
-    assert target.stripe_subscription_id == "sub_gift"
-    assert target.pro_expires_at.replace(tzinfo=timezone.utc) == expiry
+    assert target.pro_expires_at.replace(tzinfo=timezone.utc) == expiry + timedelta(days=31)
+    assert target.pro_credit_grants_remaining == 1
+    assert target.pro_credit_next_grant_at.replace(tzinfo=timezone.utc) == expiry

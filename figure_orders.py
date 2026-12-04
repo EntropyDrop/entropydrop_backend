@@ -5,6 +5,7 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
+from credit_balance import lock_balance
 from figure_discounts import money
 import models
 from order_inventory import lock_order, quantities
@@ -41,6 +42,33 @@ def notify_order(db, order, event, message=None):
                 is_read=False,
             )
         )
+
+
+def refund_order_credits(db, order: models.Order, *, reason: str = "Figure Order Credit Refund") -> int:
+    """Idempotently refund escrowed Credits for a figure redemption order."""
+    credits = int(getattr(order, "credits_charged", 0) or 0)
+    if credits <= 0 or getattr(order, "credits_refunded", False):
+        return 0
+    idem_key = f"figure_credit_refund:{order.id}"
+    if db.query(models.CreditLog.id).filter_by(idempotency_key=idem_key).first():
+        order.credits_refunded = True
+        return 0
+    user = db.query(models.User).filter_by(id=order.user_id).with_for_update().first()
+    if not user:
+        return 0
+    lock_balance(db, user)
+    user.credits = int(user.credits or 0) + credits
+    db.add(
+        models.CreditLog(
+            user_id=user.id,
+            amount=credits,
+            action="figure_redemption_refund",
+            source=reason[:100],
+            idempotency_key=idem_key,
+        )
+    )
+    order.credits_refunded = True
+    return credits
 
 
 def _manual(order, message):
@@ -83,6 +111,8 @@ def _apply_refund(db, order: models.Order, refund: dict):
                     synchronize_session=False,
                 )
             order.inventory_consumed = False
+        if getattr(order, "payment_method", "usd") == "credits":
+            refund_order_credits(db, order, reason=f"Figure Order Refunded: {order.id}")
         notify_order(db, order, "refunded", order.figure_review_reason)
     elif status in ("pending", "requires_action"):
         order.refund_status = "pending"
@@ -151,6 +181,21 @@ def process_refund(db, order_id):
         return order
     now = datetime.now(timezone.utc)
     order.refund_checked_at = now
+    if getattr(order, "payment_method", "usd") == "credits" and _order_cents(order) == 0:
+        order.status = "refunded"
+        order.refund_status = "completed"
+        order.refund_error = None
+        if order.inventory_consumed:
+            for model_type, count in sorted(quantities(db, order).items()):
+                db.query(models.ModelSalesLimit).filter_by(model_type=model_type, order_type="print").update(
+                    {models.ModelSalesLimit.stock: models.ModelSalesLimit.stock + count},
+                    synchronize_session=False,
+                )
+            order.inventory_consumed = False
+        refund_order_credits(db, order, reason=f"Figure Order Refunded: {order.id}")
+        notify_order(db, order, "refunded", order.figure_review_reason)
+        db.commit()
+        return order
     try:
         if order.stripe_refund_id:
             _apply_refund(db, order, get_stripe_refund_api(_validate_stripe_id(order.stripe_refund_id)))

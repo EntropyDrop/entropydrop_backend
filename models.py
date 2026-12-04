@@ -32,13 +32,12 @@ class User(Base):
     last_login_date = Column(Date, nullable=True)
     terms_agreed = Column(Boolean, default=False) # Whether user agreed to terms of service
     
-    # Subscription fields
+    # Manual Pro pass fields
     pro_expires_at = Column(DateTime(timezone=True), nullable=True)
     pro_level = Column(String(20), default="free") # free, pro-plus, pro-max
+    pro_credit_next_grant_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    pro_credit_grants_remaining = Column(Integer, default=0, nullable=False, server_default="0")
     stripe_customer_id = Column(String(100), unique=True, index=True, nullable=True)
-    stripe_subscription_id = Column(String(100), unique=True, index=True, nullable=True)
-    stripe_subscription_status = Column(String(50), nullable=True) # active, canceled, past_due, CANCELLATION_PENDING, etc.
-    subscription_cancel_requested_at = Column(DateTime(timezone=True), nullable=True)
     
     @property
     def public_username(self):
@@ -72,31 +71,6 @@ class User(Base):
     @property
     def is_pro_active(self):
         return self.is_pro
-
-
-class StripeSubscription(Base):
-    """Durable Stripe subscription contracts and checkout sessions; User fields are a display pointer."""
-    __tablename__ = "stripe_subscriptions"
-
-    id = Column(String(100), primary_key=True, default=lambda: uuid.uuid4().hex)
-    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    stripe_subscription_id = Column(String(100), unique=True, nullable=True)
-    stripe_checkout_session_id = Column(String(120), unique=True, nullable=True)
-    stripe_customer_id = Column(String(100), nullable=True)
-    status = Column(String(32), nullable=False, default="CREATE_PENDING")
-    price_id = Column(String(100), nullable=True)
-    request_id = Column(String(64), unique=True, nullable=True)
-    return_url = Column(Text, nullable=True)
-    checkout_url = Column(Text, nullable=True)
-    cancel_at_period_end = Column(Boolean, nullable=False, default=False, server_default="0")
-    current_period_end = Column(DateTime(timezone=True), nullable=True)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
-    create_requested_at = Column(DateTime(timezone=True), nullable=True)
-    provider_updated_at = Column(DateTime(timezone=True), nullable=True)
-    cancel_requested_at = Column(DateTime(timezone=True), nullable=True)
-    cancelled_at = Column(DateTime(timezone=True), nullable=True)
-    next_check_at = Column(DateTime(timezone=True), nullable=True, index=True)
-    last_error = Column(String(100), nullable=True)
 
 
 class AuthSession(Base):
@@ -321,6 +295,9 @@ class Order(Base):
     status = Column(String(50), default="pending_payment", index=True) 
 
     # Amounts and pricing
+    payment_method = Column(String(20), nullable=False, default="usd", server_default="usd")  # usd, credits
+    credits_charged = Column(Integer, nullable=False, default=0, server_default="0")
+    credits_refunded = Column(Boolean, nullable=False, default=False, server_default="0")
     price = Column(Float, nullable=False, default=60.0)
     shipping_fee = Column(Float, nullable=False, default=0.0)
     total_price = Column(Float, nullable=False, default=60.0)

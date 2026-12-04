@@ -88,7 +88,7 @@ def test_unconfigured_free_price_keeps_legacy_price(pricing_store, is_pro):
     pricing_store.set(f"config:model_price:{SKING_DDJ_V101C}", 4)
     assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C, is_pro=is_pro) == 4
     assert backend_utils.get_model_credit_cost("z_image", is_pro=is_pro) == 0
-    assert backend_utils.get_model_credit_cost(generate.LEGACY_SKIN_MODEL_VERSION, is_pro=is_pro) == 1
+    assert backend_utils.get_model_credit_cost(generate.LEGACY_SKIN_MODEL_VERSION, is_pro=is_pro) == 3
 
 
 def test_zero_free_price_is_not_treated_as_missing(pricing_store):

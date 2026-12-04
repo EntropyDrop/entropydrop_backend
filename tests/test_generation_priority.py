@@ -142,31 +142,36 @@ def subscriber(db, client, monkeypatch):
     db.add(user)
     db.commit()
     app.dependency_overrides[auth.get_current_user] = lambda: user
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_priority")
     sig_material = "_".join(["whsec", "priority"])
     monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", sig_material)
     paid_ts = int((datetime.now(timezone.utc) - timedelta(minutes=1)).timestamp())
-    subscription = {
-        "id": "sub_priority",
-        "status": "active",
+    session_obj = {
+        "id": "cs_priority_pass",
+        "mode": "payment",
+        "status": "complete",
+        "payment_status": "paid",
+        "currency": "usd",
+        "amount_total": 800,
+        "created": paid_ts,
         "customer": "cus_priority",
-        "metadata": {"user_id": user.id, "price_id": "price_priority"},
-        "current_period_start": paid_ts,
-        "current_period_end": paid_ts + 30 * 86400,
-        "items": {"data": [{"id": "si_priority", "price": {"id": "price_priority"}}]},
-        "latest_invoice": {
-            "id": "in_priority",
-            "status": "paid",
-            "currency": "usd",
-            "amount_paid": 2000,
-            "payment_intent": "pi_priority",
-            "status_transitions": {"paid_at": paid_ts},
+        "metadata": {
+            "kind": "pro_pass",
+            "user_id": user.id,
+            "tier": "pro_plus",
+            "pro_level": "pro-plus",
+            "duration_days": "31",
+            "cycles": "1",
+            "amount_cents": "800",
+        },
+        "payment_intent": {
+            "id": "pi_priority",
+            "created": paid_ts,
+            "latest_charge": {"id": "ch_priority"},
         },
     }
-    monkeypatch.setattr(order, "get_stripe_subscription_api", lambda *a, **kw: subscription)
-    monkeypatch.setattr("payment_utils.get_stripe_subscription_api", lambda *a, **kw: subscription)
+    monkeypatch.setattr(order, "get_stripe_checkout_session_api", lambda *a, **kw: session_obj)
     monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
-    return user, subscription
+    return user, session_obj
 
 
 def generation(db, user, **kwargs):
@@ -180,36 +185,17 @@ def generation(db, user, **kwargs):
 
 
 def activate(client):
-    return client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_priority"})
-
-
-def sale(client):
-    return client.post("/skin/api/webhooks/stripe", json={
-        "id": "evt_priority_inv",
-        "type": "invoice.paid",
-        "data": {
-            "object": {
-                "id": "in_priority",
-                "subscription": "sub_priority",
-                "status": "paid",
-                "currency": "usd",
-                "amount_paid": 2000,
-                "payment_intent": "pi_priority",
-                "status_transitions": {"paid_at": int((datetime.now(timezone.utc) - timedelta(minutes=1)).timestamp())},
-            }
-        },
-    })
+    return client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_priority_pass"})
 
 
 @pytest.mark.parametrize("webhook_first", [False, True])
 def test_paid_subscription_upgrades_queue_without_changing_rights_or_charges(client, db, subscriber, redis_conn, webhook_first):
-    user, sub = subscriber
-    paid_ts = sub["current_period_start"]
+    user, session_obj = subscriber
     def send_sale(c):
         return c.post("/skin/api/webhooks/stripe", json={
-            "id": "evt_priority_inv",
-            "type": "invoice.paid",
-            "data": {"object": {"id": "in_priority", "subscription": "sub_priority", "status": "paid", "currency": "usd", "amount_paid": 2000, "payment_intent": "pi_priority", "status_transitions": {"paid_at": paid_ts}}},
+            "id": "evt_priority_pass",
+            "type": "checkout.session.completed",
+            "data": {"object": session_obj},
         })
     log = generation(db, user)
     granted_at = log.license_granted_at
@@ -222,7 +208,7 @@ def test_paid_subscription_upgrades_queue_without_changing_rights_or_charges(cli
     assert log.is_pro is False and log.license == "cc-by-nc-4.0"
     assert log.license_granted_at == granted_at
     assert log.credits_charged == 3 and not log.credits_refunded
-    assert user.credits == 92
+    assert user.credits == 102
     assert db.query(models.CreditLog).count() == 1
     assert redis_conn.lrange("rq:queue:high_queue_text_to_image", 0, -1) == [job.id.encode()]
     history = client.get("/skin/api/history").json()
@@ -236,7 +222,7 @@ def test_unpaid_or_foreign_subscription_cannot_promote(client, db, subscriber, r
     log = generation(db, user)
     job = queued(redis_conn, log.id)
     if unpaid:
-        subscription.pop("latest_invoice", None)
+        subscription["payment_status"] = "unpaid"
     else:
         subscription["metadata"]["user_id"] = "another-user"
     assert activate(client).status_code == (409 if unpaid else 403)

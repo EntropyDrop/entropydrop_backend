@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 import auth
 import backend_utils
 from config import settings
+from credit_balance import lock_balance
 from credit_payments import (
     CREDIT_ORDER_PREFIX,
     STRIPE_SESSION_ID,
@@ -27,6 +28,7 @@ from figure_discounts import (
     money,
     reprice_order,
 )
+from figure_orders import refund_order_credits
 from figure_shipping import model_shipping_fee
 import generation_priority
 import models
@@ -42,7 +44,6 @@ from payment_utils import (
     append_checkout_return_params,
     create_stripe_checkout_session_api,
     get_stripe_checkout_session_api,
-    get_stripe_subscription_api,
 )
 from rate_limit import get_authenticated_or_remote_address, limiter
 from s3_utils import s3_client
@@ -55,13 +56,14 @@ from shipping_address_rules import (
     validate_address,
 )
 from subscription_billing import (
-    extract_subscription_price_id,
-    paid_cycle,
-    record_subscription_invoice_order,
-    stripe_price_to_pro_level,
+    compute_pro_upgrade_quote,
+    create_pro_pass_checkout,
+    fulfill_stripe_pro_session,
+    pro_pass_catalog_response,
 )
 
 STRIPE_CURRENCY_CODE = "usd"
+FIGURE_CREDITS_PER_ITEM = 300
 _STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{3,120}$")
 
 
@@ -426,6 +428,7 @@ def get_model_stock(order_type: Optional[str] = None, db: Session = Depends(get_
                 "available": limit.stock > 0,
                 "stock": max(0, limit.stock),
                 "price": limit.price,
+                "credits_price": FIGURE_CREDITS_PER_ITEM if limit.order_type == "print" else None,
                 "shipping_fee": model_shipping_fee(db, limit.order_type, limit.model_type),
                 "kit_specifications": limit.kit_specifications,
             }
@@ -462,6 +465,8 @@ def create_order(
         raise HTTPException(status_code=429, detail="Daily order limit reached (100 times)")
 
     if req.order_type == "subscription":
+        if req.payment_method != "usd":
+            raise HTTPException(status_code=400, detail="Subscriptions must be paid in USD")
         if req.quantity != 1:
             raise HTTPException(status_code=400, detail="Subscriptions must be ordered individually")
         limit_cfg = (
@@ -497,7 +502,17 @@ def create_order(
             )
         )
     else:
-        promotion = current_discount(db, req.global_discount_version)
+        use_credits = req.payment_method == "credits"
+        if use_credits and not current_user.is_pro_active:
+            raise HTTPException(
+                status_code=403,
+                detail="Redeeming figures with Credits is exclusive to active Pro members",
+            )
+        promotion = (
+            {"discount_bps": 0, "version": 0}
+            if use_credits
+            else current_discount(db, req.global_discount_version)
+        )
         if not req.address_id:
             raise HTTPException(status_code=400, detail="A saved US shipping address is required")
         address = (
@@ -568,7 +583,7 @@ def create_order(
                 {
                     "log_entry": log_entry,
                     "model_type": req.model_type,
-                    "price": limit_cfg.price,
+                    "price": 0.0 if use_credits else limit_cfg.price,
                     "sticker_snapshot": saved_sticker,
                     "publisher_name": publisher.public_username if publisher else None,
                 }
@@ -589,6 +604,7 @@ def create_order(
                     models.Order.address_id == req.address_id,
                     models.Order.shipping_source == "address_book",
                     models.Order.checkout_mode == "cart",
+                    models.Order.payment_method == req.payment_method,
                     models.Order.status == "pending_payment",
                     models.Order.order_type == "print",
                     models.Order.capture_started == False,
@@ -628,11 +644,21 @@ def create_order(
             if model_count + req.quantity > available_for_order:
                 raise HTTPException(status_code=400, detail="Insufficient stock for this quantity")
 
-        added_price = sum(item["price"] for item in items_to_create)
+        credits_needed = FIGURE_CREDITS_PER_ITEM * len(items_to_create) if use_credits else 0
+        if use_credits:
+            remaining_credits = lock_balance(db, current_user)
+            if remaining_credits < credits_needed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Insufficient credits for figure redemption ({credits_needed} required)",
+                )
+
+        added_price = 0.0 if use_credits else sum(item["price"] for item in items_to_create)
         if existing_order:
             order = existing_order
             release_inventory(db, order)
-            order.price += added_price
+            order.price = 0.0 if use_credits else order.price + added_price
+            order.credits_charged = int(order.credits_charged or 0) + credits_needed
             order.stripe_checkout_session_id = None
         else:
             order = models.Order(
@@ -640,6 +666,9 @@ def create_order(
                 address_id=req.address_id,
                 shipping_source="address_book",
                 checkout_mode=req.checkout_mode,
+                payment_method=req.payment_method,
+                credits_charged=credits_needed,
+                credits_refunded=False,
                 address_snapshot={
                     **schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json"),
                     **shipping_fields,
@@ -654,6 +683,17 @@ def create_order(
             )
             db.add(order)
             db.flush()
+
+        if use_credits and credits_needed > 0:
+            current_user.credits = int(current_user.credits or 0) - credits_needed
+            db.add(
+                models.CreditLog(
+                    user_id=current_user.id,
+                    amount=-credits_needed,
+                    action="figure_redemption",
+                    source=f"Figure Order: {order.id}",
+                )
+            )
 
         for it in items_to_create:
             item_id = models.generate_base58_id()
@@ -685,6 +725,14 @@ def create_order(
                 )
             )
         reprice_order(order)
+        if use_credits and _order_cents(order.total_price) == 0:
+            reserve_inventory(db, order)
+            order.status = "paid"
+            order.paid_at = now
+            order.inventory_consumed = bool(order.inventory_reserved)
+            order.inventory_reserved = False
+            order.inventory_reserved_until = None
+            _activate_order_benefits(order, db, current_user)
 
     db.commit()
     db.refresh(order)
@@ -757,6 +805,8 @@ def cancel_order(
         raise HTTPException(status_code=400, detail="Current order status cannot be cancelled")
 
     release_inventory(db, order)
+    if getattr(order, "payment_method", "usd") == "credits":
+        refund_order_credits(db, order, reason=f"Figure Order Cancelled: {order.id}")
     order.status = "cancelled"
     db.commit()
     db.refresh(order)
@@ -846,7 +896,25 @@ def delete_order_item(
         ensure_discounted_items_editable(order)
 
     release_inventory(db, order)
-    order.price = max(0.0, order.price - item.price)
+    if getattr(order, "payment_method", "usd") == "credits":
+        refund_qty = min(int(order.credits_charged or 0), FIGURE_CREDITS_PER_ITEM)
+        if refund_qty > 0:
+            item_refund_key = f"figure_item_refund:{item.id}"
+            if not db.query(models.CreditLog.id).filter_by(idempotency_key=item_refund_key).first():
+                lock_balance(db, current_user)
+                current_user.credits = int(current_user.credits or 0) + refund_qty
+                db.add(
+                    models.CreditLog(
+                        user_id=current_user.id,
+                        amount=refund_qty,
+                        action="figure_redemption_refund",
+                        source=f"Removed Figure Item: {order.id}",
+                        idempotency_key=item_refund_key,
+                    )
+                )
+            order.credits_charged = max(0, int(order.credits_charged or 0) - refund_qty)
+    else:
+        order.price = max(0.0, order.price - item.price)
     reprice_order(order)
     order.stripe_checkout_session_id = None
 
@@ -861,6 +929,9 @@ def delete_order_item(
 
     remaining_count = db.query(models.OrderItem).filter(models.OrderItem.order_id == order.id).count()
     if remaining_count == 0:
+        if getattr(order, "payment_method", "usd") == "credits":
+            refund_order_credits(db, order, reason=f"Figure Order Cancelled: {order.id}")
+            order.credits_refunded = True
         order.status = "cancelled"
         order.shipping_fee = 0.0
         reprice_order(order)
@@ -884,6 +955,24 @@ def _build_order_stripe_line_items(db: Session, order: models.Order) -> list[dic
             if item_count > 1
             else f"{model_label}"
         )
+        if getattr(order, "payment_method", "usd") == "credits":
+            line_items.append(
+                {
+                    "quantity": 1,
+                    "price_data": {
+                        "currency": STRIPE_CURRENCY_CODE,
+                        "unit_amount": shipping_cents,
+                        "product_data": {
+                            "name": f"US DDP Shipping — {title} (Pro Credits Redemption)",
+                            "description": (
+                                f"{int(order.credits_charged or 0)} Credits redeemed for custom 3D figure kit · "
+                                "Delivered Duty Paid (DDP) from Shanghai, China to US"
+                            ),
+                        },
+                    },
+                }
+            )
+            return line_items
         line_items.append(
             {
                 "quantity": 1,
@@ -980,13 +1069,13 @@ def create_order_checkout_session(
             base_return = str(req.return_url) if req else None
             success_url = append_checkout_return_params(
                 base_return,
-                default_path="/orders",
+                default_path="/skin/orders",
                 include_session_id=True,
                 order_id=order.id,
             )
             cancel_url = append_checkout_return_params(
                 base_return,
-                default_path="/orders",
+                default_path="/skin/orders",
                 include_session_id=False,
                 order_id=order.id,
                 checkout_cancelled="1",
@@ -1043,10 +1132,24 @@ def get_stripe_config():
     """Get Stripe publishable configuration and live payment maintenance status."""
     return {
         "publishable_key": settings.STRIPE_PUBLISHABLE_KEY,
-        "pro_plus_price_id": settings.STRIPE_PRO_PLUS_PRICE_ID,
-        "pro_max_price_id": settings.STRIPE_PRO_MAX_PRICE_ID,
         "payment_enabled": backend_utils.is_payment_enabled(),
     }
+
+
+@router.get("/pro/plans")
+def get_pro_pass_plans():
+    """Return all available manual-renewal Pro pass tiers and durations."""
+    return pro_pass_catalog_response()
+
+
+@router.get("/pro/upgrade-quote")
+def get_pro_upgrade_quote(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """Return prorated Pro-Plus -> Pro-Max upgrade quote for the current user."""
+    db.refresh(current_user)
+    return compute_pro_upgrade_quote(current_user)
 
 
 @router.get("/payment/status")
@@ -1067,24 +1170,25 @@ def create_subscription(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    """Create a new Stripe subscription checkout or upgrade an active subscription."""
+    """Create a one-time Stripe Checkout session for a manual-renewal Pro pass or prorated upgrade."""
     if not backend_utils.is_payment_enabled():
         raise HTTPException(status_code=503, detail="Payment service is under maintenance")
 
-    if req.tier not in ("pro_plus", "pro_max"):
-        raise HTTPException(status_code=400, detail="Invalid subscription tier")
-
-    price_id = settings.STRIPE_PRO_MAX_PRICE_ID if req.tier == "pro_max" else settings.STRIPE_PRO_PLUS_PRICE_ID
-
-    from subscription_lifecycle import create_checkout
-
     try:
-        return create_checkout(db, current_user.id, price_id, req.return_url)
+        return create_pro_pass_checkout(
+            db,
+            current_user.id,
+            req.tier,
+            duration_days=req.duration_days,
+            action=req.action,
+            return_url=req.return_url,
+        )
     except HTTPException:
+        db.rollback()
         raise
     except Exception:
         db.rollback()
-        raise HTTPException(status_code=503, detail="Subscription checkout could not be verified; retry shortly")
+        raise HTTPException(status_code=503, detail="Pro pass checkout could not be created; retry shortly")
 
 
 @router.post("/subscription/activate")
@@ -1099,120 +1203,27 @@ def activate_subscription(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    """Activate or refresh a Stripe subscription after Checkout completion or plan upgrade."""
-    if not req.session_id and not req.subscription_id:
-        raise HTTPException(status_code=400, detail="Checkout session ID or subscription ID is required")
-
-    from subscription_lifecycle import lock_user, remember, select_contract, utc
-
-    current_user = lock_user(db, current_user.id)
+    """Verify and activate a manual-renewal Pro pass or prorated upgrade after Stripe Checkout."""
+    checkout_session_id = req.session_id.strip() if req.session_id else ""
+    if not checkout_session_id:
+        raise HTTPException(status_code=400, detail="Checkout session ID is required")
+    _validate_stripe_id(checkout_session_id, "Stripe checkout session ID")
 
     try:
-        sub_id = req.subscription_id.strip() if req.subscription_id else None
-        checkout_session_id = req.session_id.strip() if req.session_id else None
-
-        if checkout_session_id:
-            _validate_stripe_id(checkout_session_id, "Stripe checkout session ID")
-        if sub_id:
-            _validate_stripe_id(sub_id, "Stripe subscription ID")
-
-        if checkout_session_id and not sub_id:
-            session_data = get_stripe_checkout_session_api(checkout_session_id)
-            if session_data.get("mode") != "subscription":
-                raise HTTPException(status_code=400, detail="Invalid checkout session mode for subscription")
-            meta = session_data.get("metadata") or {}
-            owner_ref = meta.get("user_id") or session_data.get("client_reference_id")
-            if owner_ref and owner_ref != current_user.id:
-                raise HTTPException(status_code=403, detail="Subscription does not belong to current user")
-            sub_ref = session_data.get("subscription")
-            sub_id = sub_ref.get("id") if isinstance(sub_ref, dict) else sub_ref
-            if not sub_id:
-                if session_data.get("status") == "open":
-                    raise HTTPException(status_code=400, detail="Subscription checkout was not completed")
-                raise HTTPException(status_code=409, detail="Subscription is still initializing; retry shortly")
-
-        existing_owner = (
-            db.query(models.User)
-            .filter(
-                models.User.stripe_subscription_id == sub_id,
-                models.User.id != current_user.id,
-            )
-            .first()
+        session_data = get_stripe_checkout_session_api(
+            checkout_session_id,
+            expand=["payment_intent.latest_charge"],
         )
-        if existing_owner:
-            raise HTTPException(status_code=403, detail="Subscription is already linked to another user")
-
-        sub_data = get_stripe_subscription_api(sub_id, expand=["latest_invoice"])
-        status = str(sub_data.get("status") or "").lower()
-
-        if status in ("incomplete",):
-            raise HTTPException(status_code=409, detail=f"Subscription status is {status}; retry shortly")
-        if status not in ("active", "trialing"):
-            raise HTTPException(status_code=400, detail=f"Subscription status is {status}")
-
-        actual_price_id, _ = extract_subscription_price_id(sub_data)
-        pro_level = stripe_price_to_pro_level(actual_price_id)
-        if not pro_level:
-            raise HTTPException(status_code=400, detail="Subscription plan is not supported")
-
-        meta = sub_data.get("metadata") or {}
-        if meta.get("user_id"):
-            if meta["user_id"] != current_user.id:
-                raise HTTPException(status_code=403, detail="Subscription does not belong to current user")
-        elif current_user.stripe_subscription_id != sub_id:
-            cust = sub_data.get("customer")
-            cust_id = cust.get("id") if isinstance(cust, dict) else cust
-            if not current_user.stripe_customer_id or cust_id != current_user.stripe_customer_id:
-                raise HTTPException(status_code=403, detail="Subscription ownership could not be verified")
-
-        contract = remember(db, current_user, sub_id, sub_data, checkout_session_id=checkout_session_id)
-        if not select_contract(db, current_user, contract, explicit=True):
-            db.commit()
-            raise HTTPException(status_code=409, detail="This subscription was cancelled; refresh your account")
-
-        try:
-            paid_at, expires_at, invoice_id, amount_usd, pi_id = paid_cycle(sub_data)
-        except HTTPException:
-            db.commit()
-            raise
-
-        record_subscription_invoice_order(
+        return fulfill_stripe_pro_session(
             db,
-            current_user,
-            pro_level,
-            invoice_id=invoice_id,
-            payment_intent_id=pi_id,
-            amount_usd=amount_usd,
-            paid_at=paid_at,
-        )
-
-        if (
-            current_user.pro_level != pro_level
-            or not current_user.pro_expires_at
-            or expires_at > utc(current_user.pro_expires_at)
-        ):
-            current_user.pro_expires_at = expires_at
-        current_user.pro_level = pro_level
-
-        backend_utils.award_subscription_credits(
-            db,
-            current_user,
-            pro_level,
-            sub_id,
+            session_data,
+            expected_user_id=current_user.id,
             is_webhook=False,
-            paid_at=paid_at,
         )
-        generation_priority.grant_pro_priority(db, current_user)
-
-        db.commit()
-        db.refresh(current_user)
-        generation_priority.sync_after_payment(db, current_user.id)
-        return {"status": "success", "subscription_id": sub_id}
-
     except StripeNotConfiguredError:
         raise HTTPException(status_code=503, detail="Payment service is not yet configured")
     except HTTPException:
         raise
     except Exception as e:
-        print(f"Failed to activate subscription: {e}")
-        raise HTTPException(status_code=500, detail="Failed to verify subscription")
+        print(f"Failed to activate Pro pass: {e}")
+        raise HTTPException(status_code=500, detail="Failed to verify Pro pass payment")

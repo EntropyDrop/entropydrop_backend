@@ -48,17 +48,17 @@ class UserResponse(BaseModel):
     is_admin: bool = False
     pro_expires_at: Optional[datetime] = None
     pro_level: str = "free"
+    pro_credit_next_grant_at: Optional[datetime] = None
+    pro_credit_grants_remaining: int = 0
     credits: int = 0
+    next_monthly_login_at: Optional[datetime] = None
+    next_monthly_login_days: int = 0
     
     # Quota fields
     text_to_skin_enabled: Optional[bool] = True
     image_to_skin_enabled: Optional[bool] = True
     image_edit_to_skin_enabled: Optional[bool] = True
     payment_enabled: Optional[bool] = True
-
-    stripe_subscription_id: Optional[str] = None
-    stripe_subscription_status: Optional[str] = None
-    subscription_cancel_at_period_end: bool = False
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -169,6 +169,7 @@ class OrderBase(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
 class OrderCreate(OrderBase):
+    payment_method: Literal["usd", "credits"] = "usd"
     expected_shipping_fee: Optional[Decimal] = Field(None, ge=0, le=Decimal("999999.99"), max_digits=8, decimal_places=2, allow_inf_nan=False)
     global_discount_version: Optional[int] = Field(None, ge=0, strict=True)
     sticker_language: Literal["en", "zh-hans"] = "en"
@@ -195,6 +196,7 @@ class ModelStockResponse(BaseModel):
     available: bool
     stock: int
     price: float
+    credits_price: Optional[int] = None
     shipping_fee: float
     kit_specifications: Optional[KitSpecifications] = None
 
@@ -232,6 +234,9 @@ class OrderItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
 class OrderResponse(OrderBase):
+    payment_method: str = "usd"
+    credits_charged: int = 0
+    credits_refunded: bool = False
     global_discount_bps: int = 0
     global_discount_amount: float = 0
     discount_amount: float = 0
@@ -259,14 +264,15 @@ class OrderResponse(OrderBase):
 
 class PayRequest(BaseModel):
     session_id: Optional[str] = None
-    subscription_id: Optional[str] = None
 
 class OrderCheckoutRequest(BaseModel):
     return_url: HttpUrl
 
 class SubscriptionCreateRequest(BaseModel):
-    tier: str
-    return_url: str
+    tier: Literal["pro_plus", "pro_max"]
+    duration_days: Literal[31, 93, 372] = 31
+    action: Literal["purchase", "upgrade"] = "purchase"
+    return_url: Optional[str] = None
 
 class CreditPurchaseOrder(BaseModel):
     id: str

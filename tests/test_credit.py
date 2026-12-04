@@ -28,10 +28,10 @@ def test_get_credit_packages(client):
     response = client.get("/skin/api/credits/packages")
     assert response.status_code == 200
     packages = response.json()
-    assert packages[0] == {"dollars": 2, "credits": 20}
+    assert packages[0] == {"dollars": 5, "credits": 50}
 
 
-@pytest.mark.parametrize("bad_amount", [0, 1, 1.5, 2.25, 201, -5, True])
+@pytest.mark.parametrize("bad_amount", [0, 1, 2, 4, 4.5, 5.25, 201, -5, True])
 def test_purchase_credits_rejects_invalid_amounts(client, bad_amount):
     response = client.post("/skin/api/credits/purchase", json={"amount": bad_amount})
     assert response.status_code in (400, 422)

@@ -6,16 +6,16 @@ from rq import Worker, Queue
 from config import settings
 import json
 import math
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime, timezone, timedelta
 from auth import get_current_admin
-from models import User, StripeSubscription, GenerationLog, Order, CollectionItem, UserLike, UserFeedback, Collection, ShippingAddress, OrderItem, ForumPost, ForumComment, ForumPostLike, ForumNotification, CreditLog
+from models import User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback, Collection, ShippingAddress, OrderItem, ForumPost, ForumComment, ForumPostLike, ForumNotification, CreditLog
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import get_db
 from rate_limit import limiter, get_authenticated_or_remote_address
 from instance_monitor import list_backend_instance_history, list_backend_instance_metrics
-from subscription_lifecycle import utc
+from subscription_billing import utc
 
 router = APIRouter(
     prefix="/api/monitor",
@@ -177,15 +177,25 @@ async def get_monitor_stats(
                 GenerationLog.is_pro == True
             ).scalar()
 
-        # A daily_login credit log is created on a user's first login of each
-        # UTC day. Count distinct users to keep the metric correct even if
-        # legacy or duplicate logs exist.
-        active_users = db.query(func.count(func.distinct(CreditLog.user_id)))\
+        # Count distinct active users from User.last_login_date plus any legacy daily_login CreditLog rows.
+        daily_log_ids = {
+            row[0]
+            for row in db.query(CreditLog.user_id)
             .filter(
                 CreditLog.action == "daily_login",
                 CreditLog.created_at >= day_start,
-                CreditLog.created_at <= day_end
-            ).scalar()
+                CreditLog.created_at <= day_end,
+            )
+            .distinct()
+            .all()
+        }
+        last_login_ids = {
+            row[0]
+            for row in db.query(User.id)
+            .filter(User.last_login_date == day_start.date())
+            .all()
+        }
+        active_users = len(daily_log_ids | last_login_ids)
 
         history.append({
             "date": day_start.strftime("%m-%d"),
@@ -552,8 +562,23 @@ class MonitorAccountRequest(BaseModel):
     email: str
 
 
-class GiftProPlusRequest(MonitorAccountRequest):
-    expires_at: AwareDatetime
+class SetMembershipRequest(MonitorAccountRequest):
+    pro_level: Literal["free", "pro-plus", "pro-max"] = "pro-plus"
+    expires_at: Optional[AwareDatetime] = None
+    clear_pending_grants: bool = False
+
+
+def _serialize_monitor_account(user: User) -> dict:
+    is_active = bool(user.is_pro)
+    return {
+        "email": user.email,
+        "username": user.username,
+        "pro_level": user.pro_level if is_active else "free",
+        "is_pro": is_active,
+        "pro_expires_at": utc(user.pro_expires_at).isoformat() if (is_active and user.pro_expires_at) else None,
+        "pro_credit_grants_remaining": int(user.pro_credit_grants_remaining or 0),
+        "credits": int(user.credits or 0),
+    }
 
 
 def _get_monitor_account(db: Session, email: str, *, lock: bool = False) -> User:
@@ -586,43 +611,48 @@ def lookup_account_by_email(
 ):
     user = _get_monitor_account(db, req.email)
     response.headers["Cache-Control"] = "no-store"
-    return {"email": user.email, "username": user.username}
+    return _serialize_monitor_account(user)
 
 
-@router.post("/users/gift-pro-plus")
+@router.post("/users/membership")
 @limiter.limit(MONITOR_WRITE_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
-def gift_pro_plus_by_email(
+def set_user_membership_by_email(
     request: Request,
-    req: GiftProPlusRequest,
+    req: SetMembershipRequest,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ):
     user = _get_monitor_account(db, req.email, lock=True)
     now = datetime.now(timezone.utc)
-    expiry = req.expires_at.astimezone(timezone.utc)
-    if expiry <= now:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "expiry_in_past", "message": "Expiry must be in the future"},
-        )
 
-    if user.is_pro:
-        if user.pro_level == "pro-max":
+    if req.pro_level == "free":
+        user.pro_level = "free"
+        user.pro_expires_at = None
+        user.pro_credit_grants_remaining = 0
+        user.pro_credit_next_grant_at = None
+    else:
+        if req.expires_at is None:
             raise HTTPException(
-                status_code=409,
-                detail={"code": "active_pro_max", "message": "User has active Pro Max"},
+                status_code=422,
+                detail={"code": "expiry_required", "message": "Expiration date and time is required for Pro membership"},
             )
-        if expiry < utc(user.pro_expires_at):
+        expiry = req.expires_at.astimezone(timezone.utc)
+        if expiry <= now:
             raise HTTPException(
-                status_code=409,
-                detail={"code": "expiry_before_current", "message": "Expiry precedes the current membership expiry"},
+                status_code=422,
+                detail={"code": "expiry_in_past", "message": "Expiry must be in the future"},
             )
+        user.pro_level = req.pro_level
+        user.pro_expires_at = expiry
+        if req.clear_pending_grants or (
+            user.pro_credit_next_grant_at is not None and utc(user.pro_credit_next_grant_at) >= expiry
+        ):
+            user.pro_credit_grants_remaining = 0
+            user.pro_credit_next_grant_at = None
 
-    user.pro_level = "pro-plus"
-    user.pro_expires_at = expiry
-    result = {"email": user.email, "username": user.username, "expires_at": expiry}
     db.commit()
-    return result
+    db.refresh(user)
+    return _serialize_monitor_account(user)
 
 
 @router.delete("/users/by-email")
@@ -674,13 +704,12 @@ def admin_delete_user_by_email(
     db.query(UserFeedback).filter(UserFeedback.user_id == user_id).delete(synchronize_session=False)
     db.query(ShippingAddress).filter(ShippingAddress.user_id == user_id).delete(synchronize_session=False)
 
-    # 6. Delete Orders, Order Items, and Stripe Subscriptions
+    # 6. Delete Orders and Order Items
     orders = db.query(Order).filter(Order.user_id == user_id).all()
     order_ids = [o.id for o in orders]
     if order_ids:
         db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).delete(synchronize_session=False)
     db.query(Order).filter(Order.user_id == user_id).delete(synchronize_session=False)
-    db.query(StripeSubscription).filter(StripeSubscription.user_id == user_id).delete(synchronize_session=False)
 
     # 7. Delete Forum Posts, Forum Comments, Forum Post Likes, and Notifications
     # First, comments and likes on the user's posts
@@ -744,15 +773,28 @@ async def gift_credits_to_seven_day_active_users(
     try:
         now_utc = datetime.now(timezone.utc)
         active_since = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)
-        users = db.query(User)\
-            .join(CreditLog, CreditLog.user_id == User.id)\
+        legacy_active_ids = {
+            row[0]
+            for row in db.query(CreditLog.user_id)
             .filter(
                 CreditLog.action == "daily_login",
                 CreditLog.created_at >= active_since,
-                CreditLog.created_at <= now_utc
-            )\
-            .distinct()\
+                CreditLog.created_at <= now_utc,
+            )
+            .distinct()
             .all()
+        }
+        recent_login_ids = {
+            row[0]
+            for row in db.query(User.id)
+            .filter(
+                User.last_login_date.isnot(None),
+                User.last_login_date >= active_since.date(),
+            )
+            .all()
+        }
+        active_user_ids = legacy_active_ids | recent_login_ids
+        users = db.query(User).filter(User.id.in_(active_user_ids)).all() if active_user_ids else []
         print(f"Admin gifting {req.amount} credits to {len(users)} seven-day active users...")
         
         for u in sorted(users, key=lambda item: item.id):
@@ -1025,8 +1067,6 @@ def _match_subscription_credit_log(
             identifiers.append(order.stripe_checkout_session_id)
         if order.stripe_payment_intent_id:
             identifiers.append(order.stripe_payment_intent_id)
-        if user and user.stripe_subscription_id:
-            identifiers.append(user.stripe_subscription_id)
 
         for ident in identifiers:
             for log in user_logs:
@@ -1094,8 +1134,7 @@ async def get_subscription_credit_audits(
             (Order.stripe_payment_intent_id.ilike(f"%{search_term}%")) |
             (Order.user_id == search_term) |
             (User.email.ilike(f"%{search_term}%")) |
-            (User.username.ilike(f"%{search_term}%")) |
-            (User.stripe_subscription_id.ilike(f"%{search_term}%"))
+            (User.username.ilike(f"%{search_term}%"))
         )
 
     # Sort descending by payment time
@@ -1149,8 +1188,9 @@ async def get_subscription_credit_audits(
         item = order_item_map.get(order.id)
 
         # Plan type and expected credits
-        is_pro_max = (item and item.model_type == "pro-max") or (user and user.pro_level == "pro-max")
-        expected_credits = 200 if is_pro_max else 80
+        item_model = (item.model_type or "") if item else ""
+        is_pro_max = item_model.startswith("pro-max") or (not item_model and user and user.pro_level == "pro-max")
+        expected_credits = 280 if is_pro_max else 90
         plan_type = "pro-max" if is_pro_max else "pro-plus"
         plan_name = "Pro Max" if is_pro_max else "Pro Plus"
 
@@ -1176,7 +1216,6 @@ async def get_subscription_credit_audits(
             "user_username": user.username if user else None,
             "user_current_credits": user.credits if user else 0,
             "user_pro_level": user.pro_level if user else None,
-            "stripe_subscription_id": user.stripe_subscription_id if user else None,
             "stripe_checkout_session_id": order.stripe_checkout_session_id,
             "stripe_payment_intent_id": order.stripe_payment_intent_id,
             "plan_type": plan_type,
@@ -1249,7 +1288,8 @@ async def compensate_subscription_credits(
         raise HTTPException(status_code=404, detail="Associated user not found")
 
     item = db.query(OrderItem).filter(OrderItem.order_id == order.id).first()
-    expected_credits = 200 if ((item and item.model_type == "pro-max") or user.pro_level == "pro-max") else 80
+    item_model = (item.model_type or "") if item else ""
+    expected_credits = 280 if (item_model.startswith("pro-max") or (not item_model and user.pro_level == "pro-max")) else 90
 
     # Fetch user's credit logs
     user_logs = db.query(CreditLog).filter(
@@ -1274,7 +1314,7 @@ async def compensate_subscription_credits(
         lock_balance(db, user)
         user.credits = (user.credits or 0) + missing_credits
 
-        sub_id_ref = user.stripe_subscription_id or order.stripe_checkout_session_id or "Direct"
+        sub_id_ref = order.stripe_checkout_session_id or "Direct"
         comp_log = CreditLog(
             user_id=user.id,
             amount=missing_credits,

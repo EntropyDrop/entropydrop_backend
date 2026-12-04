@@ -39,9 +39,10 @@ def login_configuration(response: Response):
 
 
 def _my_profile(user: models.User, response: Response, db: Session | None = None):
-    from subscription_lifecycle import subscription_cancel_at_period_end
-
     response.headers["Cache-Control"] = "private, no-store"
+    next_monthly_at, next_monthly_days = (
+        backend_utils.get_next_monthly_login_info(db, user) if db else (None, 0)
+    )
     return {
         "id": user.id,
         "email": user.email,
@@ -55,6 +56,8 @@ def _my_profile(user: models.User, response: Response, db: Session | None = None
         "is_pro": user.is_pro,
         "is_admin": user.is_admin,
         "pro_expires_at": user.pro_expires_at,
+        "pro_credit_next_grant_at": user.pro_credit_next_grant_at,
+        "pro_credit_grants_remaining": int(user.pro_credit_grants_remaining or 0),
         "terms_agreed": user.terms_agreed,
         "text_to_skin_enabled": is_text_to_skin_enabled(),
         "image_to_skin_enabled": is_image_to_skin_enabled(),
@@ -62,9 +65,8 @@ def _my_profile(user: models.User, response: Response, db: Session | None = None
         "payment_enabled": is_payment_enabled(),
         "pro_level": user.pro_level,
         "credits": user.credits,
-        "stripe_subscription_id": user.stripe_subscription_id,
-        "stripe_subscription_status": user.stripe_subscription_status,
-        "subscription_cancel_at_period_end": subscription_cancel_at_period_end(db, user) if db else False,
+        "next_monthly_login_at": next_monthly_at,
+        "next_monthly_login_days": next_monthly_days,
         "skin_url": user.skin_url,
         "skin_type": user.skin_type or "strong"
     }
@@ -220,20 +222,6 @@ def agree_terms(response: Response, db: Session = Depends(get_db), current_user:
     current_user.terms_agreed = True
     db.commit()
     return _my_profile(current_user, response, db)
-
-@router.post("/api/users/me/cancel_subscription")
-@limiter.limit(
-    "5/minute; 30/hour",
-    key_func=get_authenticated_or_remote_address,
-    override_defaults=False,
-)
-def cancel_subscription(
-    request: Request,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(auth.get_current_user),
-):
-    from subscription_lifecycle import cancel_all
-    return cancel_all(db, current_user.id)
 
 
 @router.post("/api/users/me/profile", response_model=schemas.UserResponse)

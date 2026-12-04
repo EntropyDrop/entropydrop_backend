@@ -472,89 +472,90 @@ def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, clie
     assert order.stripe_checkout_session_id is None
 
 
-def _stripe_sub_fixture(sub_id="sub_test_1", *, status="active", price_id="price_plus", user_id="1", paid_ts=1779667200):
+def _stripe_pro_pass_fixture(
+    session_id="cs_pass_test_1",
+    *,
+    payment_status="paid",
+    status="complete",
+    user_id="1",
+    tier="pro_plus",
+    duration_days=31,
+    cycles=1,
+    amount_cents=800,
+    paid_ts=1779667200,
+):
+    pro_level = "pro-max" if tier == "pro_max" else "pro-plus"
     return {
-        "id": sub_id,
+        "id": session_id,
+        "mode": "payment",
         "status": status,
+        "payment_status": payment_status,
+        "currency": "usd",
+        "amount_total": amount_cents,
+        "created": paid_ts,
         "customer": "cus_test_1",
-        "metadata": {"user_id": user_id, "price_id": price_id} if user_id else {},
-        "current_period_start": paid_ts,
-        "current_period_end": paid_ts + 30 * 86400,
-        "items": {"data": [{"id": f"si_{sub_id}", "price": {"id": price_id}}]},
-        "latest_invoice": {
-            "id": f"in_{sub_id}",
-            "status": "paid",
-            "currency": "usd",
-            "amount_paid": 800,
-            "payment_intent": f"pi_{sub_id}",
-            "status_transitions": {"paid_at": paid_ts},
+        "metadata": {
+            "kind": "pro_pass",
+            "user_id": user_id,
+            "tier": tier,
+            "pro_level": pro_level,
+            "duration_days": str(duration_days),
+            "cycles": str(cycles),
+            "amount_cents": str(amount_cents),
+        },
+        "payment_intent": {
+            "id": f"pi_{session_id}",
+            "created": paid_ts,
+            "latest_charge": {"id": f"ch_{session_id}"},
         },
     }
 
 
-@patch("routers.order.get_stripe_subscription_api")
-def test_activate_subscription_rejects_incomplete_subscription(mock_get_subscription, monkeypatch, client, db):
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
-    mock_get_subscription.return_value = _stripe_sub_fixture("sub_1", status="incomplete")
+@patch("routers.order.get_stripe_checkout_session_api")
+def test_activate_subscription_rejects_unpaid_checkout(mock_get_session, client, db):
+    mock_get_session.return_value = _stripe_pro_pass_fixture("cs_unpaid_1", payment_status="unpaid", status="open")
 
-    response = client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_1"})
-    assert response.status_code == 409
+    response = client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_unpaid_1"})
+    assert response.status_code == 400
     user = db.query(User).filter(User.id == "1").first()
-    assert user.stripe_subscription_id is None
+    assert user.pro_level == "free"
 
 
-@patch("routers.order.get_stripe_subscription_api")
-def test_activate_subscription_rejects_mismatched_metadata_owner(mock_get_subscription, monkeypatch, client, db):
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
-    mock_get_subscription.return_value = _stripe_sub_fixture("sub_bad", user_id="OTHERUSER000000")
+@patch("routers.order.get_stripe_checkout_session_api")
+def test_activate_subscription_rejects_mismatched_metadata_owner(mock_get_session, client, db):
+    mock_get_session.return_value = _stripe_pro_pass_fixture("cs_bad_owner", user_id="OTHERUSER000000")
 
-    response = client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_bad"})
+    response = client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_bad_owner"})
     assert response.status_code == 403
     user = db.query(User).filter(User.id == "1").first()
-    assert user.stripe_subscription_id is None
+    assert user.pro_level == "free"
 
 
-@patch("routers.order.get_stripe_subscription_api")
-def test_activate_subscription_success_and_deduplication(mock_get_subscription, monkeypatch, client, db):
+@patch("routers.order.get_stripe_checkout_session_api")
+def test_activate_subscription_success_and_deduplication(mock_get_session, client, db):
     import datetime as dt
 
-    monkeypatch.setattr("subscription_billing.settings.STRIPE_PRO_PLUS_PRICE_ID", "price_plus")
     paid_ts = int((dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).timestamp())
-    mock_get_subscription.return_value = _stripe_sub_fixture("sub_3", paid_ts=paid_ts)
+    mock_get_session.return_value = _stripe_pro_pass_fixture("cs_pass_3", paid_ts=paid_ts)
 
-    response1 = client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_3"})
+    response1 = client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_pass_3"})
     assert response1.status_code == 200
     user = db.query(User).filter(User.id == "1").first()
-    assert user.stripe_subscription_id == "sub_3"
     assert user.pro_level == "pro-plus"
-    assert user.credits == 80
+    assert user.credits == 90
 
     import backend_utils
 
     paid_dt = dt.datetime.fromtimestamp(paid_ts, tz=dt.timezone.utc)
-    backend_utils.award_subscription_credits(db, user, "pro-plus", "sub_3", is_webhook=True, paid_at=paid_dt)
+    backend_utils.award_subscription_credits(db, user, "pro-plus", "cs_pass_3", is_webhook=True, paid_at=paid_dt)
     db.commit()
     db.refresh(user)
-    assert user.credits == 80
+    assert user.credits == 90
 
-    backend_utils.award_subscription_credits(db, user, "pro-plus", "sub_diff", is_webhook=True, paid_at=paid_dt)
+    backend_utils.award_subscription_credits(db, user, "pro-plus", "cs_pass_diff", is_webhook=True, paid_at=paid_dt)
     db.commit()
     db.refresh(user)
-    assert user.credits == 160
-
-
-def test_activate_subscription_rejects_subscription_linked_to_other_user(client, db):
-    other = User(
-        id="OTHERUSER000000",
-        email="other@example.com",
-        username="Other User",
-        stripe_subscription_id="sub_4",
-    )
-    db.add(other)
-    db.commit()
-
-    response = client.post("/skin/api/orders/subscription/activate", json={"subscription_id": "sub_4"})
-    assert response.status_code == 403
+    assert user.credits == 180
 
 
 def seed_cute_figure_kit(db, monkeypatch):
@@ -613,7 +614,7 @@ def test_cute_kit_costs_thirty_dollars_with_flat_shipping(mock_clone, client, db
     update_cute_figure_kit_price(db, monkeypatch, current=True)
     response = client.get("/skin/api/orders/model-stock?order_type=print")
     kit = next(item for item in response.json() if item["model_type"] == "Cute DIY Kit")
-    assert kit == {"discounted_price": 30.0, "global_discount_bps": 0, "global_discount_version": 0, "model_type": "Cute DIY Kit", "available": True, "price": 30.0, "shipping_fee": 10.0, "stock": 300, "kit_specifications": load_kit_spec_migration().CUTE_KIT_SPECIFICATIONS}
+    assert kit == {"discounted_price": 30.0, "global_discount_bps": 0, "global_discount_version": 0, "model_type": "Cute DIY Kit", "available": True, "price": 30.0, "credits_price": 300, "shipping_fee": 10.0, "stock": 300, "kit_specifications": load_kit_spec_migration().CUTE_KIT_SPECIFICATIONS}
     mock_clone.return_value = "orders/cute/skin.png"
     log = GenerationLog(prompt="Cute test", is_public=True, user_id="1", mode="edit", result="test.png", status="success")
     address = ShippingAddress(recipient_name="Test Recipient", user_id="1", country="US", phone="123456", zip_code="10001", state="NY", city="NYC", detail_address="Test address")

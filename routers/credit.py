@@ -23,12 +23,12 @@ from rate_limit import get_authenticated_or_remote_address, limiter
 router = APIRouter(prefix="/api/credits", tags=["credits"])
 
 CREDIT_RATE = 10   # $1 USD = 10 credits
-MIN_AMOUNT = 2     # minimum $2 USD
+MIN_AMOUNT = 5     # minimum $5 USD
 MAX_AMOUNT = 200   # maximum $200 USD per top-up
 
 
 class CreditPurchaseRequest(BaseModel):
-    amount: float = Field(..., description="Whole USD dollar amount to purchase ($2 to $200)")
+    amount: float = Field(..., description="Whole USD dollar amount to purchase ($5 to $200)")
     return_url: Optional[str] = Field(None, description="Trusted return URL after Stripe Checkout")
 
 
@@ -61,10 +61,10 @@ def _parse_whole_usd_amount(raw_amount: float) -> int:
 def get_credit_packages():
     """Return reference credit packages in USD for the frontend."""
     return [
-        {"dollars": 2, "credits": 20},
         {"dollars": 5, "credits": 50},
         {"dollars": 10, "credits": 100},
         {"dollars": 20, "credits": 200},
+        {"dollars": 50, "credits": 500},
     ]
 
 
