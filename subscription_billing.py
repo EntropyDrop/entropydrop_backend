@@ -239,6 +239,7 @@ def process_due_pro_credit_grants(batch_size: int = 50) -> int:
             row[0]
             for row in db.query(models.User.id)
             .filter(
+                models.User.deletion_frozen_at.is_(None),
                 models.User.pro_credit_grants_remaining > 0,
                 models.User.pro_credit_next_grant_at.isnot(None),
                 models.User.pro_credit_next_grant_at <= now,
@@ -253,7 +254,7 @@ def process_due_pro_credit_grants(batch_size: int = 50) -> int:
         with SessionLocal() as db:
             try:
                 user = db.query(models.User).filter_by(id=user_id).with_for_update().first()
-                if not user:
+                if not user or user.is_deletion_frozen:
                     continue
                 if award_due_pro_cycle_credits(db, user, now=now) > 0 or user.pro_credit_grants_remaining == 0:
                     db.commit()

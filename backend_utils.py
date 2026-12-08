@@ -156,6 +156,9 @@ def award_daily_login_credits(db: Session, user: models.User):
     import time
     from subscription_billing import award_due_pro_cycle_credits
 
+    if user.is_deletion_frozen:
+        return
+
     now_utc = datetime.datetime.now(timezone.utc)
     today_utc = now_utc.date()
 
@@ -191,6 +194,8 @@ def award_daily_login_credits(db: Session, user: models.User):
     try:
         # Refresh user from DB to get the latest state after acquiring the lock
         db.refresh(user, with_for_update=True)
+        if user.is_deletion_frozen:
+            return
         changed = False
 
         # 0. Due Pro cycle credit grant (personal 31-day rolling anchor)

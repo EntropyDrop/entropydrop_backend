@@ -69,7 +69,11 @@ def issue_space_api_key(db: Session, user_id: str, name: str, *, secret: str | N
     if not name:
         raise HTTPException(status_code=422, detail={"code": "SPACE_API_KEY_NAME_REQUIRED"})
     scopes = list(SPACE_API_KEY_SCOPES)
-    db.query(models.User).filter(models.User.id == user_id).with_for_update().first()
+    from account_deletion import ensure_user_writable
+    user = db.query(models.User).filter(models.User.id == user_id).with_for_update().first()
+    if user is None:
+        raise HTTPException(status_code=404, detail={"code": "ACCOUNT_NOT_FOUND"})
+    ensure_user_writable(user)
     count = db.query(models.SpaceApiKey).filter(
         models.SpaceApiKey.user_id == user_id,
     ).count()

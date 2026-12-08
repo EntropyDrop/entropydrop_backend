@@ -99,7 +99,7 @@ def google_login(
     if not google_id:
         raise HTTPException(status_code=400, detail="Google token does not contain subject")
         
-    user = db.query(models.User).filter(func.lower(models.User.email) == email).first()
+    user = db.query(models.User).filter(func.lower(models.User.email) == email).with_for_update().first()
     if not user:
         user = models.User(
             email=email, google_name=name, picture=picture, google_id=google_id,
@@ -109,6 +109,8 @@ def google_login(
         db.commit()
         db.refresh(user)
     else:
+        from account_deletion import ensure_user_writable
+        ensure_user_writable(user)
         if user.google_id and user.google_id != google_id:
             raise HTTPException(status_code=403, detail="Google account does not match this user")
         user.google_id = google_id
@@ -153,6 +155,20 @@ def refresh_login_session(
         failed = JSONResponse(status_code=error.status_code, content={"detail": error.detail})
         # A cookie scoped to the other route alias is absent from this request.
         # Never erase it before the browser can try that alias.
+        if raw_session_token:
+            auth.clear_auth_session_cookie(failed, path=_cookie_path_for_request(request))
+        return failed
+
+    user = db.query(models.User).filter(models.User.id == session.user_id).first()
+    if user is None or user.is_deletion_frozen:
+        from account_deletion import USER_FROZEN_DETAIL
+        from datetime import datetime, timezone
+        session.revoked_at = datetime.now(timezone.utc)
+        db.commit()
+        failed = JSONResponse(
+            status_code=403 if (user and user.is_deletion_frozen) else 401,
+            content={"detail": USER_FROZEN_DETAIL if (user and user.is_deletion_frozen) else {"code": "SESSION_INVALID"}},
+        )
         if raw_session_token:
             auth.clear_auth_session_cookie(failed, path=_cookie_path_for_request(request))
         return failed

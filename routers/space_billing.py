@@ -59,6 +59,8 @@ def credential_identity(request: Request, db, credential):
         expires = min(expires, float(payload["exp"]))
     if user is None:
         raise HTTPException(401, detail={"code": "ACCOUNT_NOT_FOUND"})
+    from account_deletion import ensure_user_writable
+    ensure_user_writable(user)
     return user, scopes, expires
 
 
@@ -115,12 +117,12 @@ class ReservationRequest(BaseModel):
     authorization_id: uuid.UUID
 
 
-def locked_reservation(db, payload):
+def locked_reservation(db, payload, *, allow_frozen: bool = False):
     authorization = db.get(models.SpaceCreditAuthorization, str(payload.authorization_id))
     if authorization is None:
         raise HTTPException(404, detail={"code": "HOSTING_AUTHORIZATION_NOT_FOUND"})
     user = db.get(models.User, authorization.user_id)
-    lock_balance(db, user)
+    lock_balance(db, user, allow_frozen=allow_frozen)
     db.refresh(authorization, with_for_update=True)
     reservation = db.query(models.SpaceCreditReservation).filter_by(id=str(payload.id)).with_for_update().first()
     if reservation and reservation.authorization_id != authorization.id:
@@ -155,7 +157,7 @@ def reserve(payload: ReservationRequest, db: Session = Depends(get_db)):
 def settle(operation: str, payload: ReservationRequest, db: Session = Depends(get_db)):
     if operation not in {"capture", "release"}:
         raise HTTPException(404)
-    authorization, user, reservation = locked_reservation(db, payload)
+    authorization, user, reservation = locked_reservation(db, payload, allow_frozen=(operation == "release"))
     if reservation is None:
         if operation != "release":
             raise HTTPException(409, detail={"code": "HOSTING_RESERVATION_NOT_READY"})

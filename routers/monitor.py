@@ -9,7 +9,19 @@ import math
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime, timezone, timedelta
 from auth import get_current_admin
-from models import User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback, Collection, ShippingAddress, OrderItem, ForumPost, ForumComment, ForumPostLike, ForumNotification, CreditLog
+from models import (
+    User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback,
+    Collection, ShippingAddress, OrderItem, ForumPost, ForumComment,
+    ForumPostLike, ForumNotification, CreditLog, AuthSession, SpaceApiKey,
+    SpaceAgentAuthorization,
+)
+from account_deletion import (
+    ensure_deletable_target,
+    ensure_user_writable,
+    freeze_user_for_deletion,
+    get_user_deletion_blockers,
+    raise_if_deletion_blocked,
+)
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import get_db
@@ -623,6 +635,7 @@ def set_user_membership_by_email(
     admin: User = Depends(get_current_admin),
 ):
     user = _get_monitor_account(db, req.email, lock=True)
+    ensure_user_writable(user)
     now = datetime.now(timezone.utc)
 
     if req.pro_level == "free":
@@ -655,6 +668,66 @@ def set_user_membership_by_email(
     return _serialize_monitor_account(user)
 
 
+@router.post("/users/freeze")
+@limiter.limit("10/minute; 60/hour", key_func=get_authenticated_or_remote_address, override_defaults=True)
+def admin_freeze_user_by_email(
+    request: Request,
+    req: MonitorAccountRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    """Admin-only: Verify no active tasks/dependencies exist, then freeze user writes before deletion."""
+    user = _get_monitor_account(db, req.email, lock=True)
+    ensure_deletable_target(user, acting_admin=admin)
+
+    if user.is_deletion_frozen:
+        return {
+            "email": user.email,
+            "username": user.username,
+            "frozen": True,
+            "already_frozen": True,
+            "deletion_frozen_at": utc(user.deletion_frozen_at).isoformat(),
+            "message": f"User {user.email} is already frozen for deletion.",
+        }
+
+    blockers = get_user_deletion_blockers(db, user, redis_conn=redis_conn)
+    if blockers:
+        db.rollback()
+        raise_if_deletion_blocked(blockers, action="freeze")
+
+    frozen_at = freeze_user_for_deletion(db, user)
+    db.commit()
+    return {
+        "email": user.email,
+        "username": user.username,
+        "frozen": True,
+        "already_frozen": False,
+        "deletion_frozen_at": utc(frozen_at).isoformat(),
+        "message": f"User {user.email} has been frozen for deletion (all writes disabled).",
+    }
+
+
+@router.post("/users/unfreeze")
+@limiter.limit("10/minute; 60/hour", key_func=get_authenticated_or_remote_address, override_defaults=True)
+def admin_unfreeze_user_by_email(
+    request: Request,
+    req: MonitorAccountRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    """Admin-only: Lift the pre-deletion write freeze on a user account."""
+    user = _get_monitor_account(db, req.email, lock=True)
+    user.deletion_frozen_at = None
+    db.commit()
+    return {
+        "email": user.email,
+        "username": user.username,
+        "frozen": False,
+        "deletion_frozen_at": None,
+        "message": f"User {user.email} has been unfrozen.",
+    }
+
+
 @router.delete("/users/by-email")
 @limiter.limit("10/minute; 60/hour", key_func=get_authenticated_or_remote_address, override_defaults=True)
 def admin_delete_user_by_email(
@@ -664,24 +737,57 @@ def admin_delete_user_by_email(
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin)
 ):
-    """Admin-only: Permanently delete a user account and all their associated data (S3 and DB cleanup)"""
-    target_email = email.strip().lower()
-    user = db.query(User).filter(func.lower(User.email) == target_email).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-        
+    """Admin-only: Permanently delete a frozen user account and all their associated data (S3 and DB cleanup)"""
+    user = _get_monitor_account(db, email, lock=True)
+    ensure_deletable_target(user, acting_admin=admin)
+
+    if not user.is_deletion_frozen:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "freeze_required",
+                "message": "User must be frozen (write-disabled) before permanent deletion.",
+            },
+        )
+
+    blockers = get_user_deletion_blockers(db, user, redis_conn=redis_conn)
+    if blockers:
+        db.rollback()
+        raise_if_deletion_blocked(blockers, action="delete")
+
     user_id = user.id
+    user_email = user.email
 
     # 1. Collect S3 files of all generation logs belonging to this user for deletion
     logs = db.query(GenerationLog).filter(GenerationLog.user_id == user_id).all()
+    had_public_skins = any(log.is_public and not log.is_deleted for log in logs)
     log_ids = [log.id for log in logs]
-    
-    from routers.generate import cancel_generation_jobs
+
+    from routers.generate import cancel_generation_jobs, DISCOVERY_CACHE_KEY, set_local_discovery_cache
     from skin_withdrawal import begin, resume
     for log in logs:
         begin(db, log)
         cancel_generation_jobs(log.id)
         resume(db, log, allow_pending_cdn=True)
+
+    # Re-lock user after withdrawal commits and verify no concurrent blockers/logs appeared.
+    user = db.query(User).filter(User.id == user_id).with_for_update().populate_existing().first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not user.is_deletion_frozen:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "freeze_required",
+                "message": "User was unfrozen during deletion; aborting.",
+            },
+        )
+    post_blockers = get_user_deletion_blockers(db, user, redis_conn=redis_conn)
+    if post_blockers:
+        db.rollback()
+        raise_if_deletion_blocked(post_blockers, action="delete")
 
     # 2. Delete Collection Items and Collections
     collections = db.query(Collection).filter(Collection.user_id == user_id).all()
@@ -695,48 +801,80 @@ def admin_delete_user_by_email(
         db.query(CollectionItem).filter(CollectionItem.log_id.in_(log_ids)).delete(synchronize_session=False)
         db.query(UserLike).filter(UserLike.log_id.in_(log_ids)).delete(synchronize_session=False)
         db.query(UserFeedback).filter(UserFeedback.log_id.in_(log_ids)).delete(synchronize_session=False)
-    
+
     # 4. Delete the generation logs
     db.query(GenerationLog).filter(GenerationLog.user_id == user_id).delete(synchronize_session=False)
 
-    # 5. Delete User's Likes, Feedbacks, and Shipping Addresses
+    # 5. Decrement likes_count on other users' logs liked by this user, then delete Likes/Feedbacks/Addresses
+    liked_log_ids = [
+        row[0]
+        for row in db.query(UserLike.log_id).filter(UserLike.user_id == user_id).all()
+    ]
+    if liked_log_ids:
+        liked_logs = db.query(GenerationLog).filter(GenerationLog.id.in_(liked_log_ids)).all()
+        for liked_log in liked_logs:
+            liked_log.likes_count = max(0, int(liked_log.likes_count or 0) - 1)
     db.query(UserLike).filter(UserLike.user_id == user_id).delete(synchronize_session=False)
     db.query(UserFeedback).filter(UserFeedback.user_id == user_id).delete(synchronize_session=False)
     db.query(ShippingAddress).filter(ShippingAddress.user_id == user_id).delete(synchronize_session=False)
 
-    # 6. Delete Orders and Order Items
+    # 6. Delete Orders, Order Items, and Credit Logs
     orders = db.query(Order).filter(Order.user_id == user_id).all()
     order_ids = [o.id for o in orders]
     if order_ids:
         db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).delete(synchronize_session=False)
     db.query(Order).filter(Order.user_id == user_id).delete(synchronize_session=False)
+    db.query(CreditLog).filter(CreditLog.user_id == user_id).delete(synchronize_session=False)
 
     # 7. Delete Forum Posts, Forum Comments, Forum Post Likes, and Notifications
-    # First, comments and likes on the user's posts
     posts = db.query(ForumPost).filter(ForumPost.user_id == user_id).all()
     post_ids = [p.id for p in posts]
     if post_ids:
         db.query(ForumComment).filter(ForumComment.post_id.in_(post_ids)).delete(synchronize_session=False)
         db.query(ForumPostLike).filter(ForumPostLike.post_id.in_(post_ids)).delete(synchronize_session=False)
         db.query(ForumNotification).filter(ForumNotification.post_id.in_(post_ids)).delete(synchronize_session=False)
-    
-    # Delete user's own posts
+
     db.query(ForumPost).filter(ForumPost.user_id == user_id).delete(synchronize_session=False)
-    
-    # Delete user's comments on other posts
+
+    # Clear parent_id on replies to comments authored by this user before deleting those comments
+    user_comment_ids = [
+        row[0]
+        for row in db.query(ForumComment.id).filter(ForumComment.user_id == user_id).all()
+    ]
+    if user_comment_ids:
+        db.query(ForumComment).filter(ForumComment.parent_id.in_(user_comment_ids)).update(
+            {"parent_id": None}, synchronize_session=False
+        )
     db.query(ForumComment).filter(ForumComment.user_id == user_id).delete(synchronize_session=False)
-    
-    # Delete user's post likes
+
+    liked_post_ids = [
+        row[0]
+        for row in db.query(ForumPostLike.post_id).filter(ForumPostLike.user_id == user_id).all()
+    ]
+    if liked_post_ids:
+        liked_posts = db.query(ForumPost).filter(ForumPost.id.in_(liked_post_ids)).all()
+        for liked_post in liked_posts:
+            liked_post.likes_count = max(0, int(liked_post.likes_count or 0) - 1)
     db.query(ForumPostLike).filter(ForumPostLike.user_id == user_id).delete(synchronize_session=False)
-    
-    # Delete notifications sent to user or by user
+
     db.query(ForumNotification).filter(
         (ForumNotification.user_id == user_id) | (ForumNotification.sender_id == user_id)
     ).delete(synchronize_session=False)
 
-    # 8. Finally delete the user
+    # 8. Delete auth sessions / Space API keys / Space agent grants and finally the user
+    db.query(AuthSession).filter(AuthSession.user_id == user_id).delete(synchronize_session=False)
+    db.query(SpaceApiKey).filter(SpaceApiKey.user_id == user_id).delete(synchronize_session=False)
+    db.query(SpaceAgentAuthorization).filter(SpaceAgentAuthorization.user_id == user_id).delete(synchronize_session=False)
+
     db.delete(user)
     db.commit()
+
+    if had_public_skins:
+        try:
+            set_local_discovery_cache([])
+            redis_conn.delete(DISCOVERY_CACHE_KEY)
+        except Exception as exc:
+            print(f"[!] Failed to invalidate discovery cache after deleting {user_email}: {exc}")
 
     return {"message": f"User with email {email} and all associated data have been permanently deleted."}
 
@@ -794,7 +932,11 @@ async def gift_credits_to_seven_day_active_users(
             .all()
         }
         active_user_ids = legacy_active_ids | recent_login_ids
-        users = db.query(User).filter(User.id.in_(active_user_ids)).all() if active_user_ids else []
+        users = (
+            db.query(User).filter(User.id.in_(active_user_ids), User.deletion_frozen_at.is_(None)).all()
+            if active_user_ids
+            else []
+        )
         print(f"Admin gifting {req.amount} credits to {len(users)} seven-day active users...")
         
         for u in sorted(users, key=lambda item: item.id):
@@ -851,7 +993,8 @@ async def gift_credits_to_pro_users(
     try:
         all_users = db.query(User).filter(
             User.pro_level != "free",
-            User.pro_expires_at.isnot(None)
+            User.pro_expires_at.isnot(None),
+            User.deletion_frozen_at.is_(None),
         ).all()
         users = [u for u in all_users if u.is_pro]
         print(f"Admin gifting {req.amount} credits to {len(users)} Pro users...")
@@ -954,6 +1097,9 @@ async def gift_credits_to_specific_user(
             "message": f"Successfully gifted {req.amount} credits to user {user.username} ({user.email})"
         }
         
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Database error during gifting: {e}")
@@ -1346,6 +1492,9 @@ async def compensate_subscription_credits(
             "credit_log_id": comp_log.id,
             "message": f"Successfully compensated {missing_credits} credits to {user.email} for order {order.id}",
         }
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to compensate credits: {e}")

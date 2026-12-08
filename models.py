@@ -38,7 +38,12 @@ class User(Base):
     pro_credit_next_grant_at = Column(DateTime(timezone=True), nullable=True, index=True)
     pro_credit_grants_remaining = Column(Integer, default=0, nullable=False, server_default="0")
     stripe_customer_id = Column(String(100), unique=True, index=True, nullable=True)
+    deletion_frozen_at = Column(DateTime(timezone=True), nullable=True, index=True)
     
+    @property
+    def is_deletion_frozen(self):
+        return self.deletion_frozen_at is not None
+
     @property
     def public_username(self):
         return self.username if self.profile_setup_completed else None

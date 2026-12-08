@@ -132,6 +132,15 @@ def cancel_generation_jobs(log_id: str) -> list[str]:
     for job_id in sorted(job_ids):
         try:
             job = Job.fetch(job_id, connection=redis_conn)
+            # Never call job.cancel() on an already-started job: RQ removes it from
+            # StartedJobRegistry without stopping the worker, which breaks single-GPU
+            # mutual exclusion between stage-1 FIBO2 and stage-2 Dense UV. The
+            # Redis cancellation marker set above signals running workers to exit safely.
+            get_status = getattr(job, "get_status", None)
+            if callable(get_status):
+                raw_status = get_status(refresh=False)
+                if str(getattr(raw_status, "value", raw_status)) == "started":
+                    continue
             job.cancel()
             cancelled.append(job_id)
         except NoSuchJobError:
@@ -952,7 +961,7 @@ def should_apply_generation_status(log: models.GenerationLog, data: dict) -> boo
 
     if not incoming_status:
         return False
-    if current_status == "deleted":
+    if current_status == "deleted" or log.is_deleted or log.withdrawal:
         return False
     if current_status == "success":
         return incoming_status == "success" and not log.result
@@ -1054,11 +1063,13 @@ def refund_generation_credits(db: Session, log: models.GenerationLog) -> int:
         .first()
     )
     if not user:
-        raise RuntimeError(
-            f"Cannot refund generation {log.id}: user {log.user_id} was not found"
+        print(
+            f"[!] Skipping refund for generation {log.id}: user {log.user_id} was not found"
         )
+        log.credits_refunded = True
+        return 0
 
-    lock_balance(db, user)
+    lock_balance(db, user, allow_frozen=True)
     refund_source = f"Skin Generation Refund: {log.id}"
     existing_refund = (
         db.query(models.CreditLog)
@@ -1820,6 +1831,8 @@ def re_enqueue_if_missing():
             models.GenerationLog.result.is_(None),
         )
         stale_logs = db.query(models.GenerationLog).filter(
+            models.GenerationLog.is_deleted == False,
+            models.GenerationLog.withdrawal.is_(None),
             models.GenerationLog.status.in_(RECOVERABLE_GENERATION_STATUSES),
             or_(
                 models.GenerationLog.recoverable == True,

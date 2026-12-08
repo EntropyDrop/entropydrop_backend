@@ -746,7 +746,17 @@ def test_delete_user_by_email_admin_success(mock_add_task, client, db):
     col_item_id = col_item.id
     order_item_id = order_item.id
 
-    # 5. Execute DELETE request
+    # 5. Deleting before freezing must be rejected with 409 freeze_required
+    unfrozen_resp = client.delete("/skin/api/monitor/users/by-email?email=target@example.com")
+    assert unfrozen_resp.status_code == 409
+    assert unfrozen_resp.json()["detail"]["code"] == "freeze_required"
+    assert db.query(models.User).filter(models.User.id == target_user_id).count() == 1
+
+    # 5b. Freeze first (pre-freeze checks pass), then execute DELETE request
+    freeze_resp = client.post("/skin/api/monitor/users/freeze", json={"email": "target@example.com"})
+    assert freeze_resp.status_code == 200
+    assert freeze_resp.json()["frozen"] is True
+
     response = client.delete(f"/skin/api/monitor/users/by-email?email=target@example.com")
     assert response.status_code == 200
     assert "permanently deleted" in response.json()["message"]

@@ -56,7 +56,7 @@ def refund_order_credits(db, order: models.Order, *, reason: str = "Figure Order
     user = db.query(models.User).filter_by(id=order.user_id).with_for_update().first()
     if not user:
         return 0
-    lock_balance(db, user)
+    lock_balance(db, user, allow_frozen=True)
     user.credits = int(user.credits or 0) + credits
     db.add(
         models.CreditLog(

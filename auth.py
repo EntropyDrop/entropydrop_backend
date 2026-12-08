@@ -218,6 +218,9 @@ def get_current_user(
         user = _user_from_access_payload(db, payload)
         if user is None:
             raise HTTPException(status_code=401, detail="Could not validate credentials")
+        if user.is_deletion_frozen:
+            from account_deletion import USER_FROZEN_DETAIL
+            raise HTTPException(status_code=403, detail=USER_FROZEN_DETAIL)
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token has expired")
     except jwt.PyJWTError:
@@ -247,6 +250,8 @@ def get_current_user_optional(
         if payload.get("type") not in (None, "access"):
             return None
         user = _user_from_access_payload(db, payload)
+        if user and user.is_deletion_frozen:
+            return None
         if user:
             import backend_utils
             backend_utils.award_daily_login_credits(db, user)
