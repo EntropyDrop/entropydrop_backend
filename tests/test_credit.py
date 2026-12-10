@@ -52,6 +52,7 @@ def test_purchase_credits_creates_stripe_session(mock_create_session, client):
         "amount": 5,
         "credits": 50,
     }
+    assert mock_create_session.call_args.kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "CREDITS"
 
 
 def stripe_credit_session(

@@ -1081,11 +1081,12 @@ def create_order_checkout_session(
                 checkout_cancelled="1",
             )
             pi_data: dict = {
+                "statement_descriptor_suffix": "FIGURE",
                 "metadata": {
                     "kind": "order",
                     "order_id": order.id,
                     "user_id": order.user_id,
-                }
+                },
             }
             if shipping_payload:
                 pi_data["shipping"] = shipping_payload

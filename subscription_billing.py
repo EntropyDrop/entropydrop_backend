@@ -351,11 +351,12 @@ def create_pro_pass_checkout(
                     "remaining_days": str(remaining_days),
                 },
                 payment_intent_data={
+                    "statement_descriptor_suffix": "PRO",
                     "metadata": {
                         "kind": "pro_upgrade",
                         "user_id": user.id,
                         "to_level": "pro-max",
-                    }
+                    },
                 },
             )
         except payment_utils.StripeNotConfiguredError:
@@ -433,13 +434,14 @@ def create_pro_pass_checkout(
                 "amount_cents": str(plan["amount_cents"]),
             },
             payment_intent_data={
+                "statement_descriptor_suffix": "PRO",
                 "metadata": {
                     "kind": "pro_pass",
                     "user_id": user.id,
                     "tier": tier,
                     "pro_level": plan["pro_level"],
                     "duration_days": str(plan["duration_days"]),
-                }
+                },
             },
         )
     except payment_utils.StripeNotConfiguredError:

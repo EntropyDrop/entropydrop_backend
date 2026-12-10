@@ -152,6 +152,7 @@ def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client,
     assert captured["form"]["consent_collection[terms_of_service]"] == "required"
     assert captured["form"]["line_items[0][price_data][unit_amount]"] == "2100"
     assert captured["form"]["metadata[cycles]"] == "3"
+    assert captured["form"]["payment_intent_data[statement_descriptor_suffix]"] == "PRO"
 
 
 def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db, pro_user, monkeypatch):

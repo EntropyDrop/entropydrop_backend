@@ -83,6 +83,7 @@ def test_popup_checkout_returns_stripe_url_and_locks_server_amount_and_shipping(
     assert kwargs["client_reference_id"] == order.id
     assert sum(li["price_data"]["unit_amount"] for li in kwargs["line_items"]) == 8000
     assert kwargs["payment_intent_data"]["shipping"] == STRIPE_SHIPPING
+    assert kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "FIGURE"
     db.refresh(order)
     db.refresh(product)
     assert order.stripe_checkout_session_id == "cs_test_checkout_1"
@@ -230,12 +231,13 @@ def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkey
         cancel_url=RETURN_URL,
         client_reference_id="checkout-order",
         line_items=[{"quantity": 1, "price_data": {"currency": "usd", "unit_amount": 8000, "product_data": {"name": "Kit"}}}],
-        payment_intent_data={"shipping": STRIPE_SHIPPING},
+        payment_intent_data={"statement_descriptor_suffix": "FIGURE", "shipping": STRIPE_SHIPPING},
         idempotency_key="idem-1",
     )
     encoded = dict(post.call_args.kwargs["data"])
     assert encoded["mode"] == "payment"
     assert encoded["line_items[0][price_data][unit_amount]"] == "8000"
+    assert encoded["payment_intent_data[statement_descriptor_suffix]"] == "FIGURE"
     assert encoded["payment_intent_data[shipping][name]"] == "Snapshot Recipient"
     assert encoded["payment_intent_data[shipping][address][country]"] == "US"
     assert post.call_args.kwargs["headers"]["Idempotency-Key"] == "idem-1"

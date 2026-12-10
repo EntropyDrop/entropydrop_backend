@@ -124,11 +124,12 @@ def purchase_credits(
                 "amount_cents": str(amount_cents),
             },
             payment_intent_data={
+                "statement_descriptor_suffix": "CREDITS",
                 "metadata": {
                     "kind": "credits",
                     "user_id": current_user.id,
                     "credits": str(credits),
-                }
+                },
             },
         )
         checkout_url = session.get("url")

@@ -65,6 +65,7 @@ def test_cute10_catalog_migration_preserves_prices_stock_and_existing_order_snap
     "a5d9e4072b63_update_cute10_sticker_material.py",
     "b6e28d915c40_refine_cute10_sticker_description.py",
     "c8f43a601d92_clarify_cute10_precut_stickers.py",
+    "f4b8c2d91a30_relax_cute10_sticker_water_claim.py",
 ])
 def test_material_updates_preserve_existing_snapshots(client, db, quantity_order, monkeypatch, mock_auth, filename):
     cute10 = migration()
@@ -75,6 +76,7 @@ def test_material_updates_preserve_existing_snapshots(client, db, quantity_order
         "e8a42f617c03_add_cute10_sticker_tools.py",
         "a5d9e4072b63_update_cute10_sticker_material.py",
         "b6e28d915c40_refine_cute10_sticker_description.py",
+        "c8f43a601d92_clarify_cute10_precut_stickers.py",
     ]:
         if prerequisite == filename:
             break
@@ -109,11 +111,13 @@ def test_material_updates_preserve_existing_snapshots(client, db, quantity_order
         expected["materials"][0]["name"] = "Pre-cut translucent waterproof sticker sheet"
     elif filename.endswith("refine_cute10_sticker_description.py"):
         expected["materials"][0]["name"] = "Translucent, waterproof and durable sticker sheet"
-    else:
+    elif filename.endswith("clarify_cute10_precut_stickers.py"):
         expected["materials"][0].update(
             name="Pre-cut translucent, waterproof and durable sticker sheet",
             description="No cutting required. Includes 1 spare sheet.",
         )
+    else:
+        expected["materials"][0]["name"] = "Pre-cut translucent sticker sheet (light splash-resistant)"
     assert product.kit_specifications == expected
     assert (product.price, product.stock) == (31, 278)
     public = client.get("/api/orders/model-stock?order_type=print")
