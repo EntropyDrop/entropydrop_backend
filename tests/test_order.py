@@ -193,7 +193,7 @@ def test_get_stripe_config(client):
 
 # ----------------- More API Tests (Coverage) -----------------
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 def stripe_order_session_payload(order, *, payment_status="paid", amount_cents=None, order_id=None, currency="usd"):
@@ -430,7 +430,7 @@ def test_create_order_limit_reached(client, db):
     assert "sold out" in response.json()["detail"]
 
 @patch("routers.order.clone_skin_for_order")
-def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, client, db):
+def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, client, db, monkeypatch):
     from models import GenerationLog, ShippingAddress
 
     mock_clone.return_value = "orders/fake_order/fake_item.png"
@@ -459,6 +459,8 @@ def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, clie
     order = db.query(Order).filter(Order.id == first.json()["id"]).first()
     order.stripe_checkout_session_id = "cs_test_stale"
     db.commit()
+    expire = Mock(return_value={"id": "cs_test_stale", "status": "expired", "payment_status": "unpaid"})
+    monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
 
     second = client.post("/skin/api/orders", json={
         "order_type": "print",
@@ -470,6 +472,7 @@ def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, clie
     db.refresh(order)
     assert order.total_price == 120.0
     assert order.stripe_checkout_session_id is None
+    expire.assert_called_once_with("cs_test_stale")
 
 
 def _stripe_pro_pass_fixture(

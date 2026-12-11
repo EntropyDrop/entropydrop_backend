@@ -1,5 +1,6 @@
 """Administrator-only human review and physical figure fulfillment."""
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,9 +10,10 @@ from sqlalchemy.orm import Session
 import auth
 from config import settings
 from database import get_db
+from figure_discounts import money, reprice_order
 from figure_orders import notify_order, process_refund
 import models
-from order_inventory import lock_order
+from order_inventory import expire_order_checkout, lock_order, release_inventory
 from order_stickers import visible_publisher_snapshot
 from payment_utils import update_stripe_payment_intent_shipping_api
 from routers.order import order_response, presign_order_items
@@ -38,6 +40,25 @@ class FulfillmentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CartItemPrice(BaseModel):
+    id: str = Field(min_length=1, max_length=16)
+    price: Decimal = Field(gt=0, max_digits=8, decimal_places=2, allow_inf_nan=False)
+    expected_price: Decimal = Field(ge=0, decimal_places=2, allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid")
+
+
+class CartPricesRequest(BaseModel):
+    items: list[CartItemPrice] = Field(min_length=1)
+    model_config = ConfigDict(extra="forbid")
+
+
+def can_edit_cart_prices(order):
+    return (
+        order.order_type == "print" and order.checkout_mode == "cart" and order.status == "pending_payment"
+        and order.payment_method == "usd" and not order.capture_started and not order.paid_at
+    )
+
+
 def figure_order(db, order_id):
     order = lock_order(db, order_id)
     if order.order_type != "print":
@@ -48,6 +69,7 @@ def figure_order(db, order_id):
 def admin_response(db, order):
     data = order_response(db, order).model_dump(mode="json")
     data.update(
+        can_edit_cart_prices=can_edit_cart_prices(order),
         figure_reviewed_by=order.figure_reviewed_by,
         refund_error=order.refund_error,
         stripe_refund_id=order.stripe_refund_id,
@@ -77,10 +99,11 @@ def admin_response(db, order):
 
 @router.get("")
 def list_orders(
-    stage: Literal["review", "production", "shipping", "refunds", "all"] = "review",
+    stage: Literal["review", "cart", "production", "shipping", "refunds", "all"] = "review",
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=50),
     order_id: Optional[str] = Query(None, max_length=16),
+    cart_lookup: Optional[str] = Query(None, max_length=16),
     db: Session = Depends(get_db),
 ):
     query = db.query(models.Order).filter(models.Order.order_type == "print")
@@ -91,6 +114,10 @@ def list_orders(
             models.Order.status == "paid",
             (models.Order.figure_review_status == "pending") | models.Order.figure_review_status.is_(None),
         )
+    elif stage == "cart":
+        query = query.filter_by(status="pending_payment", checkout_mode="cart")
+        if cart_lookup:
+            query = query.filter((models.Order.id == cart_lookup) | (models.Order.user_id == cart_lookup))
     elif stage == "production":
         query = query.filter(models.Order.status == "paid", models.Order.figure_review_status == "approved")
     elif stage == "shipping":
@@ -98,8 +125,11 @@ def list_orders(
     elif stage == "refunds":
         query = query.filter(models.Order.status.in_(["refund_pending", "refunded"]))
     total = query.count()
+    order_by = (models.Order.created_at, models.Order.id)
+    if stage == "cart":
+        order_by = (models.Order.created_at.desc(), models.Order.id.desc())
     orders = (
-        query.order_by(models.Order.created_at.asc(), models.Order.id.asc())
+        query.order_by(*order_by)
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
@@ -110,6 +140,30 @@ def list_orders(
         "page": page,
         "total_pages": max(1, (total + page_size - 1) // page_size),
     }
+
+
+@router.patch("/{order_id}/item-prices")
+def update_cart_prices(order_id: str, req: CartPricesRequest, db: Session = Depends(get_db)):
+    order = figure_order(db, order_id)
+    if not can_edit_cart_prices(order):
+        raise HTTPException(409, "Only unpaid USD figure carts can be repriced")
+    items = db.query(models.OrderItem).filter_by(order_id=order.id).populate_existing().all()
+    updates = {entry.id: entry for entry in req.items}
+    if len(updates) != len(req.items):
+        raise HTTPException(422, "Duplicate cart item")
+    if updates.keys() != {item.id for item in items} or any(
+        money(item.price) != updates[item.id].expected_price for item in items
+    ):
+        raise HTTPException(409, "Cart items or prices have changed")
+    if any(money(item.price) != updates[item.id].price for item in items):
+        expire_order_checkout(order)
+        release_inventory(db, order)
+        for item in items:
+            item.price = float(updates[item.id].price)
+        order.price = float(sum(entry.price for entry in req.items))
+        reprice_order(order)
+        db.commit()
+    return admin_response(db, order)
 
 
 @router.post("/{order_id}/review")

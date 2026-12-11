@@ -366,8 +366,10 @@ def test_timeout_then_background_repair_consumes_stock_once(client, db, account,
     assert client.get(f"/skin/api/orders/{order.id}").json()["address"]["detail_address"] == "Original address"
 
 
-def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account):
+def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account, monkeypatch):
     order, cfg, _ = print_order(db, account)
+    expire = MagicMock(return_value={"id": order.stripe_checkout_session_id, "status": "expired", "payment_status": "unpaid"})
+    monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
     reserve_inventory(db, lock_order(db, order.id))
     order.inventory_reserved_until = datetime.now(timezone.utc) - timedelta(minutes=1)
     db.commit()
@@ -375,6 +377,7 @@ def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account):
     db.refresh(cfg)
     assert cfg.stock == 1
     assert order.stripe_checkout_session_id is None
+    expire.assert_called_once_with("cs_test_rev_print")
     reserve_inventory(db, lock_order(db, order.id))
     order.inventory_reserved_until = datetime.now(timezone.utc) - timedelta(minutes=1)
     order.capture_started = True
@@ -382,6 +385,23 @@ def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account):
     expire_inventory_holds(db)
     db.refresh(cfg)
     assert cfg.stock == 0 and order.inventory_reserved
+
+
+def test_payment_winning_hold_expiry_on_an_old_cart_is_reconciled(db, account, monkeypatch):
+    from requests import HTTPError
+    order, cfg, _ = print_order(db, account)
+    reserve_inventory(db, lock_order(db, order.id))
+    order.created_at = datetime.now(timezone.utc) - timedelta(days=7)
+    order.inventory_reserved_until = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db.commit()
+    paid = stripe_session(order, "paid")
+    monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", MagicMock(side_effect=HTTPError()))
+    monkeypatch.setattr("order_inventory.get_stripe_checkout_session_api", MagicMock(return_value=paid))
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", MagicMock(return_value=paid))
+    asyncio.run(orders.repair_unhandled_orders(db))
+    db.refresh(order)
+    db.refresh(cfg)
+    assert order.status == "paid" and order.inventory_consumed and cfg.stock == 0
 
 
 def test_payment_network_wait_does_not_block_other_requests(account, monkeypatch):

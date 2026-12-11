@@ -99,7 +99,7 @@ def test_reopening_checkout_reuses_open_session_and_hold(client, db, checkout):
     assert response.status_code == 200
     assert response.json()["id"] == "cs_test_checkout_1"
     create.assert_called_once()
-    get.assert_called_once_with("cs_test_checkout_1")
+    get.assert_called_once_with("cs_test_checkout_1", expand=["payment_intent"])
     db.refresh(product)
     assert product.stock == 8
 

@@ -7,7 +7,9 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
+from requests import RequestException
 import models
+from payment_utils import StripeNotConfiguredError, expire_stripe_checkout_session_api, get_stripe_checkout_session_api
 import schemas
 
 
@@ -65,6 +67,36 @@ def release_inventory(db, order):
         order.inventory_reserved_until = None
 
 
+def checkout_closed_unpaid(session):
+    if session.get("payment_status") != "unpaid":
+        return False
+    if session.get("status") == "expired":
+        return True
+    # With delayed payment methods, a completed Checkout can still be processing.
+    intent = session.get("payment_intent")
+    return session.get("status") == "complete" and isinstance(intent, dict) and intent.get("status") in (
+        "canceled", "requires_payment_method",
+    )
+
+
+def expire_order_checkout(order):
+    """Caller holds the order lock. Only detach a session Stripe can no longer charge."""
+    session_id = order.stripe_checkout_session_id
+    if not session_id:
+        return
+    try:
+        session = expire_stripe_checkout_session_api(session_id)
+    except (RequestException, StripeNotConfiguredError):
+        # An already expired session, a competing payment, or a lost response.
+        try:
+            session = get_stripe_checkout_session_api(session_id, expand=["payment_intent"])
+        except (RequestException, StripeNotConfiguredError) as exc:
+            raise HTTPException(503, "Could not verify checkout expiration") from exc
+    if session.get("id") != session_id or not checkout_closed_unpaid(session):
+        raise HTTPException(409, "Checkout could not be closed. Refresh the order before trying again.")
+    order.stripe_checkout_session_id = None
+
+
 def expire_inventory_holds(db):
     now = datetime.now(timezone.utc)
     ids = [row.id for row in db.query(models.Order.id).filter(
@@ -80,8 +112,11 @@ def expire_inventory_holds(db):
         if expires and expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
         if order.status == "pending_payment" and not order.capture_started and expires and expires <= now:
+            try:
+                expire_order_checkout(order)
+            except HTTPException:
+                # Keep the binding and inventory for reconciliation or the next retry.
+                db.rollback()
+                continue
             release_inventory(db, order)
-            # The old Stripe session cannot outlive its unconfirmed hold. The
-            # next checkout creates a fresh session and rechecks availability.
-            order.stripe_checkout_session_id = None
         db.commit()

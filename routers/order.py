@@ -33,7 +33,9 @@ from figure_shipping import model_shipping_fee
 import generation_priority
 import models
 from order_inventory import (
+    checkout_closed_unpaid,
     expire_inventory_holds,
+    expire_order_checkout,
     lock_order,
     release_inventory,
     reserve_inventory,
@@ -311,7 +313,12 @@ def _repair_unhandled_orders(db=None):
             for row in db.query(models.Order.id).filter(
                 models.Order.status == "pending_payment",
                 models.Order.stripe_checkout_session_id.isnot(None),
-                or_(models.Order.capture_started == True, models.Order.created_at >= cutoff),
+                # A customer can start checkout on a cart that is already days old.
+                or_(
+                    models.Order.capture_started == True,
+                    models.Order.inventory_reserved == True,
+                    models.Order.created_at >= cutoff,
+                ),
             )
         ]
         db.commit()
@@ -656,10 +663,10 @@ def create_order(
         added_price = 0.0 if use_credits else sum(item["price"] for item in items_to_create)
         if existing_order:
             order = existing_order
+            expire_order_checkout(order)
             release_inventory(db, order)
             order.price = 0.0 if use_credits else order.price + added_price
             order.credits_charged = int(order.credits_charged or 0) + credits_needed
-            order.stripe_checkout_session_id = None
         else:
             order = models.Order(
                 user_id=current_user.id,
@@ -882,19 +889,24 @@ def delete_order_item(
     current_user: models.User = Depends(auth.get_current_user),
 ):
     """Remove an item from an unpaid order."""
-    item = db.query(models.OrderItem).filter(models.OrderItem.id == item_id).first()
-    if not item:
+    order_id = db.query(models.OrderItem.order_id).filter_by(id=item_id).scalar()
+    if not order_id:
         raise HTTPException(status_code=404, detail="Order item not found")
 
-    order = lock_order(db, item.order_id, current_user.id)
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found or unauthorized access")
+    order = lock_order(db, order_id, current_user.id)
+    # A price edit or removal may have committed while we waited for the order.
+    item = db.query(models.OrderItem).filter_by(id=item_id, order_id=order.id).populate_existing().first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Order item not found")
     if order.status != "pending_payment":
         raise HTTPException(status_code=400, detail="Items can only be deleted from pending payment orders")
 
     if order.global_discount_bps:
         ensure_discounted_items_editable(order)
 
+    if order.capture_started:
+        raise HTTPException(409, "Payment confirmation is pending")
+    expire_order_checkout(order)
     release_inventory(db, order)
     if getattr(order, "payment_method", "usd") == "credits":
         refund_qty = min(int(order.credits_charged or 0), FIGURE_CREDITS_PER_ITEM)
@@ -916,7 +928,6 @@ def delete_order_item(
     else:
         order.price = max(0.0, order.price - item.price)
     reprice_order(order)
-    order.stripe_checkout_session_id = None
 
     if item.skin_url:
         try:
@@ -1050,7 +1061,7 @@ def create_order_checkout_session(
         shipping_payload = _stripe_shipping_for_order(order) if order.order_type == "print" else None
 
         existing_session = (
-            get_stripe_checkout_session_api(order.stripe_checkout_session_id)
+            get_stripe_checkout_session_api(order.stripe_checkout_session_id, expand=["payment_intent"])
             if order.stripe_checkout_session_id
             else None
         )
@@ -1062,8 +1073,10 @@ def create_order_checkout_session(
                     "status": "PAID",
                     "checkout_url": None,
                 }
-            if existing_session.get("status") != "open" or not existing_session.get("url"):
+            if checkout_closed_unpaid(existing_session):
                 existing_session = None
+            elif existing_session.get("status") != "open" or not existing_session.get("url"):
+                raise HTTPException(409, "Payment confirmation is pending")
 
         if existing_session is None:
             base_return = str(req.return_url) if req else None
