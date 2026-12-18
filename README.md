@@ -45,6 +45,21 @@ To connect the account API to a separate Space service, configure
 Keep machine-specific deployment scripts and credentials in the ignored `deploy/`
 and `.local/` directories.
 
+## Frontend assets
+
+Preview changes for an existing frontend build with read-only S3 access.
+
+```bash
+venv/bin/python scripts/frontend_assets.py ../entropydrop_frontend/dist --bucket "$AWS_FRONTEND_BUCKET_NAME" --region "$AWS_REGION"
+```
+
+The local release script calls `scripts.frontend_assets.sync_frontend_resources(bucket_name, region, dist_dir)`
+before publishing HTML. It checks each non-HTML file's size, ETag, Content-Type
+and Cache-Control. Unchanged fonts and bundles are skipped even if the build
+updated their timestamps. Missing files and unmatched ETags are uploaded.
+An unexpected lookup or upload error stops the release before HTML publication.
+Old assets stay available to tabs running the previous version.
+
 ## Production Notes
 
 - Revision `e6b93f1a0c25` added `users.figure_print_terms_version` and
