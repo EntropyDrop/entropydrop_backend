@@ -66,6 +66,7 @@ from subscription_billing import (
 
 STRIPE_CURRENCY_CODE = "usd"
 FIGURE_CREDITS_PER_ITEM = 300
+FIGURE_CREDITS_REDEMPTION_ENABLED = False
 _STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{3,120}$")
 
 
@@ -435,7 +436,11 @@ def get_model_stock(order_type: Optional[str] = None, db: Session = Depends(get_
                 "available": limit.stock > 0,
                 "stock": max(0, limit.stock),
                 "price": limit.price,
-                "credits_price": FIGURE_CREDITS_PER_ITEM if limit.order_type == "print" else None,
+                "credits_price": (
+                    FIGURE_CREDITS_PER_ITEM
+                    if (limit.order_type == "print" and FIGURE_CREDITS_REDEMPTION_ENABLED)
+                    else None
+                ),
                 "shipping_fee": model_shipping_fee(db, limit.order_type, limit.model_type),
                 "kit_specifications": limit.kit_specifications,
             }
@@ -510,6 +515,11 @@ def create_order(
         )
     else:
         use_credits = req.payment_method == "credits"
+        if use_credits and not FIGURE_CREDITS_REDEMPTION_ENABLED:
+            raise HTTPException(
+                status_code=400,
+                detail="AI Credits are for digital AI generation only and cannot be redeemed for physical products",
+            )
         if use_credits and not current_user.is_pro_active:
             raise HTTPException(
                 status_code=403,

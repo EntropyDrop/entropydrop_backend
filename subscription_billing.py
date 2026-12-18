@@ -32,7 +32,7 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
         "amount_cents": 800,
         "bonus_credits_per_cycle": 90,
         "name": "EntropyDrop Pro-Plus Membership (1 Month)",
-        "description": "1-month (31 days) Pro-Plus membership (one-time USD payment, no auto-renewal) + 90 bonus credits",
+        "description": "1-month (31 days) Pro-Plus membership (one-time USD payment, no auto-renewal) + 90 bonus AI Credits",
     },
     ("pro_plus", 93): {
         "tier": "pro_plus",
@@ -44,7 +44,7 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
         "amount_cents": 2100,
         "bonus_credits_per_cycle": 90,
         "name": "EntropyDrop Pro-Plus Membership (3 Months)",
-        "description": "3-month (93 days) Pro-Plus membership (one-time USD payment, no auto-renewal) · 90 bonus credits every 31 days (270 total)",
+        "description": "3-month (93 days) Pro-Plus membership (one-time USD payment, no auto-renewal) · 90 bonus AI Credits every 31 days (270 total)",
     },
     ("pro_plus", 372): {
         "tier": "pro_plus",
@@ -56,7 +56,7 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
         "amount_cents": 7600,
         "bonus_credits_per_cycle": 90,
         "name": "EntropyDrop Pro-Plus Membership (1 Year)",
-        "description": "1-year (372 days) Pro-Plus membership (one-time USD payment, no auto-renewal) · 90 bonus credits every 31 days (1,080 total)",
+        "description": "1-year (372 days) Pro-Plus membership (one-time USD payment, no auto-renewal) · 90 bonus AI Credits every 31 days (1,080 total)",
     },
     ("pro_max", 31): {
         "tier": "pro_max",
@@ -68,7 +68,7 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
         "amount_cents": 2000,
         "bonus_credits_per_cycle": 280,
         "name": "EntropyDrop Pro-Max Membership (1 Month)",
-        "description": "1-month (31 days) Pro-Max membership (one-time USD payment, no auto-renewal) + 280 bonus credits",
+        "description": "1-month (31 days) Pro-Max membership (one-time USD payment, no auto-renewal) + 280 bonus AI Credits",
     },
     ("pro_max", 93): {
         "tier": "pro_max",
@@ -80,7 +80,7 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
         "amount_cents": 5400,
         "bonus_credits_per_cycle": 280,
         "name": "EntropyDrop Pro-Max Membership (3 Months)",
-        "description": "3-month (93 days) Pro-Max membership (one-time USD payment, no auto-renewal) · 280 bonus credits every 31 days (840 total)",
+        "description": "3-month (93 days) Pro-Max membership (one-time USD payment, no auto-renewal) · 280 bonus AI Credits every 31 days (840 total)",
     },
     ("pro_max", 372): {
         "tier": "pro_max",
@@ -92,7 +92,7 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
         "amount_cents": 19200,
         "bonus_credits_per_cycle": 280,
         "name": "EntropyDrop Pro-Max Membership (1 Year)",
-        "description": "1-year (372 days) Pro-Max membership (one-time USD payment, no auto-renewal) · 280 bonus credits every 31 days (3,360 total)",
+        "description": "1-year (372 days) Pro-Max membership (one-time USD payment, no auto-renewal) · 280 bonus AI Credits every 31 days (3,360 total)",
     },
 }
 
@@ -335,7 +335,7 @@ def create_pro_pass_checkout(
                                 "name": f"EntropyDrop Upgrade to Pro-Max ({remaining_days} Days Remaining)",
                                 "description": (
                                     f"Prorated one-time upgrade for your remaining {remaining_days} Pro-Plus days "
-                                    f"(expiration unchanged) + {upgrade_credits} immediate bonus credits"
+                                    f"(expiration unchanged) + {upgrade_credits} immediate bonus AI Credits"
                                 ),
                             },
                         },

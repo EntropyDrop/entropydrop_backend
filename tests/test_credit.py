@@ -31,7 +31,7 @@ def test_get_credit_packages(client):
     assert packages[0] == {"dollars": 5, "credits": 50}
 
 
-@pytest.mark.parametrize("bad_amount", [0, 1, 2, 4, 4.5, 5.25, 201, -5, True])
+@pytest.mark.parametrize("bad_amount", [0, 1, 2, 4, 4.5, 5.25, 7, 15, 100, 200, 201, -5, True])
 def test_purchase_credits_rejects_invalid_amounts(client, bad_amount):
     response = client.post("/skin/api/credits/purchase", json={"amount": bad_amount})
     assert response.status_code in (400, 422)
@@ -52,7 +52,12 @@ def test_purchase_credits_creates_stripe_session(mock_create_session, client):
         "amount": 5,
         "credits": 50,
     }
-    assert mock_create_session.call_args.kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "CREDITS"
+    kwargs = mock_create_session.call_args.kwargs
+    assert kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "AI PACK"
+    product_data = kwargs["line_items"][0]["price_data"]["product_data"]
+    assert "AI Generation Pack" in product_data["name"]
+    assert "AI Credits" in product_data["name"]
+    assert "$1.00" not in product_data["description"]
 
 
 def stripe_credit_session(

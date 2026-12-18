@@ -479,78 +479,86 @@ def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, d
         "quantity": 1,
     }
 
-    # 1. Free user blocked (403) even with plenty of credits
+    # 1. New figure credit redemptions are disabled for both Free and active Pro users (400, zero credits deducted)
     user.credits = 500
     user.pro_level = "free"
     user.pro_expires_at = None
     db.commit()
     r_free = client.post("/api/orders", json=base_payload)
-    assert r_free.status_code == 403
+    assert r_free.status_code == 400
     db.refresh(user)
     assert user.credits == 500
 
-    # 2. Active Pro with <300 credits blocked (400)
     user.pro_level = "pro-plus"
     user.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
-    user.credits = 299
-    db.commit()
-    r_low = client.post("/api/orders", json=base_payload)
-    assert r_low.status_code == 400
-    db.refresh(user)
-    assert user.credits == 299
-
-    # 3. Active Pro with 650 credits creates order -> 300 escrowed, price=0, total_price=shipping ($12.90)
     user.credits = 650
     db.commit()
-    r_ok = client.post("/api/orders", json=base_payload)
-    assert r_ok.status_code == 200
-    body = r_ok.json()
-    assert body["payment_method"] == "credits"
-    assert body["credits_charged"] == 300
-    assert body["price"] == 0.0
-    assert body["shipping_fee"] == 12.9
-    assert body["total_price"] == 12.9
-    assert body["status"] == "pending_payment"
-    db.refresh(user)
-    assert user.credits == 350
-
-    # Verify Stripe Checkout charges shipping only (1290 cents)
-    captured = {}
-    def fake_create_session(**kwargs):
-        captured["line_items"] = kwargs["line_items"]
-        return {"id": "cs_fig_ship_1", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_fig_ship_1"}
-
-    monkeypatch.setattr(order_router, "create_stripe_checkout_session_api", fake_create_session)
-    r_sess = client.post(
-        f"/api/orders/{body['id']}/create-checkout-session",
-        json={"return_url": "https://entropydrop.com/skin/orders"},
-    )
-    assert r_sess.status_code == 200
-    assert len(captured["line_items"]) == 1
-    assert captured["line_items"][0]["price_data"]["unit_amount"] == 1290
-
-    # 4. Cancelling unpaid credits order refunds 300 credits idempotently
-    assert client.put(f"/api/orders/{body['id']}/cancel").status_code == 200
-    assert client.put(f"/api/orders/{body['id']}/cancel").status_code == 200
+    r_pro_disabled = client.post("/api/orders", json=base_payload)
+    assert r_pro_disabled.status_code == 400
+    assert "digital AI generation" in r_pro_disabled.json()["detail"]
     db.refresh(user)
     assert user.credits == 650
 
-    # 5. Create another credits order, pay shipping, then admin rejects -> refunds shipping via Stripe + returns 300 credits
-    r_ok2 = client.post("/api/orders", json=base_payload)
-    assert r_ok2.status_code == 200
-    order2_id = r_ok2.json()["id"]
-    db.refresh(user)
-    assert user.credits == 350
-
-    order2 = db.query(models.Order).filter_by(id=order2_id).one()
-    order2.status = "paid"
-    order2.paid_at = datetime.now(timezone.utc)
-    order2.figure_review_status = "pending"
-    order2.goods_status = "awaiting_review"
-    order2.inventory_consumed = True
-    order2.stripe_payment_intent_id = "pi_fig_ship_2"
-    kit.stock = 9
+    # 2. Legacy credits-redeemed orders already in DB still support cancellation & admin-rejection refund idempotently
+    legacy_unpaid = models.Order(
+        user_id=user.id,
+        address_id=address.id,
+        shipping_source="address_book",
+        checkout_mode="buy_now",
+        order_type="print",
+        payment_method="credits",
+        credits_charged=300,
+        credits_refunded=False,
+        status="pending_payment",
+        price=0.0,
+        shipping_fee=12.9,
+        total_price=12.9,
+        address_snapshot={"country": "US", "state": "CA", "city": "San Francisco", "detail_address": "100 Main St", "zip_code": "94107", "phone": "+14155550100", "recipient_name": "Alex Buyer"},
+    )
+    user.credits = 350
+    db.add(legacy_unpaid)
     db.commit()
+
+    assert client.put(f"/api/orders/{legacy_unpaid.id}/cancel").status_code == 200
+    assert client.put(f"/api/orders/{legacy_unpaid.id}/cancel").status_code == 200
+    db.refresh(user)
+    assert user.credits == 650
+
+    order2 = models.Order(
+        user_id=user.id,
+        address_id=address.id,
+        shipping_source="address_book",
+        checkout_mode="buy_now",
+        order_type="print",
+        payment_method="credits",
+        credits_charged=300,
+        credits_refunded=False,
+        status="paid",
+        paid_at=datetime.now(timezone.utc),
+        figure_review_status="pending",
+        goods_status="awaiting_review",
+        inventory_consumed=True,
+        stripe_payment_intent_id="pi_fig_ship_2",
+        price=0.0,
+        shipping_fee=12.9,
+        total_price=12.9,
+        address_snapshot={"country": "US", "state": "CA", "city": "San Francisco", "detail_address": "100 Main St", "zip_code": "94107", "phone": "+14155550100", "recipient_name": "Alex Buyer"},
+    )
+    user.credits = 350
+    kit.stock = 9
+    db.add(order2)
+    db.flush()
+    db.add(
+        models.OrderItem(
+            order_id=order2.id,
+            model_type="Cute DIY Kit",
+            price=0.0,
+            skin_url="orders/fig/skin.png",
+            refer_log_id=skin_log.id,
+        )
+    )
+    db.commit()
+    order2_id = order2.id
 
     monkeypatch.setattr(
         figure_orders,
