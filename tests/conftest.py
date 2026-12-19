@@ -83,6 +83,27 @@ engine = create_engine(
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 @pytest.fixture
+def generate_from_image(client, monkeypatch):
+    """Use the public image-to-skin product with a local PNG and no external storage."""
+    import io
+    from PIL import Image
+    from pipeline_registry import SKING_DDJ_V131
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (768, 768), color="red").save(buffer, format="PNG")
+    monkeypatch.setattr("routers.generate.upload_to_s3", MagicMock())
+
+    def submit(**fields):
+        return client.post("/skin/api/generate", data={
+            "mode": "aigc_image_to_skin",
+            "model_version": SKING_DDJ_V131,
+            **fields,
+        }, files={"file": ("source.png", buffer.getvalue(), "image/png")})
+
+    return submit
+
+
+@pytest.fixture
 def withdrawal_storage(monkeypatch):
     """Storage boundary for explicit withdrawal tests; never access real AWS."""
     import skin_withdrawal
@@ -99,6 +120,10 @@ def withdrawal_storage(monkeypatch):
 @pytest.fixture(scope="function")
 def db():
     _fake_redis_instance._store.clear()
+    # Only this isolated in-memory store opts into the checkout test scenarios.
+    # Production and an empty store must keep both gates closed.
+    _fake_redis_instance.set("config:payment_enabled", "1")
+    _fake_redis_instance.set("config:figure_orders_enabled", "1")
     # Create tables before each test
     Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()

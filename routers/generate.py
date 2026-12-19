@@ -600,6 +600,18 @@ async def get_models(current_user: models.User = Depends(auth.get_current_user))
     }
 
 
+@router.get("/credits/usage-example")
+def credit_usage_example(response: Response):
+    """Quote one currently usable standard image-to-skin option, without an account."""
+    response.headers["Cache-Control"] = "no-store"
+    if backend_utils.is_image_to_skin_enabled():
+        for model in sorted(AVAILABLE_IMAGE_TO_SKIN_MODELS, key=backend_utils.get_model_display_priority, reverse=True):
+            price = generation_model_pricing(model, None, False, "standard")
+            if not price["under_maintenance"] and not price["is_pro"] and price["credits"] > 0:
+                return {"model": model, "credits": price["credits"]}
+    return {"model": None, "credits": None}
+
+
 @router.get("/generation_credit_cost")
 async def get_generation_credit_cost(
     model_version: Optional[str] = Query(None),

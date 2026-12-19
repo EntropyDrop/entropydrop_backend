@@ -58,7 +58,7 @@ class UserResponse(BaseModel):
     text_to_skin_enabled: Optional[bool] = True
     image_to_skin_enabled: Optional[bool] = True
     image_edit_to_skin_enabled: Optional[bool] = True
-    payment_enabled: Optional[bool] = True
+    payment_enabled: Optional[bool] = False
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -169,6 +169,7 @@ class OrderBase(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
 class OrderCreate(OrderBase):
+    order_type: Literal["print", "subscription"] = "print"
     payment_method: Literal["usd", "credits"] = "usd"
     expected_shipping_fee: Optional[Decimal] = Field(None, ge=0, le=Decimal("999999.99"), max_digits=8, decimal_places=2, allow_inf_nan=False)
     global_discount_version: Optional[int] = Field(None, ge=0, strict=True)
@@ -284,6 +285,17 @@ class CreditPurchaseOrder(BaseModel):
     total_price: Optional[float] = None
     stripe_checkout_session_id: str
     stripe_payment_intent_id: Optional[str] = None
+
+class DigitalPaymentStatus(BaseModel):
+    order_id: str
+    status: Literal["paid", "refund_pending", "partially_refunded", "refunded"]
+    dispute: Optional[Literal["open", "lost"]] = None
+    total_cents: int
+    refunded_cents: int
+    pending_cents: int
+    checked_at: datetime
+    stripe_payment_intent_id: str
+
 
 class PaginatedOrders(BaseModel):
     items: List[OrderResponse | CreditPurchaseOrder]

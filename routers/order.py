@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import literal
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from credit_payments import (
     verified_credit_order,
 )
 from database import get_db
+from digital_payment_status import verify_digital_payment
 from figure_discounts import (
     current_discount,
     discount_amount,
@@ -461,6 +462,10 @@ def create_order(
     current_user: models.User = Depends(auth.get_current_user),
 ):
     """Create new physical figure print or subscription order."""
+    if not backend_utils.is_payment_enabled():
+        raise HTTPException(status_code=503, detail="Payment service is under maintenance")
+    if req.order_type == "print" and not backend_utils.is_figure_ordering_enabled():
+        raise HTTPException(status_code=503, detail="Physical orders are currently unavailable")
     now = datetime.datetime.now(datetime.timezone.utc)
     today_start = datetime.datetime(now.year, now.month, now.day, tzinfo=datetime.timezone.utc)
 
@@ -782,6 +787,32 @@ def _credit_purchase(db, user_id, order_id):
     return purchase, payment
 
 
+@router.get("/{id}/payment-status", response_model=schemas.DigitalPaymentStatus)
+@limiter.limit("10/minute; 60/hour", key_func=get_authenticated_or_remote_address, override_defaults=False)
+def get_digital_payment_status(
+    request: Request,
+    response: Response,
+    id: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """Look up a paid digital order. This never changes a charge, membership, or balance."""
+    response.headers["Cache-Control"] = "private, no-store"
+    purchase = None
+    if id.startswith(CREDIT_ORDER_PREFIX):
+        purchase, order = _credit_purchase(db, current_user.id, id)
+    else:
+        order = db.query(models.Order).filter_by(id=id, user_id=current_user.id, order_type="subscription").first()
+        if not order:
+            raise HTTPException(404, "Order not found")
+    try:
+        return verify_digital_payment(id, current_user.id, order, purchase)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "Unable to retrieve payment details") from exc
+
+
 @router.get("/{id}/credit-payment", response_model=schemas.CreditPurchaseOrder)
 @limiter.limit("20/minute; 150/hour", key_func=get_authenticated_or_remote_address, override_defaults=False)
 def get_credit_payment(
@@ -870,9 +901,7 @@ def pay_order(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    """Confirm Stripe Checkout payment for an order."""
-    if not backend_utils.is_payment_enabled():
-        raise HTTPException(status_code=503, detail="Payment service is under maintenance")
+    """Reconcile an existing Checkout payment even when new checkouts are paused."""
 
     order = lock_order(db, id, current_user.id)
     if not order:
@@ -1061,6 +1090,11 @@ def create_order_checkout_session(
     if order.status != "pending_payment":
         raise HTTPException(status_code=400, detail="Order is not in pending payment status")
 
+    if order.order_type not in ("subscription", "print"):
+        raise HTTPException(status_code=400, detail="Unsupported checkout product")
+    if order.order_type == "print" and not backend_utils.is_figure_ordering_enabled():
+        raise HTTPException(status_code=503, detail="Physical orders are currently unavailable")
+
     if order.capture_started:
         if req is not None and order.stripe_checkout_session_id:
             return {"id": order.stripe_checkout_session_id, "status": "CAPTURE_PENDING"}
@@ -1177,9 +1211,13 @@ def get_pro_upgrade_quote(
 
 
 @router.get("/payment/status")
-def get_payment_status():
-    """Get live payment maintenance status."""
-    return {"payment_enabled": backend_utils.is_payment_enabled()}
+def get_payment_status(response: Response):
+    """Digital checkout and physical ordering are independently opt-in."""
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "payment_enabled": backend_utils.is_payment_enabled(),
+        "figure_orders_enabled": backend_utils.is_figure_ordering_enabled(),
+    }
 
 
 @router.post("/subscription/create")

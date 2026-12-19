@@ -825,7 +825,7 @@ def test_mode_status_endpoints(client, db):
         return admin_user
     app.dependency_overrides[get_current_admin] = mock_get_current_admin
 
-    # 4. Admin GET (should default to True for all 4)
+    # 4. Admin GET (the test fixture explicitly enables payment)
     response = client.get("/skin/api/monitor/mode_status")
     assert response.status_code == 200
     assert response.json() == {

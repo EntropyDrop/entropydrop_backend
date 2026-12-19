@@ -18,7 +18,9 @@ from sqlalchemy.orm import Session
 from fastapi import HTTPException
 
 import backend_utils
+import credit_payments
 import models
+import subscription_billing
 from database import Base
 from order_inventory import lock_order
 from routers import order as orders
@@ -147,7 +149,8 @@ def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypa
         assert db.query(models.Order).filter_by(status="paid").count() == (1 if same_order else 2)
 
 
-def test_concurrent_subscription_grants_share_database_idempotency(postgres):
+@pytest.mark.parametrize(("level", "amount"), [("pro-plus", 90), ("pro-max", 280)])
+def test_concurrent_subscription_grants_share_database_idempotency(postgres, level, amount):
     engine, _ = postgres
     seed_orders(engine, 0)
     barrier = threading.Barrier(2)
@@ -156,10 +159,69 @@ def test_concurrent_subscription_grants_share_database_idempotency(postgres):
         with Session(engine) as db:
             user = db.get(models.User, "race-user")
             barrier.wait(timeout=5)
-            backend_utils.award_subscription_credits(db, user, "pro-plus", "SUB-RACE", False, paid_at=paid_at)
+            granted = backend_utils.award_subscription_credits(db, user, level, "SUB-RACE", False, paid_at=paid_at)
             db.commit()
+            return granted
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(grant, range(2)))
+        assert sorted(pool.map(grant, range(2))) == [False, True]
     with Session(engine) as db:
-        assert db.get(models.User, "race-user").credits == 80
-        assert db.query(models.CreditLog).count() == 1
+        assert db.get(models.User, "race-user").credits == amount
+        assert db.query(models.CreditLog).one().amount == amount
+        assert db.query(models.ForumNotification).one().comment_id == str(amount)
+
+
+@pytest.mark.parametrize("product", ["credits", "pro_pass", "extension"])
+def test_concurrent_checkout_return_and_webhook_fulfill_once(postgres, monkeypatch, product):
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", lambda db, user_id: None)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    expiry = now + timedelta(days=10)
+    if product == "extension":
+        with Session(engine) as db:
+            user = db.get(models.User, "race-user")
+            user.pro_level, user.pro_expires_at = "pro-plus", expiry
+            db.commit()
+    pack = product == "credits"
+    cents = 500 if pack else 2100
+    meta = {"user_id": "race-user", "amount_cents": str(cents)}
+    if pack:
+        meta.update(kind="credits", credits="50")
+    else:
+        meta.update(kind="pro_pass", tier="pro_plus", pro_level="pro-plus", cycles="3", duration_days="93")
+    session = {
+        "id": "cs_test_parallel", "mode": "payment", "status": "complete", "payment_status": "paid",
+        "currency": "usd", "amount_total": cents, "metadata": meta, "created": int(now.timestamp()),
+        "payment_intent": {"id": "pi_test_parallel", "created": int(now.timestamp()),
+                           "latest_charge": {"id": "ch_test_parallel"}},
+    }
+    barrier = threading.Barrier(2)
+
+    def fulfill(webhook):
+        with Session(engine) as db:
+            owner = None if webhook else "race-user"
+            barrier.wait(timeout=5)
+            if pack:
+                return credit_payments.fulfill_stripe_credit_session(db, session, expected_user_id=owner)
+            return subscription_billing.fulfill_stripe_pro_session(
+                db, session, expected_user_id=owner, is_webhook=webhook,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(fulfill, [False, True]))
+    assert sum(r.get("duplicate", False) for r in results) == 1
+    expected = {"credits": 50, "pro_pass": 90, "extension": 0}[product]
+    with Session(engine) as db:
+        assert db.query(models.Order).one().stripe_checkout_session_id == session["id"]
+        assert db.get(models.User, "race-user").credits == expected
+        assert [log.amount for log in db.query(models.CreditLog)] == ([expected] if expected else [])
+        if pack:
+            assert all(r["new_balance"] == 50 for r in results)
+        else:
+            assert all(r["status"] == "success" for r in results)
+            assert results[0]["pro_expires_at"] == results[1]["pro_expires_at"]
+            assert results[0]["pro_credit_next_grant_at"] == results[1]["pro_credit_next_grant_at"]
+            assert all(r["pro_credit_grants_remaining"] == (3 if product == "extension" else 2) for r in results)
+            if product == "extension":
+                assert datetime.fromisoformat(results[0]["pro_expires_at"]) == expiry + timedelta(days=93)
+                assert datetime.fromisoformat(results[0]["pro_credit_next_grant_at"]) == expiry

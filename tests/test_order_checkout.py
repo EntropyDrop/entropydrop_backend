@@ -1,4 +1,4 @@
-"""Direct popup checkout uses mocked Stripe Checkout calls and the isolated test DB."""
+"""Same-tab checkout uses mocked Stripe Checkout calls and the isolated test DB."""
 from copy import deepcopy
 from unittest.mock import Mock
 import pytest
@@ -9,7 +9,7 @@ from models import User, Order, OrderItem, ModelSalesLimit, ShippingAddress
 import payment_utils
 from routers import order as orders
 
-RETURN_URL = "http://localhost:5173/credits?payment_redirect=1"
+RETURN_URL = "http://localhost:5173/skin/orders"
 ADDRESS = {
     "recipient_name": "Snapshot Recipient",
     "id": "saved-address",
@@ -70,7 +70,7 @@ def checkout(db, monkeypatch):
     app.dependency_overrides.pop(get_current_user, None)
 
 
-def test_popup_checkout_returns_stripe_url_and_locks_server_amount_and_shipping(client, db, checkout):
+def test_same_tab_checkout_returns_stripe_url_and_locks_server_amount_and_shipping(client, db, checkout):
     order, product, create, _ = checkout
     response = client.post(
         f"/api/orders/{order.id}/create-checkout-session",
@@ -89,6 +89,59 @@ def test_popup_checkout_returns_stripe_url_and_locks_server_amount_and_shipping(
     assert order.stripe_checkout_session_id == "cs_test_checkout_1"
     assert product.stock == 8 and order.inventory_reserved
     assert order.status == "pending_payment"
+
+
+def test_empty_or_unavailable_store_closes_all_checkout_paths(client, db, checkout, monkeypatch):
+    order, product, create, get = checkout
+    redis = orders.backend_utils.redis_conn
+    redis.delete("config:payment_enabled", "config:figure_orders_enabled")
+    for unavailable in (False, True):
+        if unavailable:
+            monkeypatch.setattr(redis, "get", Mock(side_effect=ConnectionError()))
+        response = client.get("/api/orders/payment/status")
+        assert response.json() == {"payment_enabled": False, "figure_orders_enabled": False}
+        assert response.headers["Cache-Control"] == "no-store"
+        for kind in ("print", "subscription"):
+            assert client.post("/api/orders", json={"order_type": kind}).status_code == 503
+        assert client.post("/api/credits/purchase", json={"amount": 5}).status_code == 503
+        assert client.post("/api/orders/subscription/create", json={"tier": "pro_plus"}).status_code == 503
+        assert client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL}).status_code == 503
+    create.assert_not_called()
+    get.assert_not_called()
+    assert product.stock == 10 and not order.inventory_reserved
+
+
+def test_digital_checkout_never_reopens_print_orders_or_existing_carts(client, db, checkout):
+    order, product, create, get = checkout
+    orders.backend_utils.redis_conn.delete("config:figure_orders_enabled")
+    assert client.get("/api/orders/payment/status").json() == {
+        "payment_enabled": True, "figure_orders_enabled": False,
+    }
+    assert client.post("/api/orders", json={"order_type": "print"}).status_code == 503
+    assert client.post("/api/orders", json={"order_type": "unknown"}).status_code == 422
+    order.stripe_checkout_session_id = "cs_previous_checkout"
+    db.commit()
+    assert client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL}).status_code == 503
+    create.assert_not_called()
+    get.assert_not_called()
+    assert product.stock == 10 and not order.inventory_reserved
+
+
+def test_example_uses_current_standard_price_without_exposing_private_catalog(client):
+    from routers.generate import AVAILABLE_IMAGE_TO_SKIN_MODELS
+    model = AVAILABLE_IMAGE_TO_SKIN_MODELS[0]
+    redis = orders.backend_utils.redis_conn
+    redis.set(f"config:model_free_price:{model}", "7")
+    redis.set(f"config:model_price:{model}", "2")
+    response = client.get("/api/credits/usage-example")
+    assert response.json() == {"model": model, "credits": 7}
+    assert response.headers["Cache-Control"] == "no-store"
+    for flag in (f"config:model_pro:{model}", f"config:model_maintenance:{model}"):
+        redis.set(flag, "1")
+        assert client.get("/api/credits/usage-example").json()["model"] != model
+        redis.delete(flag)
+    redis.set("config:image_to_skin_enabled", "0")
+    assert client.get("/api/credits/usage-example").json() == {"model": None, "credits": None}
 
 
 def test_reopening_checkout_reuses_open_session_and_hold(client, db, checkout):

@@ -309,7 +309,7 @@ def create_pro_pass_checkout(
             if quote.get("fallback_to_new_pass"):
                 raise HTTPException(
                     status_code=409,
-                    detail="Less than 5 days remain on your Pro-Plus membership; purchase a new Pro-Max membership directly to include those remaining days.",
+                    detail="The upgrade difference is below the $2 USD minimum. Purchase a new Pro-Max membership to include your remaining days.",
                 )
             raise HTTPException(status_code=409, detail="An active Pro-Plus membership is required to upgrade to Pro-Max.")
 
@@ -562,6 +562,8 @@ def fulfill_stripe_pro_session(
             "kind": kind,
             "pro_level": user.pro_level,
             "pro_expires_at": user.pro_expires_at.isoformat() if user.pro_expires_at else None,
+            "pro_credit_next_grant_at": user.pro_credit_next_grant_at.isoformat() if user.pro_credit_next_grant_at else None,
+            "pro_credit_grants_remaining": int(user.pro_credit_grants_remaining or 0),
         }
 
     now = datetime.now(timezone.utc)
@@ -630,6 +632,8 @@ def fulfill_stripe_pro_session(
             "pro_level": user.pro_level,
             "pro_expires_at": user.pro_expires_at.isoformat() if user.pro_expires_at else None,
             "credits_awarded": upgrade_credits,
+            "pro_credit_next_grant_at": user.pro_credit_next_grant_at.isoformat() if user.pro_credit_next_grant_at else None,
+            "pro_credit_grants_remaining": int(user.pro_credit_grants_remaining or 0),
         }
 
     # Regular manual Pro pass purchase (1 month / 3 months / 1 year -> 31 / 93 / 372 days)
@@ -686,15 +690,15 @@ def fulfill_stripe_pro_session(
 
     credits_awarded_now = 0
     if is_same_tier_extension:
-        # Staggered renewal: never dump next cycle credits before current 30-day cycle completes.
+        # Extensions keep the current 31-day grant schedule.
         if (user.pro_credit_grants_remaining or 0) > 0 and user.pro_credit_next_grant_at is not None:
             user.pro_credit_grants_remaining = int(user.pro_credit_grants_remaining) + cycles
         else:
             user.pro_credit_next_grant_at = current_exp
             user.pro_credit_grants_remaining = cycles
     else:
-        # Fresh purchase (or <5-day Pro-Plus -> Pro-Max transition): grant Cycle 1 immediately,
-        # and anchor subsequent cycles to this personal purchase timestamp every 30 days.
+        # New pass or a transition below the minimum upgrade charge.
+        # Grant cycle 1 now; later cycles use the personal 31-day schedule.
         granted = backend_utils.award_subscription_credits(
             db,
             user,

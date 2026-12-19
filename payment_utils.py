@@ -3,7 +3,7 @@
 import hashlib
 import hmac
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
@@ -206,6 +206,20 @@ def update_stripe_payment_intent_shipping_api(
         f"{_stripe_api_base()}/v1/payment_intents/{payment_intent_id}",
         headers=_stripe_headers(),
         data=_encode_stripe_form(payload),
+        timeout=STRIPE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def get_stripe_charge_items_api(
+    charge_id: str, resource: Literal["refunds", "disputes"]
+) -> dict[str, Any]:
+    """Read one payment's refund or dispute records without initiating an action."""
+    response = requests.get(
+        f"{_stripe_api_base()}/v1/{resource}",
+        headers=_stripe_headers(),
+        params={"charge": charge_id, "limit": 100},
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
     response.raise_for_status()

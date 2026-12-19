@@ -86,18 +86,13 @@ Old assets stay available to tabs running the previous version.
   after CloudFront reports completion. Previously downloaded/browser-cached
   copies cannot be recalled. Legacy external asset URLs require storage
   migration before withdrawal.
-- Subscription checkout session creation alone does not grant credits. A verified paid Stripe invoice (`invoice.paid` / `latest_invoice`) identifies the paid billing cycle.
+## One-time payments, Pro passes and receipts
 
-## Subscription cancellation and checkout recovery
-
-Apply migration `d4b81f92a3c7` before deploying this API and background worker.
-Checkout requests lock the owner row, persist a request ID before contacting Stripe, and reuse open Checkout Sessions for the same tier. Switching tiers expires any open session for a different tier; active Pro Plus subscriptions upgrade in-place to Pro Max via Stripe Subscription modification.
-
-Cancellation records its intent before external calls and attempts every known contract in `stripe_subscriptions`. HTTP 200 means every known contract is confirmed terminal; HTTP 503 means confirmation is incomplete and the worker will retry. `cancellation_pending` is a local display status that keeps the cancellation control available. Paid credits and remaining Pro time are preserved. Keep `background_service.py` running for the one-minute retry job.
-
-Webhooks (`POST /api/webhooks/stripe`) verify `Stripe-Signature` HMAC-SHA256 (`t=...,v1=...`) and update the matching contract rather than replacing the selected one. Provider-confirmed terminal states cannot be restored by delayed events. These operations stop further renewal; they do not automatically refund a payment already collected by Stripe.
-
-Deploy the API and worker with the migration, then the frontend cancellation controls. Regression coverage is in `tests/test_subscription_lifecycle.py` and `tests/test_subscription_postgres.py`; the latter uses disposable PostgreSQL databases selected by `REVIEW_POSTGRES_URL`.
+- New payments require an explicit `config:payment_enabled` value of `1` in Redis. Missing, malformed or unreadable flags keep checkout closed. New print orders and payments for existing unpaid print orders also require `config:figure_orders_enabled` to be `1`. The flags are independent. Deploying the code does not set either flag. Clients use `GET /api/orders/payment/status` with caching disabled.
+- Generation packs and 31-, 93- or 372-day Pro passes are one-time USD purchases. Pro renewals are manual. A same-tier extension preserves the current grant schedule and can award zero credits immediately. Use the server quote for a Plus-to-Max upgrade, including the minimum USD 2 difference.
+- Creating a Checkout Session grants no benefits. The return flow and verified Stripe webhooks confirm the existing session. Keep the worker available for reconciliation. Pausing new purchases still allows confirmation and fulfillment of payments already made. A pause does not expire Checkout Sessions previously issued by Stripe.
+- For an existing digital purchase, `GET /api/orders/{id}/payment-status` verifies ownership and reads the associated Stripe payment, refunds and dispute status before receipt download. Do not treat an unavailable or inconsistent response as proof of payment. This read-only check cannot issue a refund, reverse credits or change Pro access. Review those actions separately when handling refunds and disputes.
+- Exercise the payment gates, return path and receipt checks with `tests/test_monitor.py`, `tests/test_order_checkout.py` and `tests/test_digital_payment_status.py`. Run PostgreSQL concurrency checks only against disposable databases selected by `REVIEW_POSTGRES_URL`.
 
 ## Model credit pricing
 

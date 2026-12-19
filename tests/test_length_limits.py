@@ -52,25 +52,18 @@ def test_log_name_update_length_limit(client, db):
     assert response.status_code == 422
     assert "at most 100 characters" in response.json()["detail"][0]["msg"]
 
-def test_generate_prompt_length_limit(client):
+def test_generate_prompt_length_limit(generate_from_image):
     # Limit is 500
     long_prompt = "a" * 501
-    payload = {"prompt": long_prompt, "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"}
-    response = client.post("/skin/api/generate", data=payload)
+    response = generate_from_image(prompt=long_prompt, public_license_consent=True)
     assert response.status_code == 422
     assert "at most 500 characters" in response.json()["detail"][0]["msg"]
 
 @patch("rq.Queue.enqueue")
-def test_generate_name_truncation(mock_enqueue, client, db):
+def test_generate_name_truncation(mock_enqueue, generate_from_image, db):
     # Prompt is long (e.g. 200), name should be truncated to 100
     prompt = "a" * 200
-    payload = {
-        "prompt": prompt,
-        "public_license_consent": True,
-        "aux_model_version": "z_image",
-        "model_version": "sking_v73_flux_4b_000027000",
-    }
-    response = client.post("/skin/api/generate", data=payload)
+    response = generate_from_image(prompt=prompt, public_license_consent=True)
     assert response.status_code == 200
     
     log_id = response.json()["id"]

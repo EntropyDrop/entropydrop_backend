@@ -1,0 +1,121 @@
+"""Read-only verification for digital order history and receipts."""
+
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from fastapi import HTTPException
+
+import models
+import payment_utils
+import schemas
+from credit_payments import STRIPE_CREDIT_SOURCE, STRIPE_SESSION_ID
+
+
+def _require(condition):
+    if not condition:
+        raise HTTPException(409, "Unable to verify digital payment details")
+
+
+def _positive_cents(value):
+    _require(type(value) is int and value > 0)
+    return value
+
+
+def _charge_items(charge_id, resource):
+    data = payment_utils.get_stripe_charge_items_api(charge_id, resource)
+    # Never treat a truncated or mismatched history as a final amount.
+    _require(isinstance(data, dict) and data.get("has_more") is False and isinstance(data.get("data"), list))
+    seen = set()
+    for item in data["data"]:
+        _require(isinstance(item, dict) and item.get("charge") == charge_id)
+        item_id = item.get("id")
+        _require(isinstance(item_id, str) and item_id and item_id not in seen)
+        seen.add(item_id)
+        yield item
+
+
+def _refund_summary(charge: dict, total: int):
+    refunded = pending = 0
+    for refund in _charge_items(charge["id"], "refunds"):
+        _require(refund.get("currency") == "usd")
+        cents = _positive_cents(refund.get("amount"))
+        status = refund.get("status")
+        if status == "succeeded":
+            refunded += cents
+        elif status in ("pending", "requires_action"):
+            pending += cents
+        else:
+            _require(status in ("failed", "canceled"))
+    reported = charge.get("amount_refunded")
+    _require(type(reported) is int and refunded <= reported <= refunded + pending <= total)
+    return refunded, pending
+
+
+def _dispute_status(charge: dict):
+    _require(type(charge.get("disputed")) is bool)
+    if not charge["disputed"]:
+        return None
+    states = {item.get("status") for item in _charge_items(charge["id"], "disputes")}
+    active = {
+        "warning_needs_response", "warning_under_review", "needs_response",
+        "under_review", "appeal_needs_response", "appeal_under_review",
+    }
+    _require(states and states <= active | {"won", "lost", "warning_closed", "prevented"})
+    if states & active:
+        return "open"
+    return "lost" if "lost" in states else None
+
+
+def verify_digital_payment(
+    order_id: str, user_id: str, order: models.Order | None, purchase: models.CreditLog | None,
+) -> schemas.DigitalPaymentStatus:
+    """Fetch only by a session from the authenticated owner's existing purchase."""
+    if order is not None:
+        _require(order.user_id == user_id and order.order_type == ("credits" if purchase else "subscription"))
+        _require(order.status in ("paid", "refund_pending", "partially_refunded", "refunded", "disputed"))
+    if purchase is not None:
+        _require(purchase.user_id == user_id and purchase.source.startswith(STRIPE_CREDIT_SOURCE))
+        session_id = purchase.source.removeprefix(STRIPE_CREDIT_SOURCE)
+        _require(not order or order.stripe_checkout_session_id == session_id)
+    else:
+        _require(order is not None)
+        session_id = order.stripe_checkout_session_id
+    _require(session_id and STRIPE_SESSION_ID.fullmatch(session_id))
+    session = payment_utils.get_stripe_checkout_session_api(session_id, expand=["payment_intent.latest_charge"])
+    _require(isinstance(session, dict) and session.get("id") == session_id)
+    _require(session.get("mode") == "payment" and session.get("payment_status") == "paid")
+    total = _positive_cents(session.get("amount_total"))
+    meta = session.get("metadata")
+    _require(isinstance(meta, dict) and meta.get("user_id") == user_id)
+    _require(session.get("currency") == "usd")
+    if order and not purchase and meta.get("kind") == "order":
+        # Historical fixed-price membership orders predate the Pro checkout flow.
+        _require(meta.get("order_id") == order.id and session.get("client_reference_id") == order.id)
+    else:
+        _require(meta.get("amount_cents") == str(total))
+        if purchase:
+            _require(meta.get("kind") == "credits" and meta.get("credits") == str(purchase.amount))
+        else:
+            _require(meta.get("kind") in ("pro_pass", "pro_upgrade"))
+    intent = session.get("payment_intent")
+    _require(isinstance(intent, dict) and intent.get("status") == "succeeded")
+    intent_id = intent.get("id")
+    _require(isinstance(intent_id, str) and intent_id.startswith("pi_"))
+    charge = intent.get("latest_charge")
+    _require(isinstance(charge, dict) and charge.get("payment_intent") == intent_id)
+    _require(isinstance(charge.get("id"), str) and charge["id"].startswith("ch_"))
+    _require(charge.get("status") == "succeeded" and charge.get("currency") == "usd")
+    _require(_positive_cents(charge.get("amount_captured")) == total)
+    if order:
+        _require(Decimal(str(order.total_price)) * 100 == total)
+        _require(not order.stripe_payment_intent_id or order.stripe_payment_intent_id == intent_id)
+        _require(not order.stripe_charge_id or order.stripe_charge_id == charge["id"])
+
+    refunded, pending = _refund_summary(charge, total)
+    status = ("refund_pending" if pending else "refunded" if refunded == total
+              else "partially_refunded" if refunded else "paid")
+    return schemas.DigitalPaymentStatus(
+        order_id=order_id, total_cents=total, status=status,
+        refunded_cents=refunded, pending_cents=pending, dispute=_dispute_status(charge),
+        stripe_payment_intent_id=intent_id, checked_at=datetime.now(timezone.utc),
+    )

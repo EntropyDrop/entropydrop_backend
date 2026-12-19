@@ -10,7 +10,9 @@ from fastapi import BackgroundTasks
 from main import app
 from auth import get_current_user, get_current_user_optional
 from models import User, GenerationLog, UserFeedback, CreditLog
-from pipeline_registry import SKING_DDJ_V61B, SKING_DDJ_V104, SKING_DDJ_V101C, SKING_DDJ_V104B
+from pipeline_registry import (
+    SKING_DDJ_V61B, SKING_DDJ_V104, SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131,
+)
 import routers.generate
 
 pytestmark = pytest.mark.usefixtures("mock_auth", "mock_db_session")
@@ -68,17 +70,37 @@ def test_get_models(client):
     assert data["image_edit_to_skin_options"] == []
 
 
-def test_retired_v130_rejected_before_billing_or_enqueue(client):
+@pytest.mark.parametrize("model", [SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130])
+def test_retired_models_rejected_before_billing_or_enqueue(client, model):
     with patch("routers.generate.backend_utils.is_image_to_skin_enabled", return_value=True), \
          patch("routers.generate.lock_balance") as billing, \
          patch("routers.generate.Queue") as queue:
         response = client.post("/skin/api/generate", data={
-            "mode": "aigc_image_to_skin", "model_version": "SKING_DDJ_v130",
+            "mode": "aigc_image_to_skin", "model_version": model,
         })
     assert response.status_code == 400
     assert "Invalid model version" in response.json()["detail"]
     billing.assert_not_called()
     queue.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "aux"), [
+    ("aigc_text_to_skin", "z_image"),
+    ("aigc_image_edit_to_skin", "flux_4b"),
+])
+def test_retired_combinations_cannot_charge_or_enqueue(client, generate_from_image, db, mode, aux):
+    fields = {
+        "mode": mode, "model_version": routers.generate.LEGACY_SKIN_MODEL_VERSION,
+        "aux_model_version": aux, "prompt": "archived option", "public_license_consent": True,
+    }
+    with patch("routers.generate.lock_balance") as billing, patch("routers.generate.enqueue_generation_task") as enqueue:
+        response = (generate_from_image(**fields) if mode == "aigc_image_edit_to_skin"
+                    else client.post("/skin/api/generate", data=fields))
+    assert response.status_code == 400
+    assert "Invalid model version" in response.json()["detail"]
+    billing.assert_not_called()
+    enqueue.assert_not_called()
+    assert db.query(CreditLog).count() == db.query(GenerationLog).count() == 0
 
 
 def test_retired_v130_history_pipeline_preserved():
@@ -421,7 +443,10 @@ def test_generation_result_update_rejects_model_version_change():
 
 
 def test_model_pipeline_mapping_is_immutable():
-    assert set(routers.generate.MODEL_PIPELINES) == {SKING_DDJ_V101C, SKING_DDJ_V104B}
+    assert set(routers.generate.MODEL_PIPELINES) == {SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131}
+    current = routers.generate.MODEL_PIPELINES[SKING_DDJ_V131]
+    assert current.dense_uv_checkpoint_file == "SKING_DDJ_v131/parser.pt"
+    assert current.DMR_mappings_dir == "SKING_DDJ_v131/mappings"
     pipeline = routers.generate.MODEL_PIPELINES[
         SKING_DDJ_V101C
     ]
@@ -444,7 +469,7 @@ def test_model_pipeline_mapping_is_immutable():
         ] = "replacement"
 
 
-@pytest.mark.parametrize("model_version", [SKING_DDJ_V101C, SKING_DDJ_V104B])
+@pytest.mark.parametrize("model_version", list(routers.generate.MODEL_PIPELINES))
 def test_identifies_sking_ddj_model_series(model_version):
     assert routers.generate.is_sking_ddj_model(model_version) is True
 
@@ -480,7 +505,7 @@ def test_recoverable_generation_keeps_rq_retry():
     assert retry.max == 99999
 
 
-@pytest.mark.parametrize("model_version", [SKING_DDJ_V101C, SKING_DDJ_V104B])
+@pytest.mark.parametrize("model_version", list(routers.generate.MODEL_PIPELINES))
 def test_sking_ddj_model_routes_to_real_to_render_without_retry(
     monkeypatch,
     model_version,
@@ -549,7 +574,7 @@ def test_dense_uv_model_is_rejected_for_text_to_skin(client):
     assert "Invalid model version combination" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("model_version", [SKING_DDJ_V101C])
+@pytest.mark.parametrize("model_version", routers.generate.AVAILABLE_IMAGE_TO_SKIN_MODELS)
 def test_sking_ddj_generation_is_unrecoverable(
     monkeypatch,
     client,
@@ -597,27 +622,17 @@ def test_sking_ddj_generation_is_unrecoverable(
 
 
 @patch("rq.Queue.enqueue", side_effect=RuntimeError("redis unavailable"))
-@patch("routers.generate.backend_utils.get_model_credit_cost", return_value=2)
+@patch("routers.generate.backend_utils.get_model_credit_cost", return_value=4)
 def test_enqueue_failure_refunds_credits_and_records_history(
     mock_credit_cost,
     mock_enqueue,
-    client,
+    generate_from_image,
     db,
 ):
     user = db.query(User).filter(User.id == "test_user_generate").one()
     starting_credits = user.credits
 
-    response = client.post(
-        "/skin/api/generate",
-        data={"public_license_consent": "true", **{
-            "prompt": "refund enqueue failure",
-            "is_public": True,
-            "aux_model_version": "z_image",
-            "model_version": "sking_v73_flux_4b_000027000",
-            "mode": "aigc_text_to_skin",
-        }},
-    )
-
+    response = generate_from_image(prompt="refund enqueue failure", is_public=True, public_license_consent=True)
     assert response.status_code == 500
     db.refresh(user)
     log = db.query(GenerationLog).filter(
@@ -633,25 +648,18 @@ def test_enqueue_failure_refunds_credits_and_records_history(
     assert log.credits_refunded is True
     assert refund.amount == 4
     assert user.credits == starting_credits
-    assert mock_credit_cost.call_count == 2
+    mock_credit_cost.assert_called_once()
     mock_enqueue.assert_called_once()
 
 
 @patch("rq.Queue.enqueue")
 @patch("routers.generate.backend_utils.get_generation_credit_cost", return_value=1)
-def test_submit_generate_text_to_skin(mock_credit_cost, mock_enqueue, client, db):
+def test_submit_generate_image_to_skin(mock_credit_cost, mock_enqueue, generate_from_image, db):
     user = db.query(User).filter(User.id == "test_user_generate").one()
     user.credits = 1
     db.commit()
 
-    payload = {
-        "prompt": "cute girl with hoodie",
-        "is_public": True,
-        "aux_model_version": "z_image",
-        "model_version": "sking_v73_flux_4b_000027000",
-        "mode": "aigc_text_to_skin"
-    }
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+    response = generate_from_image(prompt="cute girl with hoodie", is_public=True, public_license_consent=True)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "pending"
@@ -675,19 +683,12 @@ def test_submit_generate_text_to_skin(mock_credit_cost, mock_enqueue, client, db
 
 @patch("rq.Queue.enqueue")
 @patch("routers.generate.backend_utils.get_generation_credit_cost", return_value=4)
-def test_submit_generate_uses_dynamic_credit_cost(mock_credit_cost, mock_enqueue, client, db):
+def test_submit_generate_uses_dynamic_credit_cost(mock_credit_cost, mock_enqueue, generate_from_image, db):
     user = db.query(User).filter(User.id == "test_user_generate").one()
     user.credits = 4
     db.commit()
 
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **{
-        "prompt": "dynamic cost",
-        "is_public": True,
-        "aux_model_version": "z_image",
-        "model_version": "sking_v73_flux_4b_000027000",
-        "mode": "aigc_text_to_skin",
-    }})
-
+    response = generate_from_image(prompt="dynamic cost", is_public=True, public_license_consent=True)
     assert response.status_code == 200
     db.refresh(user)
     assert user.credits == 0
@@ -701,23 +702,17 @@ def test_submit_generate_uses_dynamic_credit_cost(mock_credit_cost, mock_enqueue
 
 
 @patch("rq.Queue.enqueue")
-def test_submit_generate_uses_model_specific_credit_cost(mock_enqueue, client, db):
+def test_submit_generate_uses_model_specific_credit_cost(mock_enqueue, generate_from_image, db):
     user = db.query(User).filter(User.id == "test_user_generate").one()
     user.credits = 10
     db.commit()
 
     import backend_utils
-    backend_utils.redis_conn.set("config:model_price:sking_v73_flux_4b_000027000", "7")
+    price_key = f"config:model_price:{SKING_DDJ_V131}"
+    backend_utils.redis_conn.set(price_key, "7")
 
     try:
-        response = client.post("/skin/api/generate", data={"public_license_consent": "true", **{
-            "prompt": "custom model price test",
-            "is_public": True,
-            "aux_model_version": "z_image",
-            "model_version": "sking_v73_flux_4b_000027000",
-            "mode": "aigc_text_to_skin",
-        }})
-
+        response = generate_from_image(prompt="custom model price test", is_public=True, public_license_consent=True)
         assert response.status_code == 200
         db.refresh(user)
         assert user.credits == 3  # 10 - 7 = 3
@@ -727,7 +722,7 @@ def test_submit_generate_uses_model_specific_credit_cost(mock_enqueue, client, d
         ).order_by(CreditLog.created_at.desc()).first()
         assert credit_log.amount == -7
     finally:
-        backend_utils.redis_conn.delete("config:model_price:sking_v73_flux_4b_000027000")
+        backend_utils.redis_conn.delete(price_key)
 
 
 # ----------------- Background Worker Task Tests -----------------
@@ -942,26 +937,23 @@ def test_toggle_like_rejects_deleted_log(client, db):
 
 # ----------------- More Logic Branches and Error Tests -----------------
 
-def test_generate_validation_fail_guidance(client):
-    payload = {"prompt": "test", "guidance": 20.0, "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"}  # Too large
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+def test_generate_validation_fail_guidance(generate_from_image):
+    response = generate_from_image(prompt="test", guidance=20.0, public_license_consent=True)
     assert response.status_code == 400
     assert "Guidance must be between" in response.json()["detail"]
 
-def test_generate_validation_fail_n_step(client):
-    payload = {"prompt": "test", "n_step": 10, "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"}  # Too small
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+def test_generate_validation_fail_n_step(generate_from_image):
+    response = generate_from_image(prompt="test", n_step=10, public_license_consent=True)
     assert response.status_code == 400
     assert "n_step must be between" in response.json()["detail"]
 
-def test_generate_private_non_pro(client, db):
+def test_generate_private_non_pro(generate_from_image, db):
     # Change status to non-Pro user
     user = db.query(User).filter(User.id == "test_user_generate").first()
     user.pro_expires_at = None
     db.commit()
 
-    payload = {"prompt": "test", "is_public": False, "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"}
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+    response = generate_from_image(prompt="test", is_public=False, public_license_consent=True)
     assert response.status_code == 403
     assert "Free users have no private quota" in response.json()["detail"]
 
@@ -970,7 +962,7 @@ def test_generate_private_non_pro(client, db):
     user.pro_expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
     db.commit()
 
-def test_generate_queue_full(client, db):
+def test_generate_queue_full(generate_from_image, db):
     # Fill queue: exceed limit (for non-Pro users)
     user = db.query(User).filter(User.id == "test_user_generate").first()
     user.pro_expires_at = None
@@ -981,8 +973,7 @@ def test_generate_queue_full(client, db):
         db.add(log)
     db.commit()
 
-    payload = {"prompt": "test", "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"}
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+    response = generate_from_image(prompt="test", public_license_consent=True)
     assert response.status_code == 429
     assert "task(s) in the queue" in response.json()["detail"]
 
@@ -992,13 +983,13 @@ def test_generate_queue_full(client, db):
     db.commit()
 
 @patch("rq.Queue.enqueue")
-def test_generate_queue_limit_counts_pending_skin(mock_enqueue, client, db):
+def test_generate_queue_limit_counts_pending_skin(mock_enqueue, generate_from_image, db):
     user = db.query(User).filter(User.id == "test_user_generate").first()
     user.pro_expires_at = None
     db.add(GenerationLog(status="pending_skin", user_id="test_user_generate", mode="aigc_text_to_skin"))
     db.commit()
 
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **{"prompt": "blocked", "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"}})
+    response = generate_from_image(prompt="blocked", public_license_consent=True)
     assert response.status_code == 429
     assert "task(s) in the queue" in response.json()["detail"]
     mock_enqueue.assert_not_called()
@@ -1869,43 +1860,31 @@ async def test_start_discovery_cache_job_error():
 
 @patch("rq.Queue.enqueue")
 @patch("rq.Queue.__init__", return_value=None)
-def test_generate_pro_priority(mock_q_init, mock_enqueue, client, db):
+def test_generate_pro_priority(mock_q_init, mock_enqueue, generate_from_image, db):
     # Default mock_auth user is Pro
-    payload = {
-        "prompt": "pro task",
-        "mode": "aigc_text_to_skin",
-        "aux_model_version": "z_image",
-        "model_version": "sking_v73_flux_4b_000027000"
-    }
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+    response = generate_from_image(prompt="pro task", public_license_consent=True)
     assert response.status_code == 200
     
     # Verify Queue was initialized with 'high_' prefix
     # Need to check the call arguments of Queue.__init__
     queue_names = [call.args[0] for call in mock_q_init.call_args_list]
-    assert "high_queue_text_to_image" in queue_names
+    assert "high_queue_real_to_render" in queue_names
 
 @patch("rq.Queue.enqueue")
 @patch("rq.Queue.__init__", return_value=None)
-def test_generate_normal_priority(mock_q_init, mock_enqueue, client, db):
+def test_generate_normal_priority(mock_q_init, mock_enqueue, generate_from_image, db):
     # Manually modify user to be non-Pro
     user = db.query(User).filter(User.id == "test_user_generate").first()
     user.pro_expires_at = None
     db.commit()
     
-    payload = {
-        "prompt": "normal task",
-        "mode": "aigc_text_to_skin",
-        "aux_model_version": "z_image",
-        "model_version": "sking_v73_flux_4b_000027000"
-    }
-    response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
+    response = generate_from_image(prompt="normal task", public_license_consent=True)
     assert response.status_code == 200
     
     # Verify Queue was initialized WITHOUT 'high_' prefix
     queue_names = [call.args[0] for call in mock_q_init.call_args_list]
-    assert "queue_text_to_image" in queue_names
-    assert "high_queue_text_to_image" not in queue_names
+    assert "queue_real_to_render" in queue_names
+    assert "high_queue_real_to_render" not in queue_names
 
 
 @patch("routers.generate.BackgroundTasks.add_task")
@@ -2046,32 +2025,16 @@ def test_generate_image_edit_to_skin_maintenance_block(mock_is_enabled, client, 
     assert "Image edit to skin generation is temporarily under maintenance." in response.json()["detail"]
 
 
-def test_generate_model_maintenance_block(client, db):
+def test_generate_model_maintenance_block(generate_from_image, db):
     import backend_utils
-    # Set model under maintenance
-    backend_utils.redis_conn.set("config:model_maintenance:sking_v73_flux_4b_000027000", "1")
+    key = f"config:model_maintenance:{SKING_DDJ_V131}"
+    backend_utils.redis_conn.set(key, "1")
     try:
-        # Create a dummy 768x768 image
-        img = Image.new('RGB', (768, 768), color='red')
-        img_io = io.BytesIO()
-        img.save(img_io, format='PNG')
-        img_data = img_io.getvalue()
-
-        payload = {
-            "prompt": "edit task",
-            "mode": "aigc_image_edit_to_skin",
-            "aux_model_version": "flux_4b",
-            "model_version": "sking_v73_flux_4b_000027000"
-        }
-        response = client.post(
-            "/skin/api/generate",
-            data={"public_license_consent": "true", **payload},
-            files={"file": ("test.png", img_data, "image/png")}
-        )
+        response = generate_from_image(prompt="maintenance test", public_license_consent=True)
         assert response.status_code == 403
         assert "The selected model is under maintenance. Please choose another model." in response.json()["detail"]
     finally:
-        backend_utils.redis_conn.delete("config:model_maintenance:sking_v73_flux_4b_000027000")
+        backend_utils.redis_conn.delete(key)
 
 
 def test_v101c_spec():

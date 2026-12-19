@@ -41,20 +41,26 @@ def is_image_edit_to_skin_enabled() -> bool:
         print(f"Failed to check config:image_edit_to_skin_enabled in Redis: {e}")
         return True
 
-def is_payment_enabled() -> bool:
+def _checkout_flag(name: str) -> bool:
+    """Checkout requires an explicit opt-in, including after a Redis reset."""
     try:
-        val = redis_conn.get("config:payment_enabled")
-        if val is None:
-            return True
-        return val == b"1"
+        return redis_conn.get(f"config:{name}") == b"1"
     except Exception as e:
-        print(f"Failed to check config:payment_enabled in Redis: {e}")
-        return True
+        print(f"Checkout disabled: failed to read config:{name} ({type(e).__name__})")
+        return False
+
+
+def is_payment_enabled() -> bool:
+    return _checkout_flag("payment_enabled")
+
+
+def is_figure_ordering_enabled() -> bool:
+    return _checkout_flag("figure_orders_enabled")
 
 
 
 def get_daily_login_credits(user: models.User) -> int:
-    """Daily login credit reward is disabled; users receive rolling 30-day login credits only."""
+    """Daily login credit reward is disabled; users receive rolling 31-day login credits only."""
     return 0
 
 

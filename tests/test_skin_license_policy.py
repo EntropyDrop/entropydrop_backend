@@ -75,24 +75,34 @@ def test_manual_edits_inherit_without_pro_or_overriding_from_declaration(client,
     assert saved.parent == source.id
 
 
-@pytest.mark.parametrize("is_pro,is_public,expected", [(False, True, "cc-by-nc-4.0"), (True, True, "entropydrop-commercial-1.0"), (True, False, "entropydrop-commercial-1.0")])
-def test_new_generation_preview_matches_persisted_grant(client, db, account, is_pro, is_public, expected):
+@pytest.mark.parametrize("is_pro,is_public,source,expected", [
+    (False, True, "original", "cc-by-nc-4.0"),
+    (True, True, "original", "entropydrop-commercial-1.0"),
+    (True, False, "original", "entropydrop-commercial-1.0"),
+    (True, True, "external", "source-license"),
+    (True, False, "external", "source-license"),
+])
+def test_new_generation_preview_matches_persisted_grant(
+    client, db, account, generate_from_image, is_pro, is_public, source, expected,
+):
     if is_pro:
         pro(account, db)
-    preview = client.get("/api/licenses/preview", params={"operation": "generate", "is_public": is_public})
+    preview = client.get("/api/licenses/preview", params={
+        "operation": "generate", "source_rights": source, "is_public": is_public,
+    })
     with patch("routers.generate.enqueue_generation_task"):
-        response = client.post("/api/generate", data={"mode": "aigc_text_to_skin", "prompt": "robot",
-            "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000",
-            "is_public": is_public, "public_license_consent": is_public})
+        response = generate_from_image(
+            prompt="robot", source_rights=source, is_public=is_public, public_license_consent=is_public,
+        )
     assert response.status_code == 200, response.text
     saved = db.get(GenerationLog, response.json()["id"])
     assert saved.license == preview.json()["code"] == expected
     assert saved.public_license == preview.json()["public_license"]
 
 
-def test_public_generation_requires_consent_before_enqueue_or_charge(client, db, account):
+def test_public_generation_requires_consent_before_enqueue_or_charge(generate_from_image, db, account):
     with patch("routers.generate.enqueue_generation_task") as enqueue:
-        response = client.post("/api/generate", data={"prompt": "robot", "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"})
+        response = generate_from_image(prompt="robot", source_rights="original", is_public=True)
     assert response.status_code == 400
     assert "CC BY-NC" in response.json()["detail"]
     assert db.query(GenerationLog).count() == 0
@@ -102,14 +112,13 @@ def test_public_generation_requires_consent_before_enqueue_or_charge(client, db,
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_preview_and_generation_reject_inaccessible_sources(client, db, account, missing):
+def test_preview_and_generation_reject_inaccessible_sources(client, db, account, generate_from_image, missing):
     source = GenerationLog(user_id="other", mode="human_upload", status="success", is_public=False, license="original-work")
     db.add(source)
     db.commit()
     parent = "missing" if missing else source.id
     preview = client.get("/api/licenses/preview", params={"operation": "generate", "parent": parent})
-    response = client.post("/api/generate", data={"prompt": "robot", "parent": parent, "public_license_consent": True,
-        "aux_model_version": "z_image", "model_version": "sking_v73_flux_4b_000027000"})
+    response = generate_from_image(prompt="robot", parent=parent, public_license_consent=True)
     assert preview.status_code == response.status_code == (404 if missing else 403)
 
 

@@ -12,7 +12,7 @@ import routers.monitor as monitor
 from auth import get_current_admin, get_current_user
 from conftest import FakeRedis
 from main import app
-from pipeline_registry import SKING_DDJ_V101C
+from pipeline_registry import SKING_DDJ_V131
 
 
 @pytest.fixture(autouse=True)
@@ -52,7 +52,7 @@ def set_membership(db, user, tier):
 def save_prices(client, user, **overrides):
     app.dependency_overrides[get_current_admin] = lambda: user
     response = client.post("/skin/api/monitor/model_prices", json={
-        "model_name": SKING_DDJ_V101C,
+        "model_name": SKING_DDJ_V131,
         "credits": 4,
         "free_credits": 12,
         "is_pro": False,
@@ -67,7 +67,7 @@ def submit_image(client, **overrides):
     image = io.BytesIO()
     Image.new("RGB", (768, 768), color="red").save(image, format="PNG")
     return client.post("/skin/api/generate", data={
-        "model_version": SKING_DDJ_V101C,
+        "model_version": SKING_DDJ_V131,
         "mode": "aigc_image_to_skin",
         "is_public": True,
         "public_license_consent": True,
@@ -85,32 +85,32 @@ def generation_io(monkeypatch):
 
 @pytest.mark.parametrize("is_pro", [False, True])
 def test_unconfigured_free_price_keeps_legacy_price(pricing_store, is_pro):
-    pricing_store.set(f"config:model_price:{SKING_DDJ_V101C}", 4)
-    assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C, is_pro=is_pro) == 4
+    pricing_store.set(f"config:model_price:{SKING_DDJ_V131}", 4)
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131, is_pro=is_pro) == 4
     assert backend_utils.get_model_credit_cost("z_image", is_pro=is_pro) == 0
     assert backend_utils.get_model_credit_cost(generate.LEGACY_SKIN_MODEL_VERSION, is_pro=is_pro) == 3
 
 
 def test_zero_free_price_is_not_treated_as_missing(pricing_store):
-    pricing_store.set(f"config:model_price:{SKING_DDJ_V101C}", 4)
-    pricing_store.set(f"config:model_free_price:{SKING_DDJ_V101C}", 0)
-    assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C) == 0
-    assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C, is_pro=True) == 4
+    pricing_store.set(f"config:model_price:{SKING_DDJ_V131}", 4)
+    pricing_store.set(f"config:model_free_price:{SKING_DDJ_V131}", 0)
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131) == 0
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131, is_pro=True) == 4
 
 
 def test_monitor_round_trip_and_legacy_updates(client, pricing_user, pricing_store):
     saved = save_prices(client, pricing_user)
     response = client.get("/skin/api/monitor/model_prices")
     assert response.status_code == 200
-    assert response.json()[SKING_DDJ_V101C] == {
+    assert response.json()[SKING_DDJ_V131] == {
         key: value for key, value in saved.items() if key != "model_name"
     }
-    assert pricing_store.get(f"config:model_price:{SKING_DDJ_V101C}") == b"4"
-    assert pricing_store.get(f"config:model_free_price:{SKING_DDJ_V101C}") == b"12"
+    assert pricing_store.get(f"config:model_price:{SKING_DDJ_V131}") == b"4"
+    assert pricing_store.get(f"config:model_free_price:{SKING_DDJ_V131}") == b"12"
 
     # An older admin client must not erase an already configured Free price.
     response = client.post("/skin/api/monitor/model_prices", json={
-        "model_name": SKING_DDJ_V101C,
+        "model_name": SKING_DDJ_V131,
         "credits": 6,
     })
     assert response.status_code == 200
@@ -121,7 +121,7 @@ def test_monitor_round_trip_and_legacy_updates(client, pricing_user, pricing_sto
 def test_monitor_legacy_save_without_override_uses_shared_price(client, pricing_user):
     app.dependency_overrides[get_current_admin] = lambda: pricing_user
     response = client.post("/skin/api/monitor/model_prices", json={
-        "model_name": SKING_DDJ_V101C,
+        "model_name": SKING_DDJ_V131,
         "credits": 4,
     })
     assert response.status_code == 200
@@ -148,42 +148,44 @@ def test_monitor_display_priority_round_trip_legacy_save_and_reset(client, prici
 def test_monitor_rejects_invalid_priority_without_changing_config(client, pricing_user, pricing_store, priority):
     save_prices(client, pricing_user, display_priority=10)
     response = client.post("/skin/api/monitor/model_prices", json={
-        "model_name": SKING_DDJ_V101C, "credits": 6, "is_pro": True,
+        "model_name": SKING_DDJ_V131, "credits": 6, "is_pro": True,
         "display_priority": priority,
     })
     assert response.status_code == 422
-    assert pricing_store.get(f"config:model_display_priority:{SKING_DDJ_V101C}") == b"10"
-    assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C, is_pro=True) == 4
-    assert not backend_utils.is_model_pro_exclusive(SKING_DDJ_V101C)
+    assert pricing_store.get(f"config:model_display_priority:{SKING_DDJ_V131}") == b"10"
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131, is_pro=True) == 4
+    assert not backend_utils.is_model_pro_exclusive(SKING_DDJ_V131)
 
 
 @pytest.mark.parametrize("stored,expected", [(None, 0), (b"invalid", 0), (b"-2", 0), (b"0", 0), (b"25", 25)])
 def test_display_priority_defaults_and_invalid_redis_values(pricing_store, stored, expected):
     if stored is not None:
-        pricing_store.set(f"config:model_display_priority:{SKING_DDJ_V101C}", stored)
-    assert backend_utils.get_model_display_priority(SKING_DDJ_V101C) == expected
+        pricing_store.set(f"config:model_display_priority:{SKING_DDJ_V131}", stored)
+    assert backend_utils.get_model_display_priority(SKING_DDJ_V131) == expected
 
 
 def test_display_priority_defaults_when_redis_is_unavailable(pricing_store, monkeypatch):
     monkeypatch.setattr(pricing_store, "get", Mock(side_effect=ConnectionError("Redis unavailable")))
-    assert backend_utils.get_model_display_priority(SKING_DDJ_V101C) == 0
+    assert backend_utils.get_model_display_priority(SKING_DDJ_V131) == 0
 
 
-def test_model_priority_sorts_catalog_and_keeps_pricing_tiers_adjacent(client, pricing_user):
-    legacy = generate.LEGACY_SKIN_MODEL_VERSION
+def test_model_priority_sorts_catalog_and_keeps_pricing_tiers_adjacent(client, pricing_user, monkeypatch):
+    # Sorting requires a second test model. Retired workers stay out of the live catalog.
+    second = "another_image_model"
+    monkeypatch.setattr(generate, "AVAILABLE_IMAGE_TO_SKIN_MODELS", [SKING_DDJ_V131, second])
     original_order = list(generate.AVAILABLE_IMAGE_TO_SKIN_MODELS)
-    save_prices(client, pricing_user, model_name=legacy, display_priority=100)
+    save_prices(client, pricing_user, model_name=second, display_priority=100)
     save_prices(client, pricing_user, display_priority=20)
     catalog = client.get("/skin/api/models").json()
-    assert catalog["image_to_skin_models"] == [legacy, SKING_DDJ_V101C]
+    assert catalog["image_to_skin_models"] == [second, SKING_DDJ_V131]
     assert [option["id"] for option in catalog["image_to_skin_options"]] == [
-        f"{model}:{tier}" for model in [legacy, SKING_DDJ_V101C] for tier in ["pro", "standard"]
+        f"{model}:{tier}" for model in [second, SKING_DDJ_V131] for tier in ["pro", "standard"]
     ]
     assert generate.AVAILABLE_IMAGE_TO_SKIN_MODELS == original_order
 
     save_prices(client, pricing_user, display_priority=100)
     assert client.get("/skin/api/models").json()["image_to_skin_models"] == original_order
-    save_prices(client, pricing_user, model_name=legacy, display_priority=0)
+    save_prices(client, pricing_user, model_name=second, display_priority=0)
     assert client.get("/skin/api/models").json()["image_to_skin_models"] == original_order
 
 
@@ -201,7 +203,9 @@ def test_combined_model_options_follow_auxiliary_priority(
     save_prices(client, pricing_user, model_name=generate.LEGACY_SKIN_MODEL_VERSION)
     catalog = client.get("/skin/api/models").json()
     assert catalog[list_key] == [other, base]
-    assert [option["id"] for option in catalog[options_key]] == [
+    assert catalog[options_key] == []
+    historical = generate.generation_model_options([generate.LEGACY_SKIN_MODEL_VERSION], catalog[list_key])
+    assert [option["id"] for option in historical] == [
         f"{aux} + {generate.LEGACY_SKIN_MODEL_VERSION}:{tier}"
         for aux in [other, base] for tier in ["pro", "standard"]
     ]
@@ -214,22 +218,22 @@ def test_monitor_rejects_invalid_prices_without_changing_config(
 ):
     save_prices(client, pricing_user)
     response = client.post("/skin/api/monitor/model_prices", json={
-        "model_name": SKING_DDJ_V101C,
+        "model_name": SKING_DDJ_V131,
         "credits": 4,
         "free_credits": 12,
         field: value,
         "is_pro": True,
     })
     assert response.status_code == status
-    assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C) == 12
-    assert backend_utils.get_model_credit_cost(SKING_DDJ_V101C, is_pro=True) == 4
-    assert not backend_utils.is_model_pro_exclusive(SKING_DDJ_V101C)
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131) == 12
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131, is_pro=True) == 4
+    assert not backend_utils.is_model_pro_exclusive(SKING_DDJ_V131)
 
 
 def test_monitor_prices_require_admin(client):
     assert client.get("/skin/api/monitor/model_prices").status_code in (401, 403)
     assert client.post("/skin/api/monitor/model_prices", json={
-        "model_name": SKING_DDJ_V101C, "credits": 4, "free_credits": 12,
+        "model_name": SKING_DDJ_V131, "credits": 4, "free_credits": 12,
     }).status_code in (401, 403)
 
 
@@ -241,8 +245,11 @@ def test_quote_and_charge_follow_active_membership(
 ):
     set_membership(db, pricing_user, tier)
     save_prices(client, pricing_user)
+    public = client.get("/api/credits/usage-example")
+    assert public.status_code == 200
+    assert public.json() == {"model": SKING_DDJ_V131, "credits": 12}
     quote = client.get("/skin/api/generation_credit_cost", params={
-        "model_version": SKING_DDJ_V101C,
+        "model_version": SKING_DDJ_V131,
         # The caller cannot choose their pricing tier.
         "is_pro": True,
     })
@@ -261,7 +268,7 @@ def test_quote_and_charge_follow_active_membership(
 
 
 @pytest.mark.parametrize("tier,cost", [("free", 15), ("pro-plus", 6)])
-def test_combined_models_use_same_membership_tier(
+def test_retired_model_quote_uses_membership_tier_without_billing(
     client, db, pricing_user, generation_io, tier, cost
 ):
     set_membership(db, pricing_user, tier)
@@ -278,10 +285,13 @@ def test_combined_models_use_same_membership_tier(
         **params, "prompt": "tiered pricing", "mode": "aigc_text_to_skin", "is_public": True,
         "public_license_consent": True,
     })
-    assert response.status_code == 200, response.text
+    assert response.status_code == 400
+    assert "Invalid model version" in response.json()["detail"]
     db.refresh(pricing_user)
-    assert pricing_user.credits == 100 - cost
-    assert db.get(models.GenerationLog, response.json()["id"]).credits_charged == cost
+    assert pricing_user.credits == 100
+    assert db.query(models.CreditLog).count() == 0
+    assert db.query(models.GenerationLog).count() == 0
+    generation_io.assert_not_called()
 
 
 def test_free_user_cannot_generate_with_only_pro_price_balance(
@@ -429,7 +439,8 @@ def test_combined_options_respect_pro_only_and_total_price(client, pricing_user,
     model = generate.LEGACY_SKIN_MODEL_VERSION
     save_prices(client, pricing_user, model_name=model, credits=4, free_credits=4, is_pro=pro_only_model == "skin")
     save_prices(client, pricing_user, model_name=aux, credits=pro_price, free_credits=free_price, is_pro=pro_only_model == "aux")
-    options = client.get("/skin/api/models").json()[key]
+    assert client.get("/skin/api/models").json()[key] == []
+    options = generate.generation_model_options([model], [aux])
     assert len(options) == (1 if pro_only_model or free_price == pro_price else 2)
     for option in options:
         if pro_only_model:
@@ -443,7 +454,7 @@ def test_combined_options_respect_pro_only_and_total_price(client, pricing_user,
 
 
 @pytest.mark.parametrize("tier,option,cost", [("free", "standard", 15), ("pro-plus", "pro", 6)])
-def test_combined_explicit_options_quote_and_charge(client, db, pricing_user, generation_io, tier, option, cost):
+def test_retired_explicit_options_quote_but_cannot_charge(client, db, pricing_user, generation_io, tier, option, cost):
     set_membership(db, pricing_user, tier)
     model = generate.LEGACY_SKIN_MODEL_VERSION
     save_prices(client, pricing_user, model_name=model)
@@ -454,16 +465,19 @@ def test_combined_explicit_options_quote_and_charge(client, db, pricing_user, ge
         **params, "prompt": "robot", "mode": "aigc_text_to_skin", "is_public": True,
         "public_license_consent": True,
     })
-    assert response.status_code == 200, response.text
+    assert response.status_code == 400
+    assert "Invalid model version" in response.json()["detail"]
     db.refresh(pricing_user)
-    assert pricing_user.credits == 100 - cost
-    assert db.get(models.GenerationLog, response.json()["id"]).credits_charged == cost
+    assert pricing_user.credits == 100
+    assert db.query(models.CreditLog).count() == 0
+    assert db.query(models.GenerationLog).count() == 0
+    generation_io.assert_not_called()
 
 
 @pytest.mark.parametrize("flag", ["is_pro", "under_maintenance"])
 @pytest.mark.parametrize("restricted_model", [generate.LEGACY_SKIN_MODEL_VERSION, "z_image"])
 def test_combined_standard_option_cannot_bypass_either_models_switches(
-    client, pricing_user, generation_io, flag, restricted_model
+    client, db, pricing_user, generation_io, flag, restricted_model
 ):
     model = generate.LEGACY_SKIN_MODEL_VERSION
     save_prices(client, pricing_user, model_name=model)
@@ -474,14 +488,19 @@ def test_combined_standard_option_cannot_bypass_either_models_switches(
         **params, "prompt": "robot", "mode": "aigc_text_to_skin", "is_public": True,
         "public_license_consent": True,
     })
-    assert response.status_code == 403
+    assert response.status_code == 400
+    assert "Invalid model version" in response.json()["detail"]
+    db.refresh(pricing_user)
+    assert pricing_user.credits == 100
+    assert db.query(models.CreditLog).count() == 0
+    assert db.query(models.GenerationLog).count() == 0
     generation_io.assert_not_called()
 
 
 @pytest.mark.parametrize("params,status", [
-    ({"model_version": SKING_DDJ_V101C, "pricing_tier": "invalid"}, 422),
+    ({"model_version": SKING_DDJ_V131, "pricing_tier": "invalid"}, 422),
     ({"model_version": "unknown-model", "pricing_tier": "pro"}, 400),
-    ({"model_version": SKING_DDJ_V101C, "aux_model_version": "z_image", "pricing_tier": "pro"}, 400),
+    ({"model_version": SKING_DDJ_V131, "aux_model_version": "z_image", "pricing_tier": "pro"}, 400),
 ])
 def test_invalid_pricing_options_are_rejected(
     client, pricing_user, generation_io, params, status
@@ -498,7 +517,7 @@ def test_open_tabs_can_submit_existing_options_after_prices_become_equal(
     set_membership(db, pricing_user, "pro-plus")
     save_prices(client, pricing_user)
     save_prices(client, pricing_user, free_credits=4)
-    params = {"model_version": SKING_DDJ_V101C, "pricing_tier": option}
+    params = {"model_version": SKING_DDJ_V131, "pricing_tier": option}
     quote = client.get("/skin/api/generation_credit_cost", params=params)
     assert quote.status_code == 200
     assert quote.json()["credits"] == 4
