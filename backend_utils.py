@@ -205,7 +205,9 @@ def award_daily_login_credits(db: Session, user: models.User):
         changed = False
 
         # 0. Due Pro cycle credit grant (personal 31-day rolling anchor)
-        if award_due_pro_cycle_credits(db, user, now=now_utc) > 0:
+        previous_remaining = user.pro_credit_grants_remaining
+        award_due_pro_cycle_credits(db, user, now=now_utc)
+        if user.pro_credit_grants_remaining != previous_remaining:
             changed = True
 
         if user.last_login_date != today_utc:
@@ -317,6 +319,9 @@ def award_subscription_credits(
         is_read=False,
     )
     db.add(notif)
+    # SessionLocal disables autoflush. A subsequent lock_balance() refresh
+    # must see this grant and its idempotency key within the same transaction.
+    db.flush()
     print(f"Awarded {granted_credits} Pro credits to user {user.id} ({pro_level}) for {subscription_id}")
     return True
 

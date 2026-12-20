@@ -225,3 +225,141 @@ def test_concurrent_checkout_return_and_webhook_fulfill_once(postgres, monkeypat
             if product == "extension":
                 assert datetime.fromisoformat(results[0]["pro_expires_at"]) == expiry + timedelta(days=93)
                 assert datetime.fromisoformat(results[0]["pro_credit_next_grant_at"]) == expiry
+
+
+@pytest.mark.parametrize("cycles", [2, 11])
+def test_catchup_rollback_replay_and_login_keep_ledger_in_sync(postgres, cycles):
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    now = datetime.now(timezone.utc)
+    with Session(engine, autoflush=False) as db:
+        user = db.get(models.User, "race-user")
+        user.pro_level = "pro-plus"
+        user.pro_expires_at = now + timedelta(days=25)
+        user.pro_credit_grants_remaining = cycles
+        user.pro_credit_next_grant_at = user.pro_expires_at - timedelta(days=31 * cycles)
+        db.commit()
+        db.refresh(user, with_for_update=True)
+        assert subscription_billing.award_due_pro_cycle_credits(db, user, now=now) == 90 * cycles
+        assert user.credits == 90 * cycles
+        db.rollback()
+        assert user.credits == 0 and user.pro_credit_grants_remaining == cycles
+        assert db.query(models.CreditLog).count() == db.query(models.ForumNotification).count() == 0
+        backend_utils.award_daily_login_credits(db, user)
+        backend_utils.award_daily_login_credits(db, user)
+        db.expire_all()
+        assert user.pro_credit_grants_remaining == 0 and user.pro_credit_next_grant_at is None
+        assert user.credits == 90 * cycles + 10 == sum(log.amount for log in db.query(models.CreditLog))
+        assert db.query(models.ForumNotification).filter_by(type="subscription_grant").count() == cycles
+
+
+def test_distinct_paid_renewals_refresh_preloaded_user_after_lock(postgres, monkeypatch):
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", lambda *args: None)
+    expiry = datetime.now(timezone.utc) + timedelta(days=10)
+    with Session(engine) as db:
+        user = db.get(models.User, "race-user")
+        user.pro_level, user.pro_expires_at = "pro-plus", expiry
+        db.commit()
+
+    barrier = threading.Barrier(2)
+
+    def pay(index):
+        with Session(engine, autoflush=False) as db:
+            user = db.get(models.User, "race-user")
+            assert user.pro_expires_at == expiry
+            session = {
+                "id": f"cs_renewal_{index}", "mode": "payment", "payment_status": "paid",
+                "currency": "usd", "amount_total": 800, "metadata": {
+                    "kind": "pro_pass", "user_id": user.id, "tier": "pro_plus", "pro_level": "pro-plus",
+                    "duration_days": "31", "cycles": "1", "amount_cents": "800",
+                },
+            }
+            barrier.wait(timeout=5)
+            return subscription_billing.fulfill_stripe_pro_session(db, session, expected_user_id=user.id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(pay, [1, 2]))
+    assert all(r["credits_awarded"] == 0 for r in results)
+    with Session(engine) as db:
+        user = db.get(models.User, "race-user")
+        assert user.pro_expires_at == expiry + timedelta(days=62)
+        assert user.pro_credit_next_grant_at == expiry and user.pro_credit_grants_remaining == 2
+        assert db.query(models.Order).filter_by(status="paid").count() == 2
+        assert db.query(models.CreditLog).count() == user.credits == 0
+
+
+def test_concurrent_compensation_recalculates_remaining_amount_inside_lock(postgres):
+    import asyncio
+    import inspect
+    from routers import monitor
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    with Session(engine) as db:
+        db.get(models.User, "race-user").credits = 110
+        db.add(models.Order(id="partial", user_id="race-user", order_type="subscription", status="paid",
+                            price=20, total_price=20, stripe_checkout_session_id="cs_partial"))
+        db.add(models.OrderItem(order_id="partial", model_type="pro-max-1m", price=20))
+        for amount, key in [(90, "subscription:cs_partial:old"), (20, "compensation:partial:1234")]:
+            db.add(models.CreditLog(user_id="race-user", amount=amount, action="subscription_grant",
+                                    idempotency_key=key))
+        db.commit()
+    barrier = threading.Barrier(2)
+
+    def compensate(_):
+        with Session(engine, autoflush=False) as db:
+            barrier.wait(timeout=5)
+            try:
+                result = asyncio.run(inspect.unwrap(monitor.compensate_subscription_credits)(None, "partial", db=db))
+                return result["compensated_credits"]
+            except HTTPException as exc:
+                assert exc.status_code == 400
+                return 0
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(compensate, range(2))) == [0, 170]
+    with Session(engine) as db:
+        audit = asyncio.run(inspect.unwrap(monitor.get_subscription_credit_audits)(None, db=db))
+        row, = audit["items"]
+        assert row["grant_status"] == "success" and not row["can_compensate"]
+        assert row["granted_credits"] == db.get(models.User, "race-user").credits == 280
+        assert db.query(models.CreditLog).filter_by(idempotency_key="compensation:partial:initial").one().amount == 170
+
+
+def test_credit_reconciliation_and_webhook_race_fulfill_once(postgres, monkeypatch):
+    import digital_checkout
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    now = datetime.now(timezone.utc)
+    session_id = "cs_" + "a" * 117
+    product = {"kind": "credits", "user_id": "race-user", "amount_cents": "500",
+               "credits": "50", "purchase_id": "digital-race"}
+    session = {"id": session_id, "mode": "payment", "payment_status": "paid",
+               "currency": "usd", "amount_total": 500, "metadata": product}
+    with Session(engine) as db:
+        db.add(models.DigitalCheckout(id=product["purchase_id"], user_id="race-user", state="pending",
+                                      stripe_checkout_session_id=session_id, product=product,
+                                      created_at=now, next_check_at=now))
+        db.commit()
+
+    barrier = threading.Barrier(2)
+
+    def fetch(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return session
+
+    monkeypatch.setattr("database.SessionLocal", sa.orm.sessionmaker(bind=engine, autoflush=False))
+    monkeypatch.setattr(digital_checkout.payment_utils, "get_stripe_checkout_session_api", fetch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sweep = pool.submit(digital_checkout.reconcile_digital_checkouts)
+        with Session(engine, autoflush=False) as db:
+            barrier.wait(timeout=5)
+            credit_payments.fulfill_stripe_credit_session(db, session)
+        sweep.result(timeout=10)
+    with Session(engine) as db:
+        assert db.query(models.DigitalCheckout).one().state == "fulfilled"
+        assert db.query(models.Order).one().stripe_checkout_session_id == session_id
+        assert db.get(models.User, "race-user").credits == db.query(models.CreditLog).one().amount == 50

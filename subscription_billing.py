@@ -10,6 +10,8 @@ import uuid
 from fastapi import HTTPException
 
 import backend_utils
+from account_deletion import ensure_user_writable
+from digital_checkout import create_tracked_checkout, lock_purchase, mark_fulfilled, require_review
 import generation_priority
 import models
 import payment_utils
@@ -253,10 +255,12 @@ def process_due_pro_credit_grants(batch_size: int = 50) -> int:
     for user_id in user_ids:
         with SessionLocal() as db:
             try:
-                user = db.query(models.User).filter_by(id=user_id).with_for_update().first()
+                user = db.query(models.User).filter_by(id=user_id).with_for_update().populate_existing().first()
                 if not user or user.is_deletion_frozen:
                     continue
-                if award_due_pro_cycle_credits(db, user, now=now) > 0 or user.pro_credit_grants_remaining == 0:
+                previous_remaining = user.pro_credit_grants_remaining
+                award_due_pro_cycle_credits(db, user, now=now)
+                if user.pro_credit_grants_remaining != previous_remaining:
                     db.commit()
                     processed += 1
             except Exception:
@@ -281,13 +285,13 @@ def create_pro_pass_checkout(
     return_url: str | None = None,
 ) -> dict:
     """Create a one-time Stripe Checkout Session for a manual Pro pass or prorated Pro-Max upgrade."""
-    user = db.query(models.User).filter_by(id=user_id).with_for_update().first()
+    user = db.query(models.User).filter_by(id=user_id).with_for_update().populate_existing().first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    ensure_user_writable(user)
     now = datetime.now(timezone.utc)
-    if award_due_pro_cycle_credits(db, user, now=now) > 0:
-        db.flush()
+    award_due_pro_cycle_credits(db, user, now=now)
 
     success_url = payment_utils.append_checkout_return_params(
         return_url,
@@ -318,7 +322,8 @@ def create_pro_pass_checkout(
         remaining_days = quote["remaining_days"]
         pass_ref = f"pro_upgrade:{user.id}:{remaining_days}d:{uuid.uuid4().hex[:8]}"
         try:
-            session = payment_utils.create_stripe_checkout_session_api(
+            session = create_tracked_checkout(
+                db, payment_utils.create_stripe_checkout_session_api,
                 mode="payment",
                 success_url=success_url,
                 cancel_url=cancel_url,
@@ -349,6 +354,9 @@ def create_pro_pass_checkout(
                     "amount_cents": str(amount_cents),
                     "upgrade_credits": str(upgrade_credits),
                     "remaining_days": str(remaining_days),
+                    "quoted_expiry": quote["expires_at"],
+                    "quoted_remaining_cycles": str(user.pro_credit_grants_remaining or 0),
+                    "quoted_next_grant": utc(user.pro_credit_next_grant_at).isoformat() if user.pro_credit_next_grant_at else "none",
                 },
                 payment_intent_data={
                     "statement_descriptor_suffix": "PRO",
@@ -362,7 +370,6 @@ def create_pro_pass_checkout(
         except payment_utils.StripeNotConfiguredError:
             raise HTTPException(status_code=503, detail="Payment service is not yet configured")
 
-        db.commit()
         session_id = session.get("id")
         checkout_url = session.get("url")
         if not isinstance(session_id, str) or not checkout_url:
@@ -404,7 +411,8 @@ def create_pro_pass_checkout(
 
     pass_ref = f"pro_pass:{user.id}:{tier}:{plan['duration_days']}d:{uuid.uuid4().hex[:8]}"
     try:
-        session = payment_utils.create_stripe_checkout_session_api(
+        session = create_tracked_checkout(
+            db, payment_utils.create_stripe_checkout_session_api,
             mode="payment",
             success_url=success_url,
             cancel_url=cancel_url,
@@ -447,7 +455,6 @@ def create_pro_pass_checkout(
     except payment_utils.StripeNotConfiguredError:
         raise HTTPException(status_code=503, detail="Payment service is not yet configured")
 
-    db.commit()
     session_id = session.get("id")
     checkout_url = session.get("url")
     if not isinstance(session_id, str) or not checkout_url:
@@ -542,10 +549,11 @@ def fulfill_stripe_pro_session(
     if currency != "usd" or actual_cents <= 0 or actual_cents != expected_cents:
         raise HTTPException(status_code=400, detail="Stripe payment amount or currency mismatch")
 
-    user = db.query(models.User).filter_by(id=owner_id).with_for_update().first()
+    user = db.query(models.User).filter_by(id=owner_id).with_for_update().populate_existing().first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    purchase = lock_purchase(db, session_payload)
     _bind_customer_if_safe(db, user, session_payload)
 
     existing = (
@@ -554,6 +562,9 @@ def fulfill_stripe_pro_session(
         .first()
     )
     if existing:
+        if existing.user_id != owner_id or existing.order_type != "subscription":
+            raise HTTPException(409, "Payment already belongs to a different order")
+        mark_fulfilled(purchase)
         db.commit()
         return {
             "status": "success",
@@ -566,12 +577,23 @@ def fulfill_stripe_pro_session(
             "pro_credit_grants_remaining": int(user.pro_credit_grants_remaining or 0),
         }
 
+    ensure_user_writable(user)
     now = datetime.now(timezone.utc)
     award_due_pro_cycle_credits(db, user, now=now)
     pi_id, charge_id, paid_at = _extract_pi_charge_and_paid_at(session_payload)
     amount_usd = float((Decimal(actual_cents) / Decimal(100)).quantize(Decimal("0.01")))
 
     if kind == "pro_upgrade":
+        if purchase:
+            expiry = utc(user.pro_expires_at)
+            next_grant = utc(user.pro_credit_next_grant_at)
+            if (
+                user.pro_level != "pro-plus" or not expiry or expiry <= now
+                or expiry.isoformat() != metadata["quoted_expiry"]
+                or str(user.pro_credit_grants_remaining or 0) != metadata["quoted_remaining_cycles"]
+                or (next_grant.isoformat() if next_grant else "none") != metadata["quoted_next_grant"]
+            ):
+                require_review(db, purchase, "upgrade_quote_changed")
         if metadata.get("to_level") != "pro-max":
             raise HTTPException(status_code=400, detail="Unsupported upgrade target")
         try:
@@ -584,6 +606,10 @@ def fulfill_stripe_pro_session(
         order = models.Order(
             user_id=user.id,
             order_type="subscription",
+            pro_grant_snapshot={
+                "kind": "upgrade", "immediate_credits": upgrade_credits,
+                "scheduled_cycles": int(user.pro_credit_grants_remaining or 0),
+            },
             status="paid",
             price=amount_usd,
             shipping_fee=0.0,
@@ -622,6 +648,7 @@ def fulfill_stripe_pro_session(
                 idempotency_key=f"pro_upgrade:{session_id}",
             )
         generation_priority.grant_pro_priority(db, user)
+        mark_fulfilled(purchase)
         db.commit()
         db.refresh(user)
         generation_priority.sync_after_payment(db, user.id)
@@ -653,6 +680,15 @@ def fulfill_stripe_pro_session(
     ):
         raise HTTPException(status_code=400, detail="Unsupported Pro pass plan or price mismatch")
 
+    current_exp = utc(user.pro_expires_at)
+    is_active = bool(current_exp and current_exp > now and user.pro_level in ("pro-plus", "pro-max"))
+    is_same_tier_extension = bool(is_active and user.pro_level == plan["pro_level"])
+
+    if purchase and is_active and not is_same_tier_extension:
+        # A different checkout may have activated a conflicting plan meanwhile.
+        if user.pro_level == "pro-max" or compute_pro_upgrade_quote(user, now=now).get("eligible"):
+            require_review(db, purchase, "pass_tier_changed")
+
     order = models.Order(
         user_id=user.id,
         order_type="subscription",
@@ -679,10 +715,11 @@ def fulfill_stripe_pro_session(
         )
     )
 
-    current_exp = utc(user.pro_expires_at)
-    is_active = bool(current_exp and current_exp > now and user.pro_level in ("pro-plus", "pro-max"))
-    is_same_tier_extension = bool(is_active and user.pro_level == plan["pro_level"])
-
+    order.pro_grant_snapshot = {
+        "kind": "extension" if is_same_tier_extension else "initial",
+        "immediate_credits": 0 if is_same_tier_extension else plan["bonus_credits_per_cycle"],
+        "scheduled_cycles": cycles if is_same_tier_extension else cycles - 1,
+    }
     base_time = current_exp if is_active else now
     user.pro_expires_at = base_time + timedelta(days=duration_days)
     if not (is_active and user.pro_level == "pro-max"):
@@ -718,6 +755,7 @@ def fulfill_stripe_pro_session(
                 user.pro_credit_next_grant_at = paid_at + timedelta(days=PRO_CYCLE_DAYS)
 
     generation_priority.grant_pro_priority(db, user)
+    mark_fulfilled(purchase)
     db.commit()
     db.refresh(user)
     generation_priority.sync_after_payment(db, user.id)

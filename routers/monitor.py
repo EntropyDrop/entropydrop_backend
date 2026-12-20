@@ -13,7 +13,7 @@ from models import (
     User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback,
     Collection, ShippingAddress, OrderItem, ForumPost, ForumComment,
     ForumPostLike, ForumNotification, CreditLog, AuthSession, SpaceApiKey,
-    SpaceAgentAuthorization,
+    SpaceAgentAuthorization, DigitalCheckout,
 )
 from account_deletion import (
     ensure_deletable_target,
@@ -27,7 +27,9 @@ from sqlalchemy import func
 from database import get_db
 from rate_limit import limiter, get_authenticated_or_remote_address
 from instance_monitor import list_backend_instance_history, list_backend_instance_metrics
-from subscription_billing import utc
+from subscription_billing import PRO_PASS_CATALOG, utc
+
+PASS_MODELS = {plan["model_type"] for plan in PRO_PASS_CATALOG.values()}
 
 router = APIRouter(
     prefix="/api/monitor",
@@ -824,6 +826,7 @@ def admin_delete_user_by_email(
     if order_ids:
         db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).delete(synchronize_session=False)
     db.query(Order).filter(Order.user_id == user_id).delete(synchronize_session=False)
+    db.query(DigitalCheckout).filter(DigitalCheckout.user_id == user_id).delete(synchronize_session=False)
     db.query(CreditLog).filter(CreditLog.user_id == user_id).delete(synchronize_session=False)
 
     # 7. Delete Forum Posts, Forum Comments, Forum Post Likes, and Notifications
@@ -1169,84 +1172,98 @@ async def get_sking_ddj_generations(
     }
 
 
-def _match_subscription_credit_log(
-    order: Order,
-    user: Optional[User],
-    user_credit_logs: List[CreditLog],
-    expected_credits: int,
-) -> tuple:
-    """
-    Match a paid subscription order to its corresponding CreditLog.
-    Returns (matched_credit_log, grant_status, status_message).
-    """
-    order_paid_time = order.paid_at or order.created_at
-    if order_paid_time and order_paid_time.tzinfo is None:
-        order_paid_time = order_paid_time.replace(tzinfo=timezone.utc)
+@router.get("/digital-checkouts")
+@limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
+def list_unsettled_digital_checkouts(
+    request: Request,
+    state: Literal["manual_review", "pending", "creating"] = "manual_review",
+    page: int = 1,
+    page_size: int = 50,
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Read-only work list. Never return the stored provider request."""
+    page, page_size = max(1, page), min(100, max(1, page_size))
+    query = db.query(DigitalCheckout).filter_by(state=state)
+    rows = query.order_by(DigitalCheckout.created_at, DigitalCheckout.id).offset(
+        (page - 1) * page_size
+    ).limit(page_size).all()
+    return {
+        "page": page, "page_size": page_size, "total_count": query.count(),
+        "items": [{
+            "purchase_id": row.id, "user_id": row.user_id,
+            "stripe_checkout_session_id": row.stripe_checkout_session_id,
+            "kind": row.product["kind"], "amount_cents": int(row.product["amount_cents"]),
+            "state": row.state, "reason": row.last_error, "created_at": row.created_at,
+            "next_check_at": row.next_check_at if state != "manual_review" else None,
+            "attempts": row.attempts,
+        } for row in rows],
+    }
 
-    # Filter logs belonging to this user
-    user_logs = [l for l in user_credit_logs if l.user_id == order.user_id and l.action == "subscription_grant"]
 
-    matched_log: Optional[CreditLog] = None
+def _ambiguous_payment_times(db, user_ids):
+    # Pre-pass invoices only recorded the subscription ID and exact payment
+    # timestamp. Check uniqueness across the whole account, even during search.
+    return set(db.query(Order.user_id, Order.paid_at).filter(
+        Order.user_id.in_(user_ids), Order.order_type == "subscription",
+        Order.paid_at.isnot(None),
+    ).group_by(Order.user_id, Order.paid_at).having(func.count() > 1).all())
 
-    # Priority 0: Explicit compensation log for this order
-    for log in user_logs:
-        if log.idempotency_key and f"compensation:{order.id}:" in log.idempotency_key:
-            matched_log = log
-            break
-        if log.source and f"Order {order.id}" in log.source:
-            matched_log = log
-            break
 
-    # Priority 1: Match by idempotency key containing paid_at ISO string (payment cycle key)
-    if not matched_log and order.paid_at:
-        paid_iso = order.paid_at.astimezone(timezone.utc).isoformat()
-        paid_date_str = paid_iso[:19]
-        for log in user_logs:
-            if log.idempotency_key and paid_date_str in log.idempotency_key:
-                matched_log = log
-                break
+def _subscription_grant_audit(order, item, logs, ambiguous_times):
+    """Reconcile only the immediate grant. Future cycles use independent keys."""
+    model = (item.model_type or "") if item else ""
+    legacy = model in ("pro-plus", "pro-max")
+    sid = order.stripe_checkout_session_id
+    snapshot = order.pro_grant_snapshot or {}
+    paid_at = utc(order.paid_at)
+    originals, supplements, historical = [], [], []
+    for log in logs:
+        key = log.idempotency_key or ""
+        source = log.source or ""
+        if key.startswith(f"compensation:{order.id}:") or (
+            not key and source.partition(":")[0] == f"Admin Compensation for Order {order.id}"
+        ):
+            supplements.append(log)
+        elif sid and (key.startswith(f"subscription:{sid}:") or key == f"pro_upgrade:{sid}" or (
+            not key and source.endswith(f": {sid}")
+        )):
+            originals.append(log)
+        elif (legacy and paid_at and key.startswith(("subscription:SUB-", "subscription:sub_"))
+              and key.endswith(f":{paid_at.isoformat()}")):
+            historical.append(log)
 
-    # Priority 2: Match by Stripe invoice/session ID or subscription ID in idempotency_key or source
-    if not matched_log:
-        identifiers = []
-        if order.stripe_checkout_session_id:
-            identifiers.append(order.stripe_checkout_session_id)
-        if order.stripe_payment_intent_id:
-            identifiers.append(order.stripe_payment_intent_id)
+    ambiguous = legacy and not originals and (order.user_id, order.paid_at) in ambiguous_times
+    if historical:
+        if len(historical) == 1 and not originals and (order.user_id, order.paid_at) not in ambiguous_times:
+            originals.extend(historical)
+        else:
+            ambiguous = True
 
-        for ident in identifiers:
-            for log in user_logs:
-                if (log.idempotency_key and ident in log.idempotency_key) or (log.source and ident in log.source):
-                    if order_paid_time and log.created_at:
-                        log_time = log.created_at if log.created_at.tzinfo else log.created_at.replace(tzinfo=timezone.utc)
-                        # Within 35 days (a billing cycle)
-                        if abs((log_time - order_paid_time).total_seconds()) <= 35 * 86400:
-                            matched_log = log
-                            break
-                    else:
-                        matched_log = log
-                        break
-            if matched_log:
-                break
-
-    # Priority 3: Proximity in time within 48 hours of payment
-    if not matched_log and order_paid_time:
-        best_diff = None
-        for log in user_logs:
-            if log.created_at:
-                log_time = log.created_at if log.created_at.tzinfo else log.created_at.replace(tzinfo=timezone.utc)
-                diff = abs((log_time - order_paid_time).total_seconds())
-                if diff <= 48 * 3600:
-                    if best_diff is None or diff < best_diff:
-                        best_diff = diff
-                        matched_log = log
-
-    if not matched_log:
-        return None, "missing", "扣款已确认，但缺少积分发放记录"
-    elif matched_log.amount >= expected_credits:
-        return matched_log, "success", "积分已成功发放"
+    expected = snapshot.get("immediate_credits")
+    if expected is None and not ambiguous:
+        # Without a snapshot, a modern pass with no initial grant may be
+        # an extension. Never infer an upgrade quote from the current tier.
+        if legacy or (originals and model in PASS_MODELS):
+            expected = 280 if model.startswith("pro-max") else 90
+    granted = sum(log.amount for log in originals + supplements)
+    if expected is None or ambiguous:
+        status, message = "manual_review", "Historical grant cannot be determined. Manual review required."
+    elif granted == expected:
+        status = "success"
+        message = "Scheduled for future cycles" if snapshot.get("kind") == "extension" else "Credits match"
+    elif not originals and not supplements:
+        status, message = "missing", "No immediate grant found"
     else:
-        return matched_log, "mismatch", f"实充积分({matched_log.amount})低于方案应充额度({expected_credits})"
+        status, message = "mismatch", f"Expected {expected} credits, found {granted}"
+
+    return {
+        "expected_credits": expected,
+        "granted_credits": granted,
+        "grant_status": status,
+        "status_message": message,
+        "can_compensate": status in ("missing", "mismatch") and granted < expected,
+    }, next(iter(supplements or originals), None)
 
 
 @router.get("/subscription-credit-audits")
@@ -1322,6 +1339,7 @@ async def get_subscription_credit_audits(
     for log in credit_logs:
         logs_by_user.setdefault(log.user_id, []).append(log)
 
+    ambiguous_times = _ambiguous_payment_times(db, user_ids)
     all_audited_items = []
     total_orders = len(matched_orders)
     success_count = 0
@@ -1333,27 +1351,19 @@ async def get_subscription_credit_audits(
         user = user_map.get(order.user_id)
         item = order_item_map.get(order.id)
 
-        # Plan type and expected credits
         item_model = (item.model_type or "") if item else ""
-        is_pro_max = item_model.startswith("pro-max") or (not item_model and user and user.pro_level == "pro-max")
-        expected_credits = 280 if is_pro_max else 90
+        is_pro_max = item_model.startswith("pro-max")
         plan_type = "pro-max" if is_pro_max else "pro-plus"
         plan_name = "Pro Max" if is_pro_max else "Pro Plus"
-
-        user_logs = logs_by_user.get(order.user_id, [])
-        matched_log, grant_status, status_message = _match_subscription_credit_log(
-            order, user, user_logs, expected_credits
+        audit, matched_log = _subscription_grant_audit(
+            order, item, logs_by_user.get(order.user_id, []), ambiguous_times
         )
-
-        granted_credits = matched_log.amount if matched_log else 0
         total_revenue += float(order.price or 0.0)
-
-        if grant_status == "success":
+        total_credits_granted += audit["granted_credits"]
+        if audit["grant_status"] == "success":
             success_count += 1
-            total_credits_granted += granted_credits
         else:
             anomaly_count += 1
-            total_credits_granted += granted_credits
 
         audit_record = {
             "order_id": order.id,
@@ -1369,10 +1379,8 @@ async def get_subscription_credit_audits(
             "price": float(order.price or 0.0),
             "paid_at": order.paid_at.isoformat() if order.paid_at else None,
             "created_at": order.created_at.isoformat() if order.created_at else None,
-            "expected_credits": expected_credits,
-            "granted_credits": granted_credits,
-            "grant_status": grant_status,
-            "status_message": status_message,
+            **audit,
+            "grant_snapshot": order.pro_grant_snapshot,
             "credit_log": {
                 "id": matched_log.id,
                 "amount": matched_log.amount,
@@ -1386,7 +1394,7 @@ async def get_subscription_credit_audits(
 
     # Filter by status
     if status_filter == "anomaly":
-        filtered_items = [item for item in all_audited_items if item["grant_status"] in ("missing", "mismatch")]
+        filtered_items = [item for item in all_audited_items if item["grant_status"] != "success"]
     elif status_filter == "success":
         filtered_items = [item for item in all_audited_items if item["grant_status"] == "success"]
     else:
@@ -1421,7 +1429,7 @@ async def compensate_subscription_credits(
     admin: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    order = db.query(Order).filter(Order.id == order_id).first()
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().populate_existing().first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.order_type != "subscription":
@@ -1433,40 +1441,25 @@ async def compensate_subscription_credits(
     if not user:
         raise HTTPException(status_code=404, detail="Associated user not found")
 
+    lock_balance(db, user)
     item = db.query(OrderItem).filter(OrderItem.order_id == order.id).first()
-    item_model = (item.model_type or "") if item else ""
-    expected_credits = 280 if (item_model.startswith("pro-max") or (not item_model and user.pro_level == "pro-max")) else 90
-
-    # Fetch user's credit logs
     user_logs = db.query(CreditLog).filter(
         CreditLog.user_id == user.id,
         CreditLog.action == "subscription_grant",
     ).all()
+    audit, _ = _subscription_grant_audit(order, item, user_logs, _ambiguous_payment_times(db, [user.id]))
+    if not audit["can_compensate"]:
+        raise HTTPException(status_code=400, detail=audit["status_message"])
 
-    matched_log, grant_status, _ = _match_subscription_credit_log(order, user, user_logs, expected_credits)
-    if grant_status == "success" and matched_log and matched_log.amount >= expected_credits:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Order already has full credits ({matched_log.amount}) granted in log {matched_log.id}"
-        )
-
-    already_granted = matched_log.amount if matched_log else 0
-    missing_credits = expected_credits - already_granted
-
-    if missing_credits <= 0:
-        raise HTTPException(status_code=400, detail="No missing credits to compensate")
-
+    missing_credits = audit["expected_credits"] - audit["granted_credits"]
     try:
-        lock_balance(db, user)
         user.credits = (user.credits or 0) + missing_credits
-
-        sub_id_ref = order.stripe_checkout_session_id or "Direct"
         comp_log = CreditLog(
             user_id=user.id,
             amount=missing_credits,
             action="subscription_grant",
-            source=f"Admin Compensation for Order {order.id}: {sub_id_ref}",
-            idempotency_key=f"compensation:{order.id}:{int(datetime.now(timezone.utc).timestamp())}",
+            source=f"Admin Compensation for Order {order.id}",
+            idempotency_key=f"compensation:{order.id}:initial",
         )
         db.add(comp_log)
         db.flush()

@@ -193,6 +193,10 @@ def get_user_deletion_blockers(
         )
         .count()
     )
+    unsettled_orders += db.query(models.DigitalCheckout).filter(
+        models.DigitalCheckout.user_id == user.id,
+        models.DigitalCheckout.state.in_(("creating", "pending", "manual_review")),
+    ).count()
     if unsettled_orders > 0:
         blockers.append(
             {

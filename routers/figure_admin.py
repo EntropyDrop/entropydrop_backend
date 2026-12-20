@@ -13,7 +13,7 @@ from database import get_db
 from figure_discounts import money, reprice_order
 from figure_orders import notify_order, process_refund
 import models
-from order_inventory import expire_order_checkout, lock_order, release_inventory
+from order_inventory import expire_order_checkout, lock_order, quantities, release_inventory, reserve_inventory
 from order_stickers import visible_publisher_snapshot
 from payment_utils import update_stripe_payment_intent_shipping_api
 from routers.order import order_response, presign_order_items
@@ -70,6 +70,7 @@ def admin_response(db, order):
     data = order_response(db, order).model_dump(mode="json")
     data.update(
         can_edit_cart_prices=can_edit_cart_prices(order),
+        inventory_consumed=order.inventory_consumed,
         figure_reviewed_by=order.figure_reviewed_by,
         refund_error=order.refund_error,
         stripe_refund_id=order.stripe_refund_id,
@@ -112,14 +113,16 @@ def list_orders(
     if stage == "review":
         query = query.filter(
             models.Order.status == "paid",
-            (models.Order.figure_review_status == "pending") | models.Order.figure_review_status.is_(None),
+            (models.Order.figure_review_status == "pending") | models.Order.figure_review_status.is_(None)
+            | ((models.Order.figure_review_status == "approved") & ~models.Order.inventory_consumed
+               & (models.Order.goods_status == "preparing")),
         )
     elif stage == "cart":
         query = query.filter_by(status="pending_payment", checkout_mode="cart")
         if cart_lookup:
             query = query.filter((models.Order.id == cart_lookup) | (models.Order.user_id == cart_lookup))
     elif stage == "production":
-        query = query.filter(models.Order.status == "paid", models.Order.figure_review_status == "approved")
+        query = query.filter_by(status="paid", figure_review_status="approved", inventory_consumed=True)
     elif stage == "shipping":
         query = query.filter(models.Order.status == "shipping")
     elif stage == "refunds":
@@ -178,17 +181,30 @@ def review_order(
     reason = req.reason.strip()
     if target == "rejected" and not reason:
         raise HTTPException(422, "A rejection reason is required")
-    if order.figure_review_status == target:
+    # Pre-fix approvals could enter preparing without any allocation.
+    unallocated = (
+        order.status == "paid" and order.figure_review_status == "approved"
+        and order.goods_status == "preparing" and not order.inventory_consumed
+    )
+    if order.figure_review_status == target and not unallocated:
         return admin_response(db, order)
-    if order.status != "paid" or order.figure_review_status not in (None, "pending"):
+    if order.status != "paid" or (order.figure_review_status not in (None, "pending") and not unallocated):
         raise HTTPException(409, "Only paid orders awaiting review can be reviewed")
+    if target == "approved" and not order.inventory_consumed:
+        if not quantities(db, order):
+            raise HTTPException(409, "No order items to allocate")
+        reserve_inventory(db, order)
+        order.inventory_consumed = True
+        order.inventory_reserved = False
+        order.inventory_reserved_until = None
     order.figure_review_status = target
     order.figure_review_reason = reason or None
     order.figure_reviewed_by = admin.id
     order.figure_reviewed_at = datetime.now(timezone.utc)
     if target == "approved":
         order.goods_status = "preparing"
-        notify_order(db, order, "approved")
+        if not unallocated:
+            notify_order(db, order, "approved")
     else:
         order.goods_status = "rejected"
         order.status = "refund_pending"
@@ -244,6 +260,8 @@ def update_fulfillment(order_id: str, req: FulfillmentRequest, db: Session = Dep
         return admin_response(db, order)
     sync_stripe_tracking = False
     if req.stage == "printing" and order.status == "paid" and order.goods_status == "preparing":
+        if not order.inventory_consumed:
+            raise HTTPException(409, "Inventory must be allocated before production")
         order.goods_status = "printing"
     elif req.stage == "shipping" and order.status == "paid" and order.goods_status == "printing":
         carrier = (req.shipping_carrier or "").strip() or None
@@ -272,6 +290,8 @@ def production_source(order_id: str, item_id: str, db: Session = Depends(get_db)
     order = figure_order(db, order_id)
     if order.figure_review_status != "approved" or order.status not in ("paid", "shipping", "completed"):
         raise HTTPException(409, "An approved paid order is required for production")
+    if not order.inventory_consumed:
+        raise HTTPException(409, "Inventory must be allocated before production")
     item = db.query(models.OrderItem).filter_by(id=item_id, order_id=order.id).first()
     if not item:
         raise HTTPException(404, "Order item not found")

@@ -296,3 +296,38 @@ def test_stripe_refund_transport_has_fixed_amount_idempotency_and_timeout(monkey
     assert encoded["amount"] == "6000"
     assert args["headers"]["Idempotency-Key"] == "stable-request-key"
     assert args["timeout"] == payment_utils.STRIPE_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize("legacy_approval", [False, True])
+def test_backorder_must_allocate_all_units_before_production(client, db, context, legacy_approval):
+    order, cfg = context["order"], context["cfg"]
+    order.inventory_consumed = False
+    order.goods_status = "preparing" if legacy_approval else "awaiting_stock"
+    order.figure_review_status = "approved" if legacy_approval else "pending"
+    cfg.stock = 1  # Two units are needed.
+    db.commit()
+    path = "/api/figure/orders/figure-order/fulfillment"
+    assert client.get("/api/figure/orders?stage=production").json()["items"] == []
+    assert client.post(path, json={"stage": "printing"}).status_code == 409
+    assert review(client, decision="approve").status_code == 409
+    db.rollback()
+    assert cfg.stock == 1 and not order.inventory_consumed
+    cfg.stock = 2
+    db.commit()
+    for _ in range(2):
+        assert review(client, decision="approve").status_code == 200
+    db.expire_all()
+    assert cfg.stock == 0 and order.inventory_consumed and not order.inventory_reserved
+    assert client.post(path, json={"stage": "printing"}).status_code == 200
+
+
+def test_backorder_refund_does_not_restock_unallocated_units(client, db, context):
+    order, cfg = context["order"], context["cfg"]
+    order.inventory_consumed = False
+    order.goods_status = "awaiting_stock"
+    cfg.stock = 0
+    db.commit()
+    assert review(client, decision="reject", reason="Unavailable").json()["status"] == "refunded"
+    db.expire_all()
+    assert cfg.stock == 0
+    context["post"].assert_called_once()

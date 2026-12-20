@@ -35,6 +35,10 @@ def snapshot_address(db, order):
         order.address_snapshot = schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json")
 
 
+class InsufficientStock(HTTPException):
+    """Only inventory shortages may become paid backorders."""
+
+
 def reserve_inventory(db, order):
     snapshot_address(db, order)
     if order.order_type != "print" or order.inventory_reserved:
@@ -49,7 +53,7 @@ def reserve_inventory(db, order):
                 models.ModelSalesLimit.stock >= count,
             ).update({models.ModelSalesLimit.stock: models.ModelSalesLimit.stock - count}, synchronize_session=False)
             if changed != 1:
-                raise HTTPException(status_code=409, detail=f"Insufficient stock for {model_type}")
+                raise InsufficientStock(status_code=409, detail=f"Insufficient stock for {model_type}")
         order.inventory_reserved = True
         order.inventory_reserved_until = datetime.now(timezone.utc) + timedelta(minutes=30)
         db.flush()
@@ -79,6 +83,12 @@ def checkout_closed_unpaid(session):
     )
 
 
+class CheckoutAlreadyPaid(HTTPException):
+    def __init__(self, session):
+        super().__init__(409, "Checkout already paid. Refresh the order before trying again.")
+        self.session = session
+
+
 def expire_order_checkout(order):
     """Caller holds the order lock. Only detach a session Stripe can no longer charge."""
     session_id = order.stripe_checkout_session_id
@@ -86,12 +96,14 @@ def expire_order_checkout(order):
         return
     try:
         session = expire_stripe_checkout_session_api(session_id)
-    except (RequestException, StripeNotConfiguredError):
+    except (RequestException, TimeoutError, StripeNotConfiguredError):
         # An already expired session, a competing payment, or a lost response.
         try:
-            session = get_stripe_checkout_session_api(session_id, expand=["payment_intent"])
-        except (RequestException, StripeNotConfiguredError) as exc:
+            session = get_stripe_checkout_session_api(session_id, expand=["payment_intent.latest_charge"])
+        except (RequestException, TimeoutError, StripeNotConfiguredError) as exc:
             raise HTTPException(503, "Could not verify checkout expiration") from exc
+    if session.get("id") == session_id and session.get("payment_status") == "paid":
+        raise CheckoutAlreadyPaid(session)
     if session.get("id") != session_id or not checkout_closed_unpaid(session):
         raise HTTPException(409, "Checkout could not be closed. Refresh the order before trying again.")
     order.stripe_checkout_session_id = None

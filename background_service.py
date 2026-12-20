@@ -7,6 +7,7 @@ from redis import Redis
 
 from config import settings
 from routers import generate, order, ledger
+import digital_checkout
 import generation_priority
 import subscription_billing
 
@@ -66,6 +67,7 @@ async def run_background_tasks() -> None:
 
     from skin_withdrawal import start_withdrawal_job
     tasks = [
+        asyncio.create_task(digital_checkout.start_digital_checkout_job(), name="digital-checkout-job"),
         asyncio.create_task(subscription_billing.start_pro_credit_grant_job(), name="pro-credit-grant-job"),
         asyncio.create_task(generation_priority.start_pro_priority_job(), name="pro-priority-job"),
         asyncio.create_task(start_withdrawal_job(), name="skin-withdrawal-job"),

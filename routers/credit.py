@@ -11,6 +11,7 @@ import auth
 import backend_utils
 from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
 from database import get_db
+from digital_checkout import create_tracked_checkout
 import models
 from payment_utils import (
     StripeNotConfiguredError,
@@ -77,6 +78,7 @@ def get_credit_packages():
 def purchase_credits(
     request: Request,
     req: CreditPurchaseRequest,
+    db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
     """Create a Stripe Checkout Session for a digital credit purchase."""
@@ -97,7 +99,8 @@ def purchase_credits(
     purchase_ref = f"credit:{current_user.id}:{credits}:{uuid.uuid4().hex[:8]}"
 
     try:
-        session = create_stripe_checkout_session_api(
+        session = create_tracked_checkout(
+            db, create_stripe_checkout_session_api,
             mode="payment",
             success_url=success_url,
             cancel_url=cancel_url,

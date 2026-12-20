@@ -271,3 +271,41 @@ def test_compensate_subscription_credits(client, db, admin_user):
     finally:
         if get_current_admin in app.dependency_overrides:
             del app.dependency_overrides[get_current_admin]
+
+
+@pytest.mark.parametrize("model", ["pro-max-upgrade", "pro-max-1m", "pro-plus-1y"])
+def test_no_guess_for_historical_pass_or_upgrade(client, db, admin_user, monkeypatch, model):
+    monkeypatch.setitem(app.dependency_overrides, get_current_admin, lambda: admin_user)
+    paid_at = datetime.now(timezone.utc)
+    order = models.Order(id="historical", user_id=admin_user.id, order_type="subscription", status="paid",
+                         paid_at=paid_at, price=20, total_price=20, stripe_checkout_session_id="cs_pass")
+    db.add(order)
+    db.add(models.OrderItem(order_id=order.id, model_type=model, price=20))
+    for key in (f"subscription:cs_pass_extra:{paid_at.isoformat()}", f"pro_cycle:{admin_user.id}:{paid_at.isoformat()}",
+                "compensation:historical2:1234"):
+        db.add(models.CreditLog(user_id=admin_user.id, action="subscription_grant", amount=90, idempotency_key=key))
+    db.commit()
+    path = "/api/monitor/subscription-credit-audits"
+    row, = client.get(path + "?status_filter=anomaly").json()["items"]
+    assert row["grant_status"] == "manual_review" and row["expected_credits"] is None
+    assert row["granted_credits"] == 0 and not row["can_compensate"]
+    assert client.post(f"{path}/{order.id}/compensate").status_code == 400
+    assert db.query(models.CreditLog).count() == 3
+
+
+def test_identical_legacy_payment_times_remain_ambiguous_under_search(client, db, admin_user, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, get_current_admin, lambda: admin_user)
+    now = datetime.now(timezone.utc)
+    for i in range(2):
+        order = models.Order(id=f"old{i}", user_id=admin_user.id, order_type="subscription", status="paid",
+                             paid_at=now, price=20, total_price=20, stripe_checkout_session_id=f"in_legacy_{i}")
+        db.add(order)
+        db.add(models.OrderItem(order_id=order.id, model_type="pro-max", price=20))
+    db.add(models.CreditLog(user_id=admin_user.id, action="subscription_grant", amount=90,
+                            idempotency_key=f"subscription:SUB-OLD:{now.isoformat()}"))
+    db.commit()
+    path = "/api/monitor/subscription-credit-audits"
+    row, = client.get(path + "?search=old1").json()["items"]
+    assert row["grant_status"] == "manual_review" and not row["can_compensate"]
+    assert client.post(f"{path}/old1/compensate").status_code == 400
+    assert admin_user.credits == 0

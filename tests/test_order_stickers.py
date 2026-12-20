@@ -89,6 +89,7 @@ def test_private_order_copy_and_sticker_survive_source_withdrawal_and_profile_re
     order = db.query(models.Order).filter_by(id=data["id"]).one()
     order.status = "paid"
     order.figure_review_status = "approved"
+    order.inventory_consumed = True
     db.commit()
     app.dependency_overrides[auth.get_current_admin] = lambda: db.query(models.User).filter_by(id="1").one()
     for item in data["items"]:
@@ -122,7 +123,12 @@ def test_production_source_requires_admin_approval_item_ownership_and_complete_s
     app.dependency_overrides[auth.get_current_admin] = lambda: db.query(models.User).filter_by(id="1").one()
     assert client.get(path).status_code == 409
     order = db.query(models.Order).filter_by(id=data["id"]).one()
-    order.status = "paid"; order.figure_review_status = "approved"; db.commit()
+    order.status = "paid"
+    order.figure_review_status = "approved"
+    db.commit()
+    assert client.get(path).status_code == 409
+    order.inventory_consumed = True
+    db.commit()
     assert client.get(path).status_code == 200
     assert client.get(f"/api/figure/orders/{data['id']}/items/not-an-item/production-source").status_code == 404
     item = db.query(models.OrderItem).filter_by(id=item_id).one()
@@ -210,6 +216,7 @@ def test_sticker_visibility_uses_purchase_snapshot_even_for_existing_orders(clie
     order = db.query(models.Order).filter_by(id=data["id"]).one()
     order.status = "paid"
     order.figure_review_status = "approved"
+    order.inventory_consumed = True
     db.delete(source)
     db.commit()
     app.dependency_overrides[auth.get_current_admin] = lambda: db.query(models.User).filter_by(id="1").one()

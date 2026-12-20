@@ -404,7 +404,7 @@ def test_payment_winning_hold_expiry_on_an_old_cart_is_reconciled(db, account, m
     assert order.status == "paid" and order.inventory_consumed and cfg.stock == 0
 
 
-def test_payment_network_wait_does_not_block_other_requests(account, monkeypatch):
+def test_payment_network_wait_does_not_block_other_requests(client, account, monkeypatch):
     import httpx
     import threading
     started = threading.Event()
@@ -425,3 +425,51 @@ def test_payment_network_wait_does_not_block_other_requests(account, monkeypatch
                 release.set()
                 assert (await slow).status_code == 200
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome,code", [
+    ("timeout", 503), ("processing", 409), ("mismatch", 409), ("expired", 200), ("paid", 409),
+])
+def test_cancel_reconciles_checkout_before_releasing_hold(client, db, account, monkeypatch, outcome, code):
+    order, cfg, _ = print_order(db, account)
+    reserve_inventory(db, lock_order(db, order.id))
+    db.commit()
+    sid = order.stripe_checkout_session_id
+    expire = MagicMock(side_effect=TimeoutError())
+    session = stripe_session(order, "paid" if outcome == "paid" else "unpaid")
+    if outcome == "processing":
+        session.update(status="complete", payment_intent={"status": "processing"})
+    if outcome in ("expired", "mismatch"):
+        session.update(status="expired", id=sid if outcome == "expired" else "cs_other")
+    fetch = MagicMock(return_value=session, side_effect=TimeoutError() if outcome == "timeout" else None)
+    monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
+    monkeypatch.setattr("order_inventory.get_stripe_checkout_session_api", fetch)
+    url = f"/api/orders/{order.id}/cancel"
+    assert client.put(url).status_code == code
+    db.expire_all()
+    if outcome == "expired":
+        assert order.status == "cancelled" and not order.stripe_checkout_session_id
+        assert not order.inventory_reserved and cfg.stock == 1
+        assert client.put(url).status_code == 200
+        assert cfg.stock == 1
+    elif outcome == "paid":
+        assert order.status == "paid" and order.inventory_consumed and cfg.stock == 0
+        assert order.stripe_checkout_session_id == sid
+    else:
+        assert order.status == "pending_payment" and order.stripe_checkout_session_id == sid
+        assert order.inventory_reserved and cfg.stock == 0
+    expire.assert_called_once_with(sid)
+    fetch.assert_called_once()
+
+
+def test_address_conflict_is_not_treated_as_stock_shortage(db, account, monkeypatch):
+    order, cfg, _ = print_order(db, account)
+    order.address_snapshot = None
+    order.address_id = "deleted"
+    db.commit()
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: stripe_session(order))
+    with pytest.raises(HTTPException, match="address") as exc:
+        orders.complete_order_payment(db, lock_order(db, order.id), order.stripe_checkout_session_id)
+    assert exc.value.status_code == 409
+    db.rollback()
+    assert order.status == "pending_payment" and not order.inventory_consumed and cfg.stock == 1

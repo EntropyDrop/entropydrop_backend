@@ -280,6 +280,25 @@ class ShippingAddress(Base):
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
 
 
+class DigitalCheckout(Base):
+    """Durable purchase intent, retained separately from paid orders."""
+    __tablename__ = "digital_checkouts"
+    __table_args__ = (
+        Index("ix_digital_checkouts_due", "state", "next_check_at"),
+    )
+
+    id = Column(String(32), primary_key=True)
+    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    stripe_checkout_session_id = Column(String(120), unique=True)
+    product = Column(JSON, nullable=False)
+    creation_params = Column(JSON(none_as_null=True))
+    state = Column(String(20), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    next_check_at = Column(DateTime(timezone=True), nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(String(64))
+
+
 class Order(Base):
     """Order model"""
     __tablename__ = "orders"
@@ -288,6 +307,7 @@ class Order(Base):
     user_id = Column(String(16), index=True, nullable=False)
     address_id = Column(String(16), index=True, nullable=True) # Shipping address ID (none for subscriptions)
     address_snapshot = Column(JSON, nullable=True)
+    pro_grant_snapshot = Column(JSON(none_as_null=True))
     shipping_source = Column(String(20), nullable=False, default="address_book", server_default="address_book")
     checkout_mode = Column(String(20), nullable=False, default="cart", server_default="cart")
     inventory_reserved = Column(Boolean, nullable=False, default=False, server_default="0")
@@ -541,7 +561,7 @@ class CreditLog(Base):
     user_id = Column(String(16), index=True, nullable=False)
     amount = Column(Integer, nullable=False)
     action = Column(String(50), nullable=False)
-    source = Column(String(100), nullable=True)
+    source = Column(String(128), nullable=True)
     idempotency_key = Column(String(180), nullable=True, unique=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
 

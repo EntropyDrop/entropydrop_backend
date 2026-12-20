@@ -7,6 +7,7 @@ import re
 from fastapi import HTTPException
 
 from credit_balance import lock_balance
+from digital_checkout import lock_purchase, mark_fulfilled
 import models
 import schemas
 
@@ -176,6 +177,7 @@ def fulfill_stripe_credit_session(
         raise HTTPException(status_code=404, detail="User not found")
 
     lock_balance(db, user)
+    purchase = lock_purchase(db, session_payload)
     customer_id = session_payload.get("customer")
     if isinstance(customer_id, dict):
         customer_id = customer_id.get("id")
@@ -197,6 +199,7 @@ def fulfill_stripe_credit_session(
         .first()
     )
     if existing:
+        mark_fulfilled(purchase)
         db.commit()
         return {
             "credits_awarded": existing.amount,
@@ -215,8 +218,10 @@ def fulfill_stripe_credit_session(
     db.add(log)
     db.flush()
     payment = verified_credit_order(session_payload, log)
-    if payment:
-        db.add(payment)
+    if not payment:
+        raise HTTPException(400, "Credit payment could not be verified")
+    db.add(payment)
+    mark_fulfilled(purchase)
     db.commit()
     db.refresh(user)
     return {

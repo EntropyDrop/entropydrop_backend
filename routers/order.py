@@ -36,6 +36,8 @@ import models
 from order_inventory import (
     checkout_closed_unpaid,
     expire_inventory_holds,
+    CheckoutAlreadyPaid,
+    InsufficientStock,
     expire_order_checkout,
     lock_order,
     release_inventory,
@@ -249,6 +251,11 @@ def complete_order_payment(db, order: models.Order, session_id: Optional[str]):
         raise HTTPException(status_code=400, detail="Order is not in pending payment status")
 
     payload = get_stripe_checkout_session_api(session_id, expand=["payment_intent.latest_charge"])
+    return _record_order_payment(db, order, payload)
+
+
+def _record_order_payment(db, order, payload):
+    """Validate a provider response while holding the pending order lock."""
     _validate_stripe_session_for_order(order, payload)
     if payload.get("payment_status") != "paid":
         raise HTTPException(status_code=400, detail="Stripe payment is not completed")
@@ -256,9 +263,7 @@ def complete_order_payment(db, order: models.Order, session_id: Optional[str]):
     backordered = False
     try:
         reserve_inventory(db, order)
-    except HTTPException as exc:
-        if exc.status_code != 409:
-            raise
+    except InsufficientStock:
         backordered = True
 
     order.capture_started = True
@@ -852,6 +857,13 @@ def cancel_order(
     if order.status not in ["pending_payment"]:
         raise HTTPException(status_code=400, detail="Current order status cannot be cancelled")
 
+    if order.capture_started:
+        raise HTTPException(409, "Payment is being reconciled; order cannot be cancelled yet")
+    try:
+        expire_order_checkout(order)
+    except CheckoutAlreadyPaid as exc:
+        _record_order_payment(db, order, exc.session)
+        raise
     release_inventory(db, order)
     if getattr(order, "payment_method", "usd") == "credits":
         refund_order_credits(db, order, reason=f"Figure Order Cancelled: {order.id}")
