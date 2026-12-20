@@ -2060,3 +2060,37 @@ def test_retired_v104b_rejects_new_generation_requests(client):
     )
     assert response.status_code == 400
     assert "Invalid model version combination" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("fmt, mime, suffix", [
+    ("PNG", "image/png", "png"), ("JPEG", "image/jpeg", "jpg"), ("WEBP", "image/webp", "webp"),
+    ("GIF", None, None), ("invalid", None, None), ("truncated", None, None),
+])
+def test_generate_uses_decoded_image_type(client, db, monkeypatch, fmt, mime, suffix):
+    from unittest.mock import Mock
+    from pipeline_registry import SKING_DDJ_V131
+
+    data = io.BytesIO()
+    Image.new("RGB", (768, 768), color="red").save(data, format=fmt if fmt.isupper() else "PNG")
+    payload = data.getvalue()
+    if fmt == "invalid":
+        payload = b"not an image"
+    elif fmt == "truncated":
+        payload = payload[:len(payload) // 2]
+    store, enqueue = Mock(), Mock()
+    monkeypatch.setattr(routers.generate, "upload_to_s3", store)
+    monkeypatch.setattr(routers.generate, "enqueue_generation_task", enqueue)
+    response = client.post(
+        "/skin/api/generate",
+        data={"mode": "aigc_image_to_skin", "model_version": SKING_DDJ_V131, "public_license_consent": "true"},
+        files={"file": ("source.png", payload, "application/octet-stream")},
+    )
+    if mime:
+        assert response.status_code == 200, response.text
+        assert store.call_args.args[1].endswith("." + suffix)
+        assert store.call_args.args[3] == enqueue.call_args.args[2] == mime
+    else:
+        assert response.status_code == 400
+        store.assert_not_called()
+        enqueue.assert_not_called()
+        assert db.query(GenerationLog).count() == 0

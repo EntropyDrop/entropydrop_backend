@@ -14,11 +14,16 @@ without a URL continue to work without an action button.
 ## Local Development
 
 ```bash
-python -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+python -m pip check
 cp .env.example .env
 ```
+
+The service and its Docker image use Python 3.12. Development requirements include
+the production requirements. Keep the environment outside the Docker build context.
+Run database migrations before starting the updated API and worker.
 
 Start local infrastructure:
 
@@ -50,7 +55,7 @@ and `.local/` directories.
 Preview changes for an existing frontend build with read-only S3 access.
 
 ```bash
-venv/bin/python scripts/frontend_assets.py ../entropydrop_frontend/dist --bucket "$AWS_FRONTEND_BUCKET_NAME" --region "$AWS_REGION"
+.venv/bin/python scripts/frontend_assets.py ../entropydrop_frontend/dist --bucket "$AWS_FRONTEND_BUCKET_NAME" --region "$AWS_REGION"
 ```
 
 The local release script calls `scripts.frontend_assets.sync_frontend_resources(bucket_name, region, dist_dir)`
@@ -96,6 +101,38 @@ Old assets stay available to tabs running the previous version.
 - Subscription audits compare immediate grants and all supplements against the order snapshot. Same-tier extensions schedule future credits. Historical orders with uncertain entitlement require manual review. Only a confirmed positive shortfall allows compensation.
 - For an existing digital purchase, `GET /api/orders/{id}/payment-status` verifies ownership and reads the associated Stripe payment, refunds and dispute status before receipt download. Do not treat an unavailable or inconsistent response as proof of payment. This read-only check cannot issue a refund, reverse credits or change Pro access. Review those actions separately when handling refunds and disputes.
 - Exercise the payment gates, return path and receipt checks with `tests/test_monitor.py`, `tests/test_order_checkout.py` and `tests/test_digital_payment_status.py`. Run PostgreSQL concurrency checks only against disposable databases selected by `REVIEW_POSTGRES_URL`.
+
+### Digital checkout reviews
+
+Revision `0ea1bc4689df` adds the operator history to each purchase. A signed
+digital checkout event triggers a fresh Stripe session lookup with
+`payment_intent.latest_charge` expanded. Only a recorded review or a completed
+outcome is acknowledged. Lookup failures remain retryable. Browser confirmation
+continues to report HTTP 409 when review is required.
+
+Use **Monitor → Digital checkout reviews** or
+`POST /api/monitor/digital-checkouts/{purchase_id}/resolve`. Each decision needs
+an admin account and a short `note` containing a case reference. Omit payment
+details and personal data. Supply `session_id` when recovering a missing binding.
+
+| Action | Required evidence | Result |
+| --- | --- | --- |
+| `retry` | Matching purchase and settled Stripe charge, no refund or active or lost dispute | Run the original fulfillment checks. A changed quote stays under review. |
+| `close` | Closed unpaid session, confirmed full refund or lost dispute | Record the terminal state without granting anything or initiating a refund. |
+| `no_session` | Creation outcome unknown, no session bound and the operator independently confirmed no payment in Stripe | Record the negative lookup. A late paid event reopens the case for review. |
+
+Partial refunds and unresolved disputes remain under review. A decision records
+the operator ID, timestamp, reason, session ID, action and note. Refresh the list
+after a conflict. The API rejects stale decisions and never accepts a manual amount.
+
+### Public image handling
+
+Generation accepts a single 768 × 768 PNG, JPEG or WebP. Collection uploads
+require a single 64 × 64 PNG. The backend verifies and decodes images before
+storing them, deriving the file extension and content type from the image.
+Character selections resolve to an owned, public, active asset. Forum covers and
+inline images must use the configured public HTTPS CDN or bucket and the
+`forum/temp/` or `forum/active/` prefix.
 
 ## Model credit pricing
 

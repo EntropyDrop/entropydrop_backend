@@ -34,7 +34,11 @@ def paid_session(metadata):
     return {
         "id": "cs_recovery", "mode": "payment", "payment_status": "paid", "status": "complete",
         "currency": "usd", "amount_total": int(metadata["amount_cents"]), "metadata": dict(metadata),
-        "payment_intent": {"id": "pi_recovery", "latest_charge": {"id": "ch_recovery"}},
+        "payment_intent": {"id": "pi_recovery", "status": "succeeded", "latest_charge": {
+            "id": "ch_recovery", "payment_intent": "pi_recovery", "status": "succeeded",
+            "currency": "usd", "amount_captured": int(metadata["amount_cents"]),
+            "amount_refunded": 0, "disputed": False,
+        }},
     }
 
 
@@ -237,3 +241,204 @@ def test_due_cycle_already_recorded_advances_schedule_on_worker_retry(db, buyer,
     assert buyer.credits == 90 and db.query(models.CreditLog).count() == 1
     assert buyer.pro_credit_grants_remaining == 1
     assert subscription_billing.utc(buyer.pro_credit_next_grant_at) == first + timedelta(days=31)
+
+
+def send_checkout(client, monkeypatch, payload, event="checkout.session.completed"):
+    import json
+    from test_webhooks import sign_stripe_body
+    monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", "fixture-only")
+    raw = json.dumps({"type": event, "data": {"object": payload}}).encode()
+    return client.post("/api/webhooks/stripe", content=raw, headers={
+        "content-type": "application/json", "stripe-signature": sign_stripe_body(raw, "fixture-only"),
+    })
+
+
+@pytest.mark.parametrize("kind", ["credits", "initial"])
+@pytest.mark.parametrize("outcome", ["paid", "refunded", "disputed", "missing", "mismatch", "amount", "incomplete", "unavailable"])
+def test_webhook_uses_authoritative_charge(client, db, buyer, monkeypatch, kind, outcome):
+    checkout = create(client, monkeypatch, kind)
+    session = paid_session(checkout.call_args.kwargs["metadata"])
+    event = {**session, "payment_intent": "pi_recovery"}
+    charge = session["payment_intent"]["latest_charge"]
+    if outcome in ("refunded", "disputed"):
+        charge[outcome] = True
+    elif outcome == "missing":
+        session["payment_intent"]["latest_charge"] = "ch_recovery"
+    elif outcome == "mismatch":
+        session["id"] = "cs_other"
+    elif outcome == "amount":
+        charge["amount_captured"] = 1
+    elif outcome == "incomplete":
+        del charge["disputed"]
+    retrieve = Mock(return_value=session)
+    if outcome == "unavailable":
+        retrieve.side_effect = TimeoutError()
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", retrieve)
+    monkeypatch.setattr("routers.credit.get_stripe_checkout_session_api", retrieve)
+    monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", retrieve)
+    responses = [send_checkout(client, monkeypatch, event, name)
+                 for name in ("checkout.session.completed", "checkout.session.async_payment_succeeded")]
+    retrieve.assert_called_with("cs_recovery", expand=["payment_intent.latest_charge"])
+    db.expire_all()
+    purchase = db.query(models.DigitalCheckout).one()
+    if outcome == "paid":
+        assert all(res.status_code == 200 for res in responses)
+        assert db.query(models.Order).one().stripe_charge_id == "ch_recovery"
+        assert db.query(models.CreditLog).count() == 1
+        assert purchase.state == "fulfilled"
+        return
+    assert not db.query(models.Order).count() and not db.query(models.CreditLog).count()
+    if outcome in ("refunded", "disputed"):
+        assert all(res.status_code == 200 and res.json()["status"] == "manual_review" for res in responses)
+        assert purchase.state == "manual_review" and purchase.last_error == "refund_or_dispute"
+        assert send_capture(client, kind).status_code == 409
+    else:
+        assert all(res.status_code >= 400 for res in responses)
+        assert purchase.state == "pending"
+
+
+def send_capture(client, kind):
+    route = "/api/credits/capture" if kind == "credits" else "/api/orders/subscription/activate"
+    return client.post(route, json={"session_id": "cs_recovery"})
+
+
+def test_webhook_acknowledges_only_committed_reviews(client, db, buyer, monkeypatch):
+    buyer.pro_level = "pro-plus"
+    buyer.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=27)
+    db.commit()
+    checkout = create(client, monkeypatch, "upgrade")
+    buyer.pro_expires_at += timedelta(days=31)
+    db.commit()
+    session = paid_session(checkout.call_args.kwargs["metadata"])
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", Mock(return_value=session))
+    for _ in range(2):
+        assert send_checkout(client, monkeypatch, session).json() == {"status": "manual_review"}
+    assert db.query(models.DigitalCheckout).one().last_error == "upgrade_quote_changed"
+    session["metadata"]["purchase_id"] = "other"
+    assert send_checkout(client, monkeypatch, session).status_code == 409
+    assert not db.query(models.Order).count()
+
+
+@pytest.fixture
+def review_case(client, db, buyer, monkeypatch):
+    checkout = create(client, monkeypatch, "credits")
+    row = db.query(models.DigitalCheckout).one()
+    row.state, row.last_error = "manual_review", "fulfillment_conflict"
+    db.commit()
+    session = paid_session(checkout.call_args.kwargs["metadata"])
+    lookup = Mock(return_value=session)
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lookup)
+    monkeypatch.setattr(payment_utils, "get_stripe_charge_items_api", Mock(return_value={"data": [], "has_more": False}))
+    return row, session, f"/api/monitor/digital-checkouts/{row.id}/resolve"
+
+
+@pytest.mark.parametrize("outcome", ["retry", "refunded", "unpaid", "lost", "won"])
+def test_admin_review_is_verified_atomic_and_audited(client, db, buyer, review_case, outcome, monkeypatch):
+    row, session, url = review_case
+    charge = session["payment_intent"]["latest_charge"]
+    retry = outcome in ("retry", "won")
+    if outcome == "unpaid":
+        session.update(status="expired", payment_status="unpaid", payment_intent=None)
+    elif outcome == "refunded":
+        charge.update(refunded=True, amount_refunded=500)
+        payment_utils.get_stripe_charge_items_api.return_value["data"] = [{
+            "charge": charge["id"], "id": "re_1", "amount": 500, "currency": "usd", "status": "succeeded",
+        }]
+    elif outcome in ("lost", "won"):
+        charge.update(disputed=True)
+        payment_utils.get_stripe_charge_items_api.side_effect = lambda cid, resource: {
+            "has_more": False, "data": [] if resource == "refunds" else [
+                {"id": "dp_1", "charge": cid, "status": outcome}
+            ],
+        }
+    body = {"action": "retry" if retry else "close", "note": "Checked case 42"}
+    response = client.post(url, json=body)
+    assert response.status_code == 200, response.text
+    db.refresh(row)
+    expected = {"unpaid": "expired", "lost": "dispute_lost", "refunded": "refunded"}.get(outcome, "fulfilled")
+    assert response.json()["state"] == row.state == expected
+    assert row.creation_params is None
+    entry, = row.review_history
+    assert entry["note"] == body["note"] and entry["admin_id"] == buyer.id
+    assert entry["action"] == body["action"] and entry["reason"] == "fulfillment_conflict"
+    assert not any(r["code"] == "unsettled_orders" for r in get_user_deletion_blockers(db, buyer))
+    assert client.post(url, json=body).status_code == 409
+    if outcome in ("lost", "refunded"):
+        assert send_checkout(client, monkeypatch, session).json() == {"status": expected}
+    assert db.query(models.CreditLog).count() == db.query(models.Order).count() == int(retry)
+
+
+@pytest.mark.parametrize("issue", ["unpaid_open", "attempt_close_paid", "wrong_user", "partial", "changing", "unavailable"])
+def test_review_never_silently_discards_or_grants(client, db, review_case, issue):
+    row, session, url = review_case
+    action = "retry"
+    if issue == "unpaid_open":
+        session.update(status="open", payment_status="unpaid")
+        action = "close"
+    elif issue == "wrong_user":
+        session["metadata"]["user_id"] = "someone-else"
+    elif issue == "partial":
+        session["payment_intent"]["latest_charge"]["amount_refunded"] = 100
+        payment_utils.get_stripe_charge_items_api.return_value["data"] = [{
+            "charge": "ch_recovery", "id": "re_1", "amount": 100, "currency": "usd", "status": "succeeded",
+        }]
+        action = "close"
+    elif issue == "attempt_close_paid":
+        action = "close"
+    elif issue == "changing":
+        def concurrent_review(*args, **kwargs):
+            row.last_error = "changed_during_provider_lookup"
+            db.commit()
+            return session
+        payment_utils.get_stripe_checkout_session_api.side_effect = concurrent_review
+    else:
+        payment_utils.get_stripe_checkout_session_api.side_effect = TimeoutError()
+    response = client.post(url, json={"action": action, "note": "Reviewed claim"})
+    assert response.status_code == (503 if issue == "unavailable" else 409), response.text
+    db.refresh(row)
+    assert row.state == "manual_review" and not row.review_history
+    assert not db.query(models.Order).count() and not db.query(models.CreditLog).count()
+
+
+def test_review_requires_admin_and_documentation(client, db, review_case, monkeypatch):
+    row, _, url = review_case
+    for body in ({"action": "retry", "note": "   "}, {"action": "force", "note": "checked"},
+                 {"action": "retry", "note": "checked", "amount": 1}):
+        assert client.post(url, json=body).status_code == 422
+    assert client.post(url, json={"action": "no_session", "note": "checked"}).status_code == 409
+    monkeypatch.delitem(app.dependency_overrides, auth.get_current_admin)
+    assert client.post(url, json={"action": "retry", "note": "checked"}).status_code in (401, 403)
+    payment_utils.get_stripe_checkout_session_api.assert_not_called()
+    assert row.state == "manual_review"
+
+
+def test_review_without_session_keeps_late_payment_visible(client, db, buyer, monkeypatch):
+    checkout = create(client, monkeypatch, "credits", lose_response=True)
+    row = sweep(db, minutes=420)
+    monkeypatch.setitem(app.dependency_overrides, auth.get_current_admin, lambda: db.get(models.User, "digital-buyer"))
+    url = f"/api/monitor/digital-checkouts/{row.id}/resolve"
+    assert client.post(url, json={"action": "retry", "note": "Reviewed case"}).status_code == 409
+    result = client.post(url, json={"action": "no_session", "note": "Case 23 no matching session at provider"})
+    assert result.json()["state"] == "failed"
+    session = paid_session(checkout.call_args.kwargs["metadata"])
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", Mock(return_value=session))
+    assert send_checkout(client, monkeypatch, session).json() == {"status": "manual_review"}
+    db.refresh(row)
+    assert row.last_error == "late_payment" and row.stripe_checkout_session_id == session["id"]
+    assert not db.query(models.Order).count()
+
+
+def test_incomplete_charge_is_retryable_on_both_return_and_sweep(client, db, buyer, monkeypatch):
+    checkout = create(client, monkeypatch, "credits")
+    session = paid_session(checkout.call_args.kwargs["metadata"])
+    charge = session["payment_intent"]["latest_charge"]
+    del charge["amount_refunded"]
+    fetch = Mock(return_value=session)
+    monkeypatch.setattr("routers.credit.get_stripe_checkout_session_api", fetch)
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", fetch)
+    assert send_capture(client, "credits").status_code == 503
+    assert sweep(db).state == "pending"
+    assert not db.query(models.CreditLog).count()
+    charge["amount_refunded"] = 0
+    assert sweep(db, minutes=10).state == "fulfilled"
+    assert db.query(models.CreditLog).one().amount == 50

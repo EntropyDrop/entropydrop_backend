@@ -313,13 +313,13 @@ class FeedbackCreate(BaseModel):
 class ForumPostCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=100)
     content: str = Field(..., min_length=1, max_length=10000)
-    category: str = Field("discussions", max_length=50) # 'discussions' or 'showcase'
+    category: Literal["discussions", "showcase"] = "discussions"
     body_type: Optional[str] = Field(None, max_length=50)
     multi_color_type: Optional[str] = Field(None, max_length=50)
     image: Optional[str] = Field(None, max_length=500)
 
 class ForumPostUpdate(BaseModel):
-    category: Optional[str] = Field(None, max_length=50)
+    category: Optional[Literal["discussions", "showcase"]] = None
     title: Optional[str] = Field(None, min_length=1, max_length=100)
 
 class PrintSettings(BaseModel):

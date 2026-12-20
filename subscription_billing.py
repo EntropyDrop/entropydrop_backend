@@ -517,6 +517,7 @@ def fulfill_stripe_pro_session(
     session_payload: dict,
     *,
     expected_user_id: str | None = None,
+    dispute_cleared: bool = False,
     is_webhook: bool = False,
 ) -> dict:
     """Idempotently fulfill a paid manual Pro pass (`pro_pass`) or prorated upgrade (`pro_upgrade`)."""
@@ -553,7 +554,7 @@ def fulfill_stripe_pro_session(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    purchase = lock_purchase(db, session_payload)
+    purchase = lock_purchase(db, session_payload, dispute_cleared=dispute_cleared)
     _bind_customer_if_safe(db, user, session_payload)
 
     existing = (

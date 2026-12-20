@@ -1,10 +1,13 @@
 import os
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import get_db
+from media_validation import public_media_key
+from s3_utils import get_s3_url
 from config import allowed_web_origins, settings
 import models
 import schemas
@@ -283,26 +286,23 @@ def update_minecraft_skin(
     current_user: models.User = Depends(auth.get_current_user)
 ):
     if req.skin_url:
-        from urllib.parse import urlparse
-        path = req.skin_url
-        if path.startswith("http"):
-            path = urlparse(path).path.lstrip('/')
-            if 'generations/' in path:
-                path = 'generations/' + path.split('generations/', 1)[1]
-        
+        path = public_media_key(req.skin_url, allow_key=True)
+        if not path:
+            raise HTTPException(404, "Skin not found")
+        canonical = get_s3_url(path, is_public=True)
+        candidates = {path, canonical, req.skin_url}
+
         # Resolve EntropyDrop skins so ownership and visibility are enforced
         # server-side even if a client bypasses the MCModal UI.
         log = db.query(models.GenerationLog).filter(
             (
-                (models.GenerationLog.result == req.skin_url) |
-                (models.GenerationLog.edited_result == req.skin_url) |
-                (models.GenerationLog.image_to_skin_edited_result == req.skin_url) |
-                (models.GenerationLog.result == path) |
-                (models.GenerationLog.edited_result == path) |
-                (models.GenerationLog.image_to_skin_edited_result == path)
+                models.GenerationLog.result.in_(candidates) |
+                models.GenerationLog.edited_result.in_(candidates) |
+                models.GenerationLog.image_to_skin_edited_result.in_(candidates)
             ),
-            models.GenerationLog.is_deleted == False,
-        ).first()
+            models.GenerationLog.is_deleted.is_(False),
+            models.GenerationLog.withdrawal.is_(None),
+        ).with_for_update().first()
 
         if not log:
             raise HTTPException(
@@ -322,7 +322,7 @@ def update_minecraft_skin(
                 detail="Cannot set a private skin as character"
             )
 
-    current_user.skin_url = req.skin_url
+    current_user.skin_url = canonical if req.skin_url else None
     if req.skin_type is not None:
         current_user.skin_type = "slim" if req.skin_type.lower() in ["slim", "alex"] else "strong"
     db.commit()
@@ -332,6 +332,7 @@ def update_minecraft_skin(
 def get_my_credit_history(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    direction: Literal["all", "income", "expense"] = "all",
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
@@ -339,8 +340,12 @@ def get_my_credit_history(
     query = db.query(models.CreditLog).filter(
         models.CreditLog.user_id == current_user.id
     )
+    if direction == "income":
+        query = query.filter(models.CreditLog.amount > 0)
+    elif direction == "expense":
+        query = query.filter(models.CreditLog.amount < 0)
     total = query.count()
-    logs = query.order_by(models.CreditLog.created_at.desc()).offset(skip).limit(page_size).all()
+    logs = query.order_by(models.CreditLog.created_at.desc(), models.CreditLog.id.desc()).offset(skip).limit(page_size).all()
 
     # Reuse the campaign URL saved on the recipient's notification for each gift.
     gift_log_ids = [log.id for log in logs if log.action == "system_gift"]

@@ -9,6 +9,7 @@ from requests import HTTPError
 
 from account_deletion import ensure_user_writable
 from config import settings
+from digital_payment_status import fulfillment_charge
 from models import DigitalCheckout, User
 from order_inventory import checkout_closed_unpaid
 import payment_utils
@@ -79,15 +80,23 @@ def _finish(db, purchase_id, state, error=None):
     db.commit()
 
 
+class ReviewRecorded(HTTPException):
+    """Only a durable review outcome may be acknowledged by the webhook."""
+
+    def __init__(self, state="manual_review"):
+        self.state = state
+        super().__init__(409, "Payment requires manual review." if state == "manual_review" else "Payment already closed.")
+
+
 def require_review(db, purchase, reason):
     """Stop automatic attempts while retaining the payment for manual action."""
     purchase.state = "manual_review"
     purchase.last_error = reason
     db.commit()
-    raise HTTPException(409, "Payment requires manual review.")
+    raise ReviewRecorded()
 
 
-def lock_purchase(db, session):
+def lock_purchase(db, session, *, dispute_cleared=False):
     """Caller holds the user lock. Legacy checkouts predate purchase IDs."""
     meta = session["metadata"]
     purchase_id = meta.get("purchase_id")
@@ -97,7 +106,14 @@ def lock_purchase(db, session):
     else:
         query = query.filter_by(stripe_checkout_session_id=session["id"])
     purchase = query.with_for_update().populate_existing().first()
+    intent = session.get("payment_intent")
+    charge = intent.get("latest_charge") if isinstance(intent, dict) else None
+    reversed_charge = isinstance(charge, dict) and (
+        (charge.get("disputed") and not dispute_cleared) or charge.get("refunded") or charge.get("amount_refunded")
+    )
     if not purchase and not purchase_id:
+        if reversed_charge:
+            raise HTTPException(409, "Legacy payment requires manual review")
         return None
     if (
         not purchase or purchase.stripe_checkout_session_id not in (None, session["id"])
@@ -106,16 +122,23 @@ def lock_purchase(db, session):
     ):
         raise HTTPException(409, "Checkout does not match the recorded purchase")
     # A delayed signed event can resolve a previously lost creation response.
-    if purchase.state not in (*ACTIVE, "fulfilled") and purchase.last_error != "create_outcome_unknown":
-        raise HTTPException(409, "Purchase requires manual review")
+    if purchase.state == "manual_review":
+        if purchase.last_error != "create_outcome_unknown":
+            raise ReviewRecorded()
+    elif purchase.state in ("refunded", "dispute_lost") and purchase.review_history:
+        raise ReviewRecorded(purchase.state)
+    elif purchase.state not in (*ACTIVE, "fulfilled"):
+        if purchase.state == "failed" and purchase.last_error == "no_session_confirmed":
+            # A late payment takes precedence over the operator's earlier negative lookup.
+            purchase.stripe_checkout_session_id = session["id"]
+            require_review(db, purchase, "late_payment")
+        raise HTTPException(409, "Checkout is closed")
     purchase.stripe_checkout_session_id = session["id"]
     purchase.creation_params = None
-    intent = session.get("payment_intent")
-    charge = intent.get("latest_charge") if isinstance(intent, dict) else None
-    if purchase.state != "fulfilled" and isinstance(charge, dict) and (
-        charge.get("disputed") or charge.get("refunded") or charge.get("amount_refunded")
-    ):
-        require_review(db, purchase, "refund_or_dispute")
+    if purchase.state != "fulfilled":
+        fulfillment_charge(session)
+        if reversed_charge:
+            require_review(db, purchase, "refund_or_dispute")
     return purchase
 
 

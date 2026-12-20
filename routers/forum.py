@@ -13,6 +13,7 @@ import auth
 from database import get_db
 from s3_utils import s3_client, get_cdn_url
 from config import settings
+from media_validation import forum_image_url
 from redis import Redis
 from rate_limit import limiter, get_authenticated_or_remote_address
 
@@ -425,19 +426,6 @@ def confirm_temp_images(content: str, image_url: Optional[str] = None) -> tuple[
 
 def validate_post_content(content: str, category: str):
     import re
-    from urllib.parse import urlparse
-    from config import settings
-    
-    # 1. Identify allowed hosts
-    allowed_hosts = {"example.com", "cdn.example.com", "localhost"}
-    if settings.AWS_CDN_DOMAIN:
-        allowed_hosts.add(settings.AWS_CDN_DOMAIN.lower())
-    if settings.AWS_BUCKET_NAME:
-        bucket = settings.AWS_BUCKET_NAME.lower()
-        allowed_hosts.add(f"{bucket}.s3.amazonaws.com")
-        if settings.AWS_REGION:
-            allowed_hosts.add(f"{bucket}.s3.{settings.AWS_REGION.lower()}.amazonaws.com")
-            
     # 2. Raw HTML is not allowed in user-authored forum markdown.
     if re.search(r'<\s*/?\s*[a-zA-Z][^>]*>', content):
         raise HTTPException(
@@ -459,21 +447,8 @@ def validate_post_content(content: str, category: str):
     
     # 5. Check for external images
     for img_url in all_images:
-        img_url = img_url.strip()
-        parsed = urlparse(img_url)
-        if parsed.netloc:
-            host = parsed.netloc.lower()
-            if ":" in host:
-                host_name = host.split(":")[0]
-            else:
-                host_name = host
-                
-            if host_name not in allowed_hosts and not any(host_name.endswith(f".{h}") for h in allowed_hosts):
-                raise HTTPException(
-                    status_code=400,
-                    detail="External images are not allowed. / 不允许使用外部图片。"
-                )
-                
+        forum_image_url(img_url.strip())
+
     # 6. Remove all valid images from the content to inspect what's left
     temp_content = re.sub(r'!\[.*?\]\(.*?\)', '', content)
     
@@ -514,7 +489,8 @@ async def create_post(
     validate_post_content(req.content, req.category)
 
     # Move temp images to active in S3 and rewrite URLs
-    content, image = confirm_temp_images(req.content, req.image)
+    cover = forum_image_url(req.image) if req.image is not None else None
+    content, image = confirm_temp_images(req.content, cover)
 
     tags = []
     if req.body_type:

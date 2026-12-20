@@ -25,6 +25,7 @@ from account_deletion import (
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from database import get_db
+from digital_review import ReviewDecision, resolve_checkout
 from rate_limit import limiter, get_authenticated_or_remote_address
 from instance_monitor import list_backend_instance_history, list_backend_instance_metrics
 from subscription_billing import PRO_PASS_CATALOG, utc
@@ -1196,9 +1197,21 @@ def list_unsettled_digital_checkouts(
             "kind": row.product["kind"], "amount_cents": int(row.product["amount_cents"]),
             "state": row.state, "reason": row.last_error, "created_at": row.created_at,
             "next_check_at": row.next_check_at if state != "manual_review" else None,
-            "attempts": row.attempts,
+            "attempts": row.attempts, "review_history": row.review_history or [],
         } for row in rows],
     }
+
+
+@router.post("/digital-checkouts/{purchase_id}/resolve")
+@limiter.limit(MONITOR_WRITE_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
+def resolve_digital_checkout(
+    request: Request,
+    purchase_id: str,
+    decision: ReviewDecision,
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    return resolve_checkout(db, purchase_id, decision, admin.id)
 
 
 def _ambiguous_payment_times(db, user_ids):

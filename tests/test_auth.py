@@ -103,7 +103,8 @@ def test_update_username(client, db):
 
     app.dependency_overrides.clear()
 
-def test_update_minecraft_skin(client, db):
+def test_update_minecraft_skin(client, db, monkeypatch):
+    monkeypatch.setattr("routers.auth.settings.AWS_CDN_DOMAIN", "cdn.example.test")
     user = User(
         id="4",
         email="test4@example.com",
@@ -124,7 +125,7 @@ def test_update_minecraft_skin(client, db):
     assert response.status_code == 422
 
     # Valid payload should succeed with slim model
-    new_skin_url = "https://s3.amazonaws.com/mybucket/skins/123.png"
+    new_skin_url = "https://cdn.example.test/skins/123.png"
     skin_log = GenerationLog(
         id="authskinlog123",
         prompt="owned skin",
@@ -462,6 +463,34 @@ def test_get_my_credit_history(client, db):
     app.dependency_overrides.clear()
 
 
+def test_credit_history_filters_before_count_and_pagination(client, db):
+    from main import app
+    from models import CreditLog
+
+    user = User(id="filter-user", email="filter@example.test", username="FilterUser")
+    db.add(user)
+    now = datetime.now(timezone.utc)
+    db.add_all([
+        CreditLog(id=f"debit-{n}", user_id=user.id, amount=-1, action="generation", created_at=now)
+        for n in range(16)
+    ])
+    db.add(CreditLog(id="income", user_id=user.id, amount=10, action="daily_login", created_at=now - timedelta(days=1)))
+    db.commit()
+    app.dependency_overrides[get_current_user] = lambda: user
+    try:
+        path = "/skin/api/users/me/credits/history?page_size=15"
+        assert client.get(path).json()["total"] == 17
+        income = client.get(path + "&direction=income").json()
+        assert income["total"] == 1
+        assert [item["id"] for item in income["items"]] == ["income"]
+        expense = client.get(path + "&direction=expense&page=2").json()
+        assert expense["total"] == 16
+        assert [item["amount"] for item in expense["items"]] == [-1]
+        assert client.get(path + "&direction=invalid").status_code == 422
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
 def test_credit_history_campaign_links_are_scoped_to_recipient_and_gift(client, db):
     from main import app
     from models import CreditLog, ForumNotification
@@ -594,10 +623,18 @@ def test_update_minecraft_skin_restrictions(client, db, withdrawal_storage):
     assert response.status_code == 400
     assert "Cannot set a private skin" in response.json()["detail"]
 
+    route = "/skin/api/users/me/minecraft_skin"
+    assert client.post(route, json={"skin_url": "https://other.example.test/generations/public_skin.png"}).status_code == 404
+    pub_log.withdrawal = {"action": "delete"}
+    db.commit()
+    assert client.post(route, json={"skin_url": pub_log.result}).status_code == 404
+    pub_log.withdrawal = None
+    db.commit()
+
     # Try setting public skin -> should succeed
     response = client.post("/skin/api/users/me/minecraft_skin", json={"skin_url": "generations/public_skin.png"})
     assert response.status_code == 200
-    assert response.json()["skin_url"] == "generations/public_skin.png"
+    assert response.json()["skin_url"] == "https://cdn.example.test/generations/public_skin.png"
 
     # Soft-delete the log -> should clear the character
     response = client.delete("/skin/api/logs/publog123")

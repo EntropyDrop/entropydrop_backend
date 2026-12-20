@@ -22,6 +22,7 @@ id_ed25519
 .coverage
 .cache/
 venv/
+.venv/
 tools/
 *.md
 .DS_Store

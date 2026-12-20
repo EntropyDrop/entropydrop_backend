@@ -166,10 +166,15 @@ def subscriber(db, client, monkeypatch):
         "payment_intent": {
             "id": "pi_priority",
             "created": paid_ts,
-            "latest_charge": {"id": "ch_priority"},
+            "status": "succeeded",
+            "latest_charge": {
+                "id": "ch_priority", "payment_intent": "pi_priority", "status": "succeeded",
+                "currency": "usd", "amount_captured": 800, "amount_refunded": 0, "disputed": False,
+            },
         },
     }
     monkeypatch.setattr(order, "get_stripe_checkout_session_api", lambda *a, **kw: session_obj)
+    monkeypatch.setattr("payment_utils.get_stripe_checkout_session_api", lambda *a, **kw: session_obj)
     monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
     return user, session_obj
 

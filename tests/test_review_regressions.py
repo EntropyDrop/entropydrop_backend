@@ -51,7 +51,12 @@ def paid_pro_pass(user, session_id="cs_review_pass", when=None, payment_status="
         "payment_intent": {
             "id": f"pi_{session_id}",
             "created": paid_ts,
-            "latest_charge": {"id": f"ch_{session_id}"},
+            "status": "succeeded",
+            "latest_charge": {
+                "id": f"ch_{session_id}", "payment_intent": f"pi_{session_id}",
+                "status": "succeeded", "currency": "usd", "amount_captured": 800,
+                "amount_refunded": 0, "disputed": False,
+            },
         },
     }
 
@@ -64,6 +69,7 @@ def test_subscription_repeated_activation_and_webhook_share_cycle(client, db, ac
     monkeypatch.setattr("routers.webhooks.settings.STRIPE_WEBHOOK_SECRET", sig_material)
     payload = paid_pro_pass(account, session_id="cs_rev_1")
     monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: payload)
+    monkeypatch.setattr("payment_utils.get_stripe_checkout_session_api", lambda *a, **kw: payload)
     monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
     for _ in range(2):
         assert client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_rev_1"}).status_code == 200

@@ -8,7 +8,6 @@ from fastapi import HTTPException
 import models
 import payment_utils
 import schemas
-from credit_payments import STRIPE_CREDIT_SOURCE, STRIPE_SESSION_ID
 
 
 def _require(condition):
@@ -34,7 +33,7 @@ def _charge_items(charge_id, resource):
         yield item
 
 
-def _refund_summary(charge: dict, total: int):
+def refund_summary(charge: dict, total: int):
     refunded = pending = 0
     for refund in _charge_items(charge["id"], "refunds"):
         _require(refund.get("currency") == "usd")
@@ -51,7 +50,7 @@ def _refund_summary(charge: dict, total: int):
     return refunded, pending
 
 
-def _dispute_status(charge: dict):
+def dispute_status(charge: dict):
     _require(type(charge.get("disputed")) is bool)
     if not charge["disputed"]:
         return None
@@ -66,10 +65,37 @@ def _dispute_status(charge: dict):
     return "lost" if "lost" in states else None
 
 
+def verified_charge(session: dict, total: int):
+    """Require a captured USD charge bound to the expanded payment intent."""
+    intent = session.get("payment_intent")
+    _require(isinstance(intent, dict) and intent.get("status") == "succeeded")
+    intent_id = intent.get("id")
+    _require(isinstance(intent_id, str) and intent_id.startswith("pi_"))
+    charge = intent.get("latest_charge")
+    _require(isinstance(charge, dict) and charge.get("payment_intent") == intent_id)
+    _require(isinstance(charge.get("id"), str) and charge["id"].startswith("ch_"))
+    _require(charge.get("status") == "succeeded" and charge.get("currency") == "usd")
+    _require(_positive_cents(charge.get("amount_captured")) == total)
+    return intent_id, charge
+
+
+def fulfillment_charge(session: dict):
+    """Incomplete provider data remains retryable, never a signal to grant."""
+    intent = session.get("payment_intent")
+    charge = intent.get("latest_charge") if isinstance(intent, dict) else None
+    if (not isinstance(charge, dict) or not charge.get("id") or not intent.get("id")
+            or type(charge.get("disputed")) is not bool or type(charge.get("amount_refunded")) is not int):
+        raise HTTPException(503, "Payment charge details are not available")
+    _require(session.get("currency") == "usd")
+    return verified_charge(session, _positive_cents(session.get("amount_total")))
+
+
 def verify_digital_payment(
     order_id: str, user_id: str, order: models.Order | None, purchase: models.CreditLog | None,
 ) -> schemas.DigitalPaymentStatus:
     """Fetch only by a session from the authenticated owner's existing purchase."""
+    from credit_payments import STRIPE_CREDIT_SOURCE, STRIPE_SESSION_ID
+
     if order is not None:
         _require(order.user_id == user_id and order.order_type == ("credits" if purchase else "subscription"))
         _require(order.status in ("paid", "refund_pending", "partially_refunded", "refunded", "disputed"))
@@ -97,25 +123,17 @@ def verify_digital_payment(
             _require(meta.get("kind") == "credits" and meta.get("credits") == str(purchase.amount))
         else:
             _require(meta.get("kind") in ("pro_pass", "pro_upgrade"))
-    intent = session.get("payment_intent")
-    _require(isinstance(intent, dict) and intent.get("status") == "succeeded")
-    intent_id = intent.get("id")
-    _require(isinstance(intent_id, str) and intent_id.startswith("pi_"))
-    charge = intent.get("latest_charge")
-    _require(isinstance(charge, dict) and charge.get("payment_intent") == intent_id)
-    _require(isinstance(charge.get("id"), str) and charge["id"].startswith("ch_"))
-    _require(charge.get("status") == "succeeded" and charge.get("currency") == "usd")
-    _require(_positive_cents(charge.get("amount_captured")) == total)
+    intent_id, charge = verified_charge(session, total)
     if order:
         _require(Decimal(str(order.total_price)) * 100 == total)
         _require(not order.stripe_payment_intent_id or order.stripe_payment_intent_id == intent_id)
         _require(not order.stripe_charge_id or order.stripe_charge_id == charge["id"])
 
-    refunded, pending = _refund_summary(charge, total)
+    refunded, pending = refund_summary(charge, total)
     status = ("refund_pending" if pending else "refunded" if refunded == total
               else "partially_refunded" if refunded else "paid")
     return schemas.DigitalPaymentStatus(
         order_id=order_id, total_cents=total, status=status,
-        refunded_cents=refunded, pending_cents=pending, dispute=_dispute_status(charge),
+        refunded_cents=refunded, pending_cents=pending, dispute=dispute_status(charge),
         stripe_payment_intent_id=intent_id, checked_at=datetime.now(timezone.utc),
     )

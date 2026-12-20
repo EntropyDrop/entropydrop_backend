@@ -53,7 +53,12 @@ def pro_pass_checkout_payload(
         "payment_intent": {
             "id": f"pi_{session_id}",
             "created": now_ts,
-            "latest_charge": {"id": f"ch_{session_id}"},
+            "status": "succeeded",
+            "latest_charge": {
+                "id": f"ch_{session_id}", "payment_intent": f"pi_{session_id}",
+                "status": "succeeded", "currency": "usd", "amount_captured": amount_cents,
+                "amount_refunded": 0, "disputed": False,
+            },
         },
     }
 
@@ -84,6 +89,7 @@ def test_stripe_webhook_dual_route_pro_pass_fulfillment_and_idempotency(monkeypa
     db.commit()
 
     session_obj = pro_pass_checkout_payload("cs_wh_pro_1", user_id=user.id)
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lambda *a, **kw: session_obj)
     event = {
         "id": "evt_wh_pro_1",
         "type": "checkout.session.completed",
@@ -114,6 +120,7 @@ def test_stripe_webhook_rejects_unknown_pro_pass_owner(monkeypatch, client, db):
     monkeypatch.setattr("payment_utils.verify_stripe_webhook_signature", lambda *args: True)
 
     session_obj = pro_pass_checkout_payload("cs_wh_no_owner", user_id="MISSINGUSER00001")
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lambda *a, **kw: session_obj)
     response = client.post(
         "/api/webhooks/stripe",
         json={"id": "evt_no_owner", "type": "checkout.session.completed", "data": {"object": session_obj}},

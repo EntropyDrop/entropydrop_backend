@@ -338,7 +338,11 @@ def test_credit_reconciliation_and_webhook_race_fulfill_once(postgres, monkeypat
     product = {"kind": "credits", "user_id": "race-user", "amount_cents": "500",
                "credits": "50", "purchase_id": "digital-race"}
     session = {"id": session_id, "mode": "payment", "payment_status": "paid",
-               "currency": "usd", "amount_total": 500, "metadata": product}
+               "currency": "usd", "amount_total": 500, "metadata": product,
+               "payment_intent": {"id": "pi_race", "status": "succeeded", "latest_charge": {
+                   "id": "ch_race", "payment_intent": "pi_race", "status": "succeeded",
+                   "currency": "usd", "amount_captured": 500, "disputed": False, "amount_refunded": 0,
+               }}}
     with Session(engine) as db:
         db.add(models.DigitalCheckout(id=product["purchase_id"], user_id="race-user", state="pending",
                                       stripe_checkout_session_id=session_id, product=product,
@@ -363,3 +367,71 @@ def test_credit_reconciliation_and_webhook_race_fulfill_once(postgres, monkeypat
         assert db.query(models.DigitalCheckout).one().state == "fulfilled"
         assert db.query(models.Order).one().stripe_checkout_session_id == session_id
         assert db.get(models.User, "race-user").credits == db.query(models.CreditLog).one().amount == 50
+
+
+def test_concurrent_digital_reviews_grant_only_once(postgres, monkeypatch):
+    import payment_utils
+    from digital_review import ReviewDecision, resolve_checkout
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    now = datetime.now(timezone.utc)
+    product = {"kind": "credits", "user_id": "race-user", "amount_cents": "500",
+               "credits": "50", "purchase_id": "review-race"}
+    with Session(engine) as db:
+        db.add(models.DigitalCheckout(id="review-race", user_id="race-user", state="manual_review",
+                                      stripe_checkout_session_id="cs_review", product=product,
+                                      created_at=now, next_check_at=now, last_error="fulfillment_conflict"))
+        db.commit()
+    barrier = threading.Barrier(2)
+
+    def lookup(sid, *, expand):
+        barrier.wait(timeout=10)
+        return {
+            "id": sid, "mode": "payment", "payment_status": "paid", "metadata": product,
+            "currency": "usd", "amount_total": 500,
+            "payment_intent": {"id": "pi_review", "status": "succeeded", "latest_charge": {
+                "id": "ch_review", "payment_intent": "pi_review", "status": "succeeded",
+                "amount_captured": 500, "currency": "usd", "disputed": False, "amount_refunded": 0,
+            }},
+        }
+
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lookup)
+    monkeypatch.setattr(payment_utils, "get_stripe_charge_items_api", lambda *_: {"has_more": False, "data": []})
+
+    def retry(operator):
+        with Session(engine, autoflush=False) as db:
+            try:
+                result = resolve_checkout(db, "review-race", ReviewDecision(action="retry", note="case 12"), operator)
+                assert result["state"] == "fulfilled"
+                return 200
+            except HTTPException as exc:
+                return exc.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(retry, ("alice", "bob"))) == [200, 409]
+    with Session(engine) as db:
+        checkout = db.get(models.DigitalCheckout, "review-race")
+        assert len(checkout.review_history) == 1
+        assert db.query(models.Order).one().stripe_charge_id == "ch_review"
+        assert db.get(models.User, "race-user").credits == db.query(models.CreditLog).one().amount == 50
+
+
+def test_review_history_migration_preserves_existing_intents(postgres):
+    engine, url = postgres
+    migrate(url, "upgrade", "8ac4fd62310e")
+    with Session(engine) as db:
+        db.add(models.User(id="review-user", email="review@example.test"))
+        db.commit()
+    with engine.begin() as conn:
+        conn.execute(sa.text("""
+            INSERT INTO digital_checkouts(id,user_id,product,state,created_at,next_check_at,attempts)
+            VALUES ('review-intent','review-user','{}','manual_review',now(),now(),0)
+        """))
+    migrate(url, "upgrade", "head")
+    with Session(engine) as db:
+        row = db.get(models.DigitalCheckout, "review-intent")
+        assert row.state == "manual_review" and row.review_history is None
+    migrate(url, "downgrade", "8ac4fd62310e")
+    with engine.connect() as conn:
+        assert conn.scalar(sa.text("SELECT state FROM digital_checkouts WHERE id='review-intent'")) == "manual_review"

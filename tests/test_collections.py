@@ -658,3 +658,28 @@ def test_virtual_collection_items_expose_skin_visibility(client, db, collection_
     response = client.get("/skin/api/collections/items", params={"collection_id": collection_id, "user_id": "1"})
     assert response.status_code == 200
     assert {item["data"]["is_public"] for item in response.json()["items"]} == expected
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "truncated"])
+def test_collection_requires_decodable_png(client, monkeypatch, fmt):
+    from io import BytesIO
+    from unittest.mock import Mock
+    from PIL import Image
+    data = BytesIO()
+    Image.new("RGBA" if fmt == "PNG" else "RGB", (64, 64)).save(data, format="JPEG" if fmt == "JPEG" else "PNG")
+    payload = data.getvalue()
+    if fmt == "truncated":
+        payload = payload[:len(payload) // 2]
+    storage = Mock()
+    monkeypatch.setattr("s3_utils.s3_client", storage)
+    response = client.post(
+        "/skin/api/collections/creations_public/upload",
+        data={"name": "Test", "license_consent": "true", "source_rights": "original"},
+        files={"file": ("skin.png", payload, "application/octet-stream")},
+    )
+    if fmt == "PNG":
+        assert response.status_code == 200, response.text
+        assert storage.put_object.call_args.kwargs["ContentType"] == "image/png"
+    else:
+        assert response.status_code == 400
+        storage.put_object.assert_not_called()

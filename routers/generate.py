@@ -1,10 +1,9 @@
 from credit_balance import lock_balance
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Form, BackgroundTasks, Query, Request, Response
-import io
 import json
 import os
 import time
-from PIL import Image
+from media_validation import validate_image
 from typing import Literal, Optional
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
@@ -868,16 +867,12 @@ async def generate_image(
         file_content = await file.read()
         if len(file_content) > 512 * 1024:
             raise HTTPException(status_code=400, detail="File too large (Max 512KB)")
-        content_type = file.content_type
-        # if size !== 768 768, raise
-        img = Image.open(io.BytesIO(file_content))
-        if img.width != 768 or img.height != 768:
-            raise HTTPException(status_code=400, detail="File size must be 768x768")
+        content_type, extension = await asyncio.to_thread(validate_image, file_content, skin=False)
 
     source_filename = None
     
     if file_content:
-        source_filename = f"uploads/{log_id}.png"
+        source_filename = f"uploads/{log_id}.{extension}"
         try:
             upload_to_s3(file_content, source_filename, is_public, content_type or "image/png")
         except Exception as e:

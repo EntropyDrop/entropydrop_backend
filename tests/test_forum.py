@@ -3,7 +3,8 @@ from models import User, ForumPost, ForumComment, ForumPostLike, ForumNotificati
 from auth import get_current_user, get_current_user_optional
 
 @pytest.fixture(autouse=True)
-def mock_auth(db):
+def mock_auth(db, monkeypatch):
+    monkeypatch.setattr("routers.forum.settings.AWS_CDN_DOMAIN", "cdn.example.test")
     user = User(
         id="user-1",
         email="test_forum@example.com",
@@ -34,7 +35,7 @@ def test_create_post(client, db):
         "category": "discussions",
         "body_type": "FDM",
         "multi_color_type": "Stickers",
-        "image": "http://example.com/image.png"
+        "image": "https://cdn.example.test/forum/active/image.png"
     }
     response = client.post("/skin/api/forum/posts", json=payload)
     assert response.status_code == 200
@@ -45,7 +46,7 @@ def test_create_post(client, db):
     assert data["author"] == "ForumTester"
     assert data["authorSkinUrl"] == "https://cdn.entropydrop.com/skins/forum-tester.png"
     assert "authorMinecraftSkinUrl" not in data
-    assert data["image"] == "http://example.com/image.png"
+    assert data["image"] == "https://cdn.example.test/forum/active/image.png"
 
     # Verify in DB
     post = db.query(ForumPost).filter(ForumPost.id == data["id"]).first()
@@ -354,11 +355,11 @@ def test_create_post_confirm_temp_images(client, db):
     with patch("routers.forum.s3_client") as mock_s3:
         payload = {
             "title": "Temp Image Post",
-            "content": "Check out this image: ![figure](http://cdn.example.com/forum/temp/abc123xyz.png)!",
+            "content": "Check out this image: ![figure](https://cdn.example.test/forum/temp/abc123xyz.png)!",
             "category": "discussions",
             "body_type": "FDM",
             "multi_color_type": "Stickers",
-            "image": "http://cdn.example.com/forum/temp/thumb456.jpg"
+            "image": "https://cdn.example.test/forum/temp/thumb456.jpg"
         }
         response = client.post("/skin/api/forum/posts", json=payload)
         assert response.status_code == 200
@@ -367,7 +368,7 @@ def test_create_post_confirm_temp_images(client, db):
         # Verify URLs were rewritten
         assert "forum/active/abc123xyz.png" in data["content"]
         assert "forum/temp/" not in data["content"]
-        assert data["image"] == "http://cdn.example.com/forum/active/thumb456.jpg"
+        assert data["image"] == "https://cdn.example.test/forum/active/thumb456.jpg"
         
         # Verify S3 client was called correctly for copying and deleting
         # There should be two files to copy and delete: abc123xyz.png and thumb456.jpg
@@ -403,11 +404,11 @@ def test_create_showcase_post_with_image_succeeds(client, db):
     with patch("routers.forum.s3_client") as mock_s3:
         payload = {
             "title": "Showcase With Image",
-            "content": "This is a post with an image: ![printed figure](http://example.com/forum/temp/img123.jpg)",
+            "content": "This is a post with an image: ![printed figure](https://cdn.example.test/forum/temp/img123.jpg)",
             "category": "showcase",
             "body_type": "FDM",
             "multi_color_type": "Stickers",
-            "image": "http://example.com/forum/temp/img123.jpg"
+            "image": "https://cdn.example.test/forum/temp/img123.jpg"
         }
         response = client.post("/skin/api/forum/posts", json=payload)
         assert response.status_code == 200
@@ -732,7 +733,7 @@ def test_create_post_external_image_rejected(client):
 def test_create_post_internal_image_allowed(client, db):
     payload = {
         "title": "Internal Image Allowed",
-        "content": "Look at this internal image: ![alt](http://example.com/forum/temp/image.png)",
+        "content": "Look at this internal image: ![alt](https://cdn.example.test/forum/temp/image.png)",
         "category": "discussions"
     }
     from unittest.mock import patch
@@ -818,7 +819,7 @@ def test_delete_post_forbidden(client, db):
 def test_update_post_category_own_success(client, db):
     post = ForumPost(
         title="My Post",
-        content="This is some content with an image: ![alt](http://example.com/forum/temp/image.png)",
+        content="This is some content with an image: ![alt](https://cdn.example.test/forum/temp/image.png)",
         category="discussions",
         user_id="user-1"
     )
@@ -867,3 +868,22 @@ def test_update_post_category_forbidden(client, db):
 
 
 
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/forum/active/image.png",
+    "https://localhost/forum/active/image.png",
+    "http://cdn.example.test/forum/active/image.png",
+    "https://cdn.example.test/collections/image.png",
+    "https://cdn.example.test/forum/active/image.txt",
+])
+def test_forum_requires_same_media_policy_for_body_and_cover(client, db, url):
+    for fields in ({"image": url}, {"content": f"![image]({url})"}):
+        response = client.post("/api/forum/posts", json={"title": "Photo", "content": "Test", **fields})
+        assert response.status_code == 400
+    assert db.query(ForumPost).count() == 0
+
+
+def test_forum_rejects_unknown_category(client):
+    response = client.post("/api/forum/posts", json={"title": "Photo", "content": "Test", "category": "other"})
+    assert response.status_code == 422

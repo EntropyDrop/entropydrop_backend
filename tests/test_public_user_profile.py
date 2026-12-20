@@ -95,7 +95,8 @@ def test_google_signup_keeps_unconfirmed_data_private(client, db, monkeypatch):
     skin_path = "/api/users/me/minecraft_skin"
     assert client.post(skin_path, headers=headers, json={"skin_url": log.result}).status_code == 200
     public = client.get(public_path, headers=headers).json()
-    assert public["skin_url"] == log.result
+    from s3_utils import get_cdn_url
+    assert public["skin_url"] == get_cdn_url(log.result)
     assert public["picture"] is None
     assert client.post(skin_path, headers=headers, json={"skin_url": None}).json()["avatar_source"] == "google"
     assert client.get(public_path, headers=headers).json()["picture"] == google_picture

@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Form, Query
 from typing import List, Optional, Literal
 from sqlalchemy.orm import Session
@@ -9,6 +10,7 @@ import auth
 from s3_utils import get_cdn_url, generate_presigned_url_get, get_s3_url
 import backend_utils
 import licenses
+from media_validation import validate_image
 from config import settings
 
 router = APIRouter(prefix="/api", tags=["collections"])
@@ -553,16 +555,7 @@ async def upload_item_to_collection(
     if len(file_content) > 512 * 1024:
         raise HTTPException(status_code=400, detail="File too large (Max 512KB)")
 
-    from PIL import Image
-    import io
-    try:
-        img = Image.open(io.BytesIO(file_content))
-        if img.size != (64, 64):
-            raise HTTPException(status_code=400, detail="Invalid dimensions (Must be 64x64)")
-    except Exception as e:
-        if isinstance(e, HTTPException):
-            raise e
-        raise HTTPException(status_code=400, detail="Invalid image file")
+    content_type, _ = await asyncio.to_thread(validate_image, file_content, skin=True)
 
     # Resolve the same policy as the preview before creating storage objects.
     try:
@@ -585,7 +578,7 @@ async def upload_item_to_collection(
         "Bucket": bucket,
         "Key": filename,
         "Body": file_content,
-        "ContentType": file.content_type or "image/png"
+        "ContentType": content_type
     }
     
     if is_public:

@@ -1,4 +1,4 @@
-FROM python:3.10-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 
 # 安装依赖
-RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2" "setuptools>=83" \
+RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2" "setuptools==84.2.1" \
     && pip install --no-cache-dir -r requirements.txt
 
 # 复制代码到容器

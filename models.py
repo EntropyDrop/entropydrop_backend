@@ -297,6 +297,7 @@ class DigitalCheckout(Base):
     next_check_at = Column(DateTime(timezone=True), nullable=False)
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(String(64))
+    review_history = Column(JSON(none_as_null=True))
 
 
 class Order(Base):

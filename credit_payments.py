@@ -133,6 +133,7 @@ def fulfill_stripe_credit_session(
     session_payload: dict,
     *,
     expected_user_id: str | None = None,
+    dispute_cleared: bool = False,
 ) -> dict:
     """Idempotently award credits for a paid Stripe Checkout Session."""
     session_id = str(session_payload.get("id") or "").strip()
@@ -177,7 +178,7 @@ def fulfill_stripe_credit_session(
         raise HTTPException(status_code=404, detail="User not found")
 
     lock_balance(db, user)
-    purchase = lock_purchase(db, session_payload)
+    purchase = lock_purchase(db, session_payload, dispute_cleared=dispute_cleared)
     customer_id = session_payload.get("customer")
     if isinstance(customer_id, dict):
         customer_id = customer_id.get("id")
