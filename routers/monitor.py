@@ -1,5 +1,5 @@
 from credit_balance import lock_balance
-from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, field_validator
 from redis import Redis
 from rq import Worker, Queue
@@ -23,7 +23,7 @@ from account_deletion import (
     raise_if_deletion_blocked,
 )
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import case, func
 from database import get_db
 from digital_review import ReviewDecision, resolve_checkout
 from rate_limit import limiter, get_authenticated_or_remote_address
@@ -267,6 +267,134 @@ async def get_monitor_stats(
         },
         "history": history,
         "history_24h": history_24h
+    }
+
+
+def _clean_feedback_model_token(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if cleaned.endswith(".safetensors"):
+        cleaned = cleaned[: -len(".safetensors")].strip()
+    return cleaned or None
+
+
+def _format_feedback_model_label(
+    model_version: Optional[str],
+    aux_model_version: Optional[str],
+) -> str:
+    if aux_model_version and model_version:
+        return f"{aux_model_version} + {model_version}"
+    if model_version:
+        return model_version
+    if aux_model_version:
+        return aux_model_version
+    return "Unknown"
+
+
+@router.get("/model-feedback-stats")
+@limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
+async def get_model_feedback_stats(
+    request: Request,
+    response: Response,
+    days: Optional[int] = Query(default=None, ge=1, le=3650),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin-only: Aggregate user quality feedback (satisfied vs flawed) and approval rate per model."""
+    response.headers["Cache-Control"] = "no-store"
+    now = datetime.now(timezone.utc)
+
+    feedback_query = (
+        db.query(
+            GenerationLog.model_version,
+            GenerationLog.aux_model_version,
+            func.count(UserFeedback.id).label("total_count"),
+            func.sum(case((UserFeedback.is_good == True, 1), else_=0)).label("good_count"),
+            func.sum(case((UserFeedback.is_good == False, 1), else_=0)).label("bad_count"),
+            func.count(func.distinct(UserFeedback.log_id)).label("rated_logs_count"),
+        )
+        .join(GenerationLog, UserFeedback.log_id == GenerationLog.id)
+        .filter(GenerationLog.is_deleted == False)
+    )
+    if days is not None:
+        cutoff = now - timedelta(days=days)
+        feedback_query = feedback_query.filter(GenerationLog.created_at >= cutoff)
+
+    raw_rows = feedback_query.group_by(
+        GenerationLog.model_version,
+        GenerationLog.aux_model_version,
+    ).all()
+
+    buckets: Dict[tuple[Optional[str], Optional[str]], Dict[str, int]] = {}
+    for row in raw_rows:
+        clean_model = _clean_feedback_model_token(row.model_version)
+        clean_aux = _clean_feedback_model_token(row.aux_model_version)
+        key = (clean_model, clean_aux)
+        bucket = buckets.setdefault(
+            key,
+            {"good_count": 0, "bad_count": 0, "total_count": 0, "rated_logs_count": 0},
+        )
+        bucket["good_count"] += int(row.good_count or 0)
+        bucket["bad_count"] += int(row.bad_count or 0)
+        bucket["total_count"] += int(row.total_count or 0)
+        bucket["rated_logs_count"] += int(row.rated_logs_count or 0)
+
+    items: List[Dict[str, Any]] = []
+    total_good = 0
+    total_bad = 0
+    total_feedback = 0
+    total_rated_logs = 0
+
+    for (clean_model, clean_aux), counts in buckets.items():
+        count_all = counts["total_count"]
+        if count_all <= 0:
+            continue
+        good = counts["good_count"]
+        bad = counts["bad_count"]
+        rated_logs = counts["rated_logs_count"]
+        approval_rate = round((good / count_all) * 100.0, 2)
+        flaw_rate = round(100.0 - approval_rate, 2)
+
+        total_good += good
+        total_bad += bad
+        total_feedback += count_all
+        total_rated_logs += rated_logs
+
+        items.append({
+            "model": _format_feedback_model_label(clean_model, clean_aux),
+            "model_version": clean_model,
+            "aux_model_version": clean_aux,
+            "good_count": good,
+            "bad_count": bad,
+            "total_count": count_all,
+            "rated_logs_count": rated_logs,
+            "approval_rate": approval_rate,
+            "flaw_rate": flaw_rate,
+        })
+
+    items.sort(key=lambda item: (-item["total_count"], -item["approval_rate"], item["model"]))
+
+    if total_feedback > 0:
+        overall_approval_rate: Optional[float] = round((total_good / total_feedback) * 100.0, 2)
+        overall_flaw_rate: Optional[float] = round(100.0 - overall_approval_rate, 2)
+    else:
+        overall_approval_rate = None
+        overall_flaw_rate = None
+
+    return {
+        "timestamp": now.isoformat(),
+        "days": days,
+        "summary": {
+            "model_count": len(items),
+            "total_count": total_feedback,
+            "good_count": total_good,
+            "bad_count": total_bad,
+            "rated_logs_count": total_rated_logs,
+            "overall_approval_rate": overall_approval_rate,
+            "overall_flaw_rate": overall_flaw_rate,
+        },
+        "items": items,
     }
 
 

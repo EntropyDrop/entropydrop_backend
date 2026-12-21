@@ -1297,3 +1297,167 @@ def test_gift_specific_user(client, db):
 
     finally:
         app.dependency_overrides.clear()
+
+
+def test_model_feedback_stats_requires_admin(client):
+    response = client.get("/skin/api/monitor/model-feedback-stats")
+    assert response.status_code in (401, 403)
+
+
+def test_model_feedback_stats_aggregates_per_model_and_filters_days(client, db):
+    admin_user = models.User(
+        id="ADMIN_FB_STATS01",
+        email="admin-fb-stats@entropydrop.com",
+        username="FbStatsAdmin",
+    )
+    db.add(admin_user)
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    logs = [
+        # Recent SKING_DDJ_v131 logs (3 days ago)
+        models.GenerationLog(
+            id="FBLOG_V131_00001",
+            mode="aigc_image_to_skin",
+            status="success",
+            model_version="SKING_DDJ_v131",
+            created_at=now - datetime.timedelta(days=3),
+        ),
+        models.GenerationLog(
+            id="FBLOG_V131_00002",
+            mode="aigc_image_to_skin",
+            status="success",
+            model_version="SKING_DDJ_v131",
+            created_at=now - datetime.timedelta(days=2),
+        ),
+        # Older SKING_DDJ_v130 log (20 days ago)
+        models.GenerationLog(
+            id="FBLOG_V130_00001",
+            mode="aigc_image_to_skin",
+            status="success",
+            model_version="SKING_DDJ_v130",
+            created_at=now - datetime.timedelta(days=20),
+        ),
+        # Legacy aux + .safetensors model combinations (should normalize & merge)
+        models.GenerationLog(
+            id="FBLOG_V73_000001",
+            mode="aigc_text_to_skin",
+            status="success",
+            model_version="sking_v73_flux_4b_000027000.safetensors",
+            aux_model_version="z_image",
+            created_at=now - datetime.timedelta(days=40),
+        ),
+        models.GenerationLog(
+            id="FBLOG_V73_000002",
+            mode="aigc_text_to_skin",
+            status="success",
+            model_version="sking_v73_flux_4b_000027000",
+            aux_model_version="z_image",
+            created_at=now - datetime.timedelta(days=5),
+        ),
+        # Soft-deleted log must be excluded
+        models.GenerationLog(
+            id="FBLOG_DELETED_01",
+            mode="aigc_image_to_skin",
+            status="success",
+            model_version="SKING_DDJ_v131",
+            is_deleted=True,
+            created_at=now - datetime.timedelta(days=1),
+        ),
+    ]
+    db.add_all(logs)
+    db.commit()
+
+    app.dependency_overrides[get_current_admin] = lambda: admin_user
+    try:
+        # Empty feedback state returns nulls for overall rates and empty items
+        empty_resp = client.get("/skin/api/monitor/model-feedback-stats")
+        assert empty_resp.status_code == 200
+        assert empty_resp.headers.get("cache-control") == "no-store"
+        empty_data = empty_resp.json()
+        assert empty_data["items"] == []
+        assert empty_data["summary"] == {
+            "model_count": 0,
+            "total_count": 0,
+            "good_count": 0,
+            "bad_count": 0,
+            "rated_logs_count": 0,
+            "overall_approval_rate": None,
+            "overall_flaw_rate": None,
+        }
+
+        feedbacks = [
+            # SKING_DDJ_v131: 3 good, 1 bad across 2 logs => 75.0% approval
+            models.UserFeedback(id="FB_STAT_00000001", log_id="FBLOG_V131_00001", user_id="U1", is_good=True),
+            models.UserFeedback(id="FB_STAT_00000002", log_id="FBLOG_V131_00001", user_id="U2", is_good=True),
+            models.UserFeedback(id="FB_STAT_00000003", log_id="FBLOG_V131_00002", user_id="U1", is_good=True),
+            models.UserFeedback(id="FB_STAT_00000004", log_id="FBLOG_V131_00002", user_id="U3", is_good=False),
+            # SKING_DDJ_v130: 1 good, 2 bad across 1 log => 33.33% approval
+            models.UserFeedback(id="FB_STAT_00000005", log_id="FBLOG_V130_00001", user_id="U1", is_good=True),
+            models.UserFeedback(id="FB_STAT_00000006", log_id="FBLOG_V130_00001", user_id="U2", is_good=False),
+            models.UserFeedback(id="FB_STAT_00000007", log_id="FBLOG_V130_00001", user_id="U3", is_good=False),
+            # z_image + sking_v73_flux_4b_000027000 (merged): 1 good (40d), 1 bad (5d) => 50.0%
+            models.UserFeedback(id="FB_STAT_00000008", log_id="FBLOG_V73_000001", user_id="U1", is_good=True),
+            models.UserFeedback(id="FB_STAT_00000009", log_id="FBLOG_V73_000002", user_id="U2", is_good=False),
+            # Deleted log feedback (ignored)
+            models.UserFeedback(id="FB_STAT_00000010", log_id="FBLOG_DELETED_01", user_id="U1", is_good=False),
+        ]
+        db.add_all(feedbacks)
+        db.commit()
+
+        # All-time aggregation
+        all_resp = client.get("/skin/api/monitor/model-feedback-stats")
+        assert all_resp.status_code == 200
+        all_data = all_resp.json()
+        assert all_data["days"] is None
+        assert all_data["summary"] == {
+            "model_count": 3,
+            "total_count": 9,
+            "good_count": 5,
+            "bad_count": 4,
+            "rated_logs_count": 5,
+            "overall_approval_rate": 55.56,
+            "overall_flaw_rate": 44.44,
+        }
+        assert [item["model"] for item in all_data["items"]] == [
+            "SKING_DDJ_v131",
+            "SKING_DDJ_v130",
+            "z_image + sking_v73_flux_4b_000027000",
+        ]
+        v131, v130, v73 = all_data["items"]
+        assert v131["good_count"] == 3 and v131["bad_count"] == 1
+        assert v131["total_count"] == 4 and v131["rated_logs_count"] == 2
+        assert v131["approval_rate"] == 75.0 and v131["flaw_rate"] == 25.0
+
+        assert v130["good_count"] == 1 and v130["bad_count"] == 2
+        assert v130["approval_rate"] == 33.33 and v130["flaw_rate"] == 66.67
+
+        assert v73["model_version"] == "sking_v73_flux_4b_000027000"
+        assert v73["aux_model_version"] == "z_image"
+        assert v73["good_count"] == 1 and v73["bad_count"] == 1
+        assert v73["rated_logs_count"] == 2
+        assert v73["approval_rate"] == 50.0 and v73["flaw_rate"] == 50.0
+
+        # 7-day window filter (only FBLOG_V131_00001/2 and FBLOG_V73_000002 fall inside)
+        week_resp = client.get("/skin/api/monitor/model-feedback-stats?days=7")
+        assert week_resp.status_code == 200
+        week_data = week_resp.json()
+        assert week_data["days"] == 7
+        assert week_data["summary"] == {
+            "model_count": 2,
+            "total_count": 5,
+            "good_count": 3,
+            "bad_count": 2,
+            "rated_logs_count": 3,
+            "overall_approval_rate": 60.0,
+            "overall_flaw_rate": 40.0,
+        }
+        assert [item["model"] for item in week_data["items"]] == [
+            "SKING_DDJ_v131",
+            "z_image + sking_v73_flux_4b_000027000",
+        ]
+        assert week_data["items"][1]["good_count"] == 0
+        assert week_data["items"][1]["bad_count"] == 1
+        assert week_data["items"][1]["approval_rate"] == 0.0
+        assert week_data["items"][1]["flaw_rate"] == 100.0
+    finally:
+        app.dependency_overrides.clear()
