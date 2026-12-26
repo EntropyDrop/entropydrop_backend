@@ -99,6 +99,11 @@ class PetChanges(PetInput):
     schema_version: Literal[1] | None = None
 
 
+class PrimaryChoice(PetInput):
+    revision: Revision
+    primary: bool
+
+
 class Like(PetInput):
     liked: bool
 
@@ -133,6 +138,7 @@ def describe(pet, user, viewer_id, likes, liked):
         "id": pet.id, "name": pet.name, "species": pet.species, "config": pet.config,
         "schema_version": pet.schema_version, "revision": pet.revision,
         "is_public": pet.is_public, "is_mine": pet.user_id == viewer_id,
+        "is_primary": pet.user_id == viewer_id and pet.is_primary,
         "creator": user.public_username, "likes": likes, "liked": bool(liked),
         "updated_at": pet.updated_at, "published_at": pet.published_at,
     }
@@ -184,7 +190,41 @@ def list_pets(
     rows = query.order_by(date.desc(), Pet.id.desc()).offset((page - 1) * page_size).limit(page_size)
     return {"items": [describe(p, u, uid, count, liked) for p, u, count, liked in rows],
             "total": total, "page": page, "page_size": page_size,
+            "primary": primary_summary(db, uid) if scope == "mine" else None,
             "usage": usage(db, uid) if scope == "mine" else None}
+
+
+def primary_summary(db, uid):
+    # Independent of species filters and pagination in My Pets.
+    row = db.query(Pet.id, Pet.name).filter_by(user_id=uid, is_primary=True).first()
+    return {"id": row.id, "name": row.name} if row else None
+
+
+@router.get("/primary")
+def get_primary(db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    pet = db.query(Pet).join(User, User.id == Pet.user_id).filter(
+        Pet.user_id == user.id, Pet.is_primary.is_(True), User.deletion_frozen_at.is_(None)
+    ).one_or_none()
+    return {"owner_id": user.id, "pet": None if not pet else {
+        "id": pet.id, "name": pet.name, "species": pet.species, "schema_version": pet.schema_version,
+        "config": pet.config, "revision": pet.revision,
+    }}
+
+
+@router.put("/{pet_id}/primary")
+def set_primary(pet_id: str, data: PrimaryChoice, db: Session = Depends(get_db),
+                user: User = Depends(auth.get_current_user)):
+    owner = lock_owner(db, user.id)
+    pet = owned(db, owner.id, pet_id, data.revision)
+    # Clear the old selection first within the same transaction. A delayed
+    # deselect for a different pet cannot clear the owner's current choice.
+    if data.primary and not pet.is_primary:
+        db.query(Pet).filter_by(user_id=owner.id, is_primary=True).update({Pet.is_primary: False})
+    pet.is_primary = data.primary
+    db.flush()
+    result = {"is_primary": pet.is_primary, "primary": primary_summary(db, owner.id)}
+    db.commit()
+    return result
 
 
 @router.get("/{pet_id}")

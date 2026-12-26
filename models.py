@@ -4,7 +4,7 @@ from datetime import timezone
 import uuid
 import random
 import secrets
-from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, Text, JSON, Boolean, Float, Numeric, Index, UniqueConstraint, CheckConstraint, Date, ForeignKey, Uuid, LargeBinary, true
+from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, Text, JSON, Boolean, Float, Numeric, Index, UniqueConstraint, CheckConstraint, Date, ForeignKey, Uuid, LargeBinary, true, false, text
 from database import Base
 
 from ids import generate_base58_id
@@ -229,6 +229,8 @@ class Pet(Base):
     __tablename__ = "pets"
     __table_args__ = (
         CheckConstraint("species IN ('dog', 'cat')", name="ck_pet_species"),
+        Index("uq_pet_primary_owner", "user_id", unique=True,
+              postgresql_where=text("is_primary"), sqlite_where=text("is_primary")),
         Index("ix_pet_owner_updated", "user_id", "updated_at", "id"),
         Index("ix_pet_discovery", "is_public", "published_at", "id"),
     )
@@ -238,6 +240,7 @@ class Pet(Base):
     species = Column(String(3), nullable=False)
     config = Column(JSON, nullable=False)
     schema_version = Column(Integer, nullable=False, default=1)
+    is_primary = Column(Boolean, nullable=False, default=False, server_default=false())
     revision = Column(Integer, nullable=False, default=1)
     is_public = Column(Boolean, nullable=False, default=False)
     published_at = Column(DateTime(timezone=True))

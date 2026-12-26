@@ -634,6 +634,11 @@ def test_pet_quota_and_revision_races(postgres, monkeypatch):
         pets.NewPet(name=f"cat {i}", species="cat", schema_version=1, config=config), db, owner))
     assert created.count("pet_limit") == 3
     ids = [record["id"] for record in created if isinstance(record, dict)]
+    selected = race(2, lambda i, db, owner: pets.set_primary(
+        ids[i], pets.PrimaryChoice(primary=True, revision=1), db, owner))
+    assert all(record["is_primary"] for record in selected)
+    with Session(engine) as db:
+        assert db.query(models.Pet).filter_by(user_id="owner", is_primary=True).one().id in ids
     published = race(2, lambda i, db, owner: pets.update_pet(
         ids[i], pets.PetChanges(revision=1, is_public=True), db, owner))
     assert published.count("pet_public_limit") == 1

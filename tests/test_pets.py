@@ -131,3 +131,42 @@ def test_rejects_non_design_content(client, db, login):
     for changes in [{"markingMap": {"face": ["abcdef"] * 5}}, {"marks": {"url": "#aabbcc"}}, {"legScale": 137}]:
         assert client.post("/api/pets", json={**payload("Dot", "dog"), "config": dict(DOG, **changes)}).status_code == 422
     assert db.query(Pet).count() == 0
+
+
+def test_private_space_companion(client, login):
+    endpoint = "/api/pets/primary"
+    login(None)
+    assert client.get(endpoint).status_code == 401
+    login("A")
+    assert client.get(endpoint).json() == {"pet": None, "owner_id": "A"}
+    cat, dog = [client.post("/api/pets", json=payload(s, s)).json() for s in ("cat", "dog")]
+    path = "/api/pets/" + cat["id"]
+    def select(pet, value=True, rev=1):
+        return client.put("/api/pets/" + pet["id"] + "/primary", json={"primary": value, "revision": rev})
+
+    assert select(cat).json()["is_primary"]
+    assert select(cat).json()["is_primary"]
+    response = client.get(endpoint)
+    assert "no-store" in response.headers["cache-control"]
+    assert response.json()["pet"]["config"] == CAT
+    assert client.get("/api/pets").json()["total"] == 0
+    assert client.get("/api/pets?scope=mine&species=dog").json()["primary"]["id"] == cat["id"]
+    assert client.get(path).json()["revision"] == 1
+    assert client.patch(path, json={"is_public": True, "revision": 1}).json()["is_primary"]
+    login("B")
+    assert select(cat, rev=2).status_code == 404
+    assert client.get(endpoint).json()["pet"] is None
+    assert not client.get(path).json()["is_primary"]
+    assert not client.get("/api/pets").json()["items"][0]["is_primary"]
+    login("A")
+    assert select(cat, False).status_code == 409
+    assert select(dog).json()["is_primary"]
+    assert not select(cat, False, 2).json()["is_primary"]
+    assert client.get(endpoint).json()["pet"]["id"] == dog["id"]
+    assert not select(dog, False).json()["is_primary"]
+    assert client.get(endpoint).json()["pet"] is None
+    assert select(cat, rev=2).json()["is_primary"]
+    assert client.patch(path, json={"name": "Moon", "is_public": False, "revision": 2}).json()["is_primary"]
+    assert client.get(endpoint).json()["pet"]["name"] == "Moon"
+    assert client.delete(path + "?revision=3").status_code == 204
+    assert client.get(endpoint).json()["pet"] is None
