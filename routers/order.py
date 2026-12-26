@@ -2,13 +2,17 @@
 import datetime
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
+import logging
 import re
+from types import SimpleNamespace
 from typing import Optional
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import literal
 from sqlalchemy.orm import Session
 
+from account_deletion import ensure_user_writable
 import auth
 import backend_utils
 from config import settings
@@ -21,7 +25,7 @@ from credit_payments import (
     verified_credit_order,
 )
 from database import get_db
-from digital_payment_status import verify_digital_payment
+from digital_payment_status import fulfillment_charge, verify_digital_payment
 from figure_discounts import (
     current_discount,
     discount_amount,
@@ -41,13 +45,17 @@ from order_inventory import (
     expire_order_checkout,
     lock_order,
     release_inventory,
+    release_stock_hold,
     reserve_inventory,
+    snapshot_address,
 )
 from order_stickers import sticker_snapshot, visible_publisher_snapshot
+from payment_review import apply_payment_holds, observe_charge_refunds
 from payment_utils import (
     StripeNotConfiguredError,
     append_checkout_return_params,
     create_stripe_checkout_session_api,
+    expire_stripe_checkout_session_api,
     get_stripe_checkout_session_api,
 )
 from rate_limit import get_authenticated_or_remote_address, limiter
@@ -67,10 +75,29 @@ from subscription_billing import (
     pro_pass_catalog_response,
 )
 
+logger = logging.getLogger(__name__)
+
 STRIPE_CURRENCY_CODE = "usd"
 FIGURE_CREDITS_PER_ITEM = 300
 FIGURE_CREDITS_REDEMPTION_ENABLED = False
 _STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{3,120}$")
+_TERMINAL_OR_SETTLED_ORDER_STATUSES = (
+    "paid",
+    "shipping",
+    "completed",
+    "refund_pending",
+    "refunded",
+    "partially_refunded",
+    "disputed",
+)
+
+
+def _lock_writable_user(db: Session, user_id: str) -> models.User:
+    user = db.query(models.User).filter_by(id=user_id).with_for_update().populate_existing().first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    ensure_user_writable(user)
+    return user
 
 
 def _money(value) -> Decimal:
@@ -95,16 +122,19 @@ def _stripe_shipping_for_order(order: models.Order) -> dict:
         return stripe_shipping_address(order.address_snapshot)
     except ShippingAddressError as exc:
         if "recipient_name" in exc.fields:
-            raise HTTPException(
-                status_code=409,
-                detail="This order needs a recipient name. Please recreate it using a complete US shipping address.",
-            )
-        if exc.fields.get("country") == "country_unsupported":
-            raise HTTPException(
-                status_code=409,
-                detail="Physical figure orders currently ship to United States (US) addresses only under DDP.",
-            )
-        raise HTTPException(status_code=409, detail=str(exc))
+            message = "This order needs a recipient name. Please recreate it using a complete US shipping address."
+        elif exc.fields.get("country") == "country_unsupported":
+            message = "Physical figure orders currently ship to United States (US) addresses only under DDP."
+        else:
+            message = str(exc)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "invalid_shipping_address",
+                "message": message,
+                "fields": exc.fields,
+            },
+        )
 
 
 def _validate_stripe_session_for_order(order: models.Order, payload: dict) -> None:
@@ -213,6 +243,8 @@ def order_response(db, order):
 
 def _activate_order_benefits(order, db: Session, current_user):
     if order.order_type == "subscription":
+        if not current_user:
+            return
         months = 1
         item = db.query(models.OrderItem).filter(models.OrderItem.order_id == order.id).first()
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -245,7 +277,7 @@ def complete_order_payment(db, order: models.Order, session_id: Optional[str]):
         raise HTTPException(status_code=400, detail="Payment session mismatch")
     _validate_stripe_id(session_id, "Stripe checkout session ID")
 
-    if order.status in ("paid", "shipping", "completed", "refund_pending", "refunded"):
+    if order.status in _TERMINAL_OR_SETTLED_ORDER_STATUSES:
         return order
     if order.status != "pending_payment":
         raise HTTPException(status_code=400, detail="Order is not in pending payment status")
@@ -260,11 +292,48 @@ def _record_order_payment(db, order, payload):
     if payload.get("payment_status") != "paid":
         raise HTTPException(status_code=400, detail="Stripe payment is not completed")
 
-    backordered = False
+    pi_id, charge = fulfillment_charge(payload)
+    charge_id = charge["id"]
+    total_cents = _order_cents(order.total_price)
+    amount_refunded, pending_refund = observe_charge_refunds(order, charge, total_cents)
+    is_full_refund = total_cents > 0 and amount_refunded >= total_cents
+    is_partial_refund = (not is_full_refund) and amount_refunded > 0
+    is_disputed = bool(charge.get("disputed"))
+
+    if is_full_refund or is_disputed or is_partial_refund or pending_refund:
+        order.stripe_payment_intent_id = pi_id
+        order.stripe_charge_id = charge_id
+        order.paid_at = order.paid_at or datetime.datetime.now(timezone.utc)
+        order.capture_started = True
+        release_stock_hold(db, order)
+        if is_full_refund:
+            if getattr(order, "payment_method", "usd") == "credits":
+                refund_order_credits(db, order, reason=f"Figure Order Refunded: {order.id}")
+            order.status = "refunded"
+            order.refund_status = "completed"
+            order.refund_error = None
+            if order.order_type == "print":
+                order.goods_status = "refunded"
+        else:
+            # Payment is verified, but no stock was consumed. A later dispute
+            # win can resume review only if the charge has no refund hold too.
+            order.status = "paid"
+            if order.order_type == "print":
+                order.figure_review_status = "pending"
+                order.goods_status = "awaiting_stock"
+            order.payment_review_state = {
+                **(order.payment_review_state or {}),
+                "unresolved_dispute": is_disputed,
+                "partial_refund": is_partial_refund,
+            }
+            apply_payment_holds(order)
+        db.commit()
+        return order
+
     try:
         reserve_inventory(db, order)
     except InsufficientStock:
-        backordered = True
+        pass
 
     order.capture_started = True
     order.inventory_reserved_until = None
@@ -272,14 +341,11 @@ def _record_order_payment(db, order, payload):
     db.commit()
 
     order = lock_order(db, order_id)
-    if order.status in ("paid", "shipping", "completed", "refund_pending", "refunded"):
+    if order.status in _TERMINAL_OR_SETTLED_ORDER_STATUSES:
         return order
 
-    pi_id, charge_id = _extract_session_payment_refs(payload)
-    if pi_id:
-        order.stripe_payment_intent_id = pi_id
-    if charge_id:
-        order.stripe_charge_id = charge_id
+    order.stripe_payment_intent_id = pi_id
+    order.stripe_charge_id = charge_id
     order.status = "paid"
     order.paid_at = datetime.datetime.now(timezone.utc)
 
@@ -295,8 +361,9 @@ def _record_order_payment(db, order, payload):
         if not conflict:
             user.stripe_customer_id = customer_id
 
-    _activate_order_benefits(order, db, user)
-    if backordered:
+    if user or order.order_type == "print":
+        _activate_order_benefits(order, db, user)
+    if order.order_type == "print" and not order.inventory_reserved:
         order.goods_status = "awaiting_stock"
     order.inventory_consumed = bool(order.inventory_reserved)
     order.inventory_reserved = False
@@ -313,7 +380,11 @@ def _repair_unhandled_orders(db=None):
     should_close = db is None
     db = db if db is not None else SessionLocal()
     try:
-        expire_inventory_holds(db)
+        try:
+            expire_inventory_holds(db)
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to expire inventory holds during order repair")
         cutoff = datetime.datetime.now(timezone.utc) - datetime.timedelta(days=3)
         ids = [
             row.id
@@ -350,13 +421,18 @@ async def repair_unhandled_orders(db=None):
 
 async def start_order_reconciliation_job():
     import asyncio
+    from figure_orders import reconcile_figure_refunds
 
     while True:
         await asyncio.sleep(60)
-        await repair_unhandled_orders()
-        from figure_orders import reconcile_figure_refunds
-
-        await asyncio.to_thread(reconcile_figure_refunds)
+        try:
+            await repair_unhandled_orders()
+        except Exception:
+            logger.exception("Unhandled error in order reconciliation job")
+        try:
+            await asyncio.to_thread(reconcile_figure_refunds)
+        except Exception:
+            logger.exception("Unhandled error in figure refund reconciliation job")
 
 
 router = APIRouter(prefix="/api/orders", tags=["order"])
@@ -466,11 +542,17 @@ def create_order(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    """Create new physical figure print or subscription order."""
+    """Create new physical figure print order."""
     if not backend_utils.is_payment_enabled():
         raise HTTPException(status_code=503, detail="Payment service is under maintenance")
-    if req.order_type == "print" and not backend_utils.is_figure_ordering_enabled():
+    if req.order_type != "print":
+        raise HTTPException(
+            status_code=400,
+            detail="Pro memberships must be purchased via /api/orders/subscription/create",
+        )
+    if not backend_utils.is_figure_ordering_enabled():
         raise HTTPException(status_code=503, detail="Physical orders are currently unavailable")
+    ensure_user_writable(current_user)
     now = datetime.datetime.now(datetime.timezone.utc)
     today_start = datetime.datetime(now.year, now.month, now.day, tzinfo=datetime.timezone.utc)
 
@@ -486,162 +568,134 @@ def create_order(
     if order_count >= 100:
         raise HTTPException(status_code=429, detail="Daily order limit reached (100 times)")
 
-    if req.order_type == "subscription":
-        if req.payment_method != "usd":
-            raise HTTPException(status_code=400, detail="Subscriptions must be paid in USD")
-        if req.quantity != 1:
-            raise HTTPException(status_code=400, detail="Subscriptions must be ordered individually")
-        limit_cfg = (
-            db.query(models.ModelSalesLimit)
+    use_credits = req.payment_method == "credits"
+    if use_credits and not FIGURE_CREDITS_REDEMPTION_ENABLED:
+        raise HTTPException(
+            status_code=400,
+            detail="AI Credits are for digital AI generation only and cannot be redeemed for physical products",
+        )
+    if use_credits and not current_user.is_pro_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Redeeming figures with Credits is exclusive to active Pro members",
+        )
+    promotion = (
+        {"discount_bps": 0, "version": 0}
+        if use_credits
+        else current_discount(db, req.global_discount_version)
+    )
+    if not req.address_id:
+        raise HTTPException(status_code=400, detail="A saved US shipping address is required")
+    address = (
+        db.query(models.ShippingAddress)
+        .filter(
+            models.ShippingAddress.id == req.address_id,
+            models.ShippingAddress.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not address:
+        raise HTTPException(status_code=400, detail="Invalid shipping address or address does not belong to you")
+    try:
+        shipping_fields = validate_address({key: getattr(address, key) for key in ADDRESS_FIELDS})
+    except ShippingAddressError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
+    address_snapshot_payload = {
+        **schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json"),
+        **shipping_fields,
+    }
+
+    limit_cfg = (
+        db.query(models.ModelSalesLimit)
+        .filter(
+            models.ModelSalesLimit.model_type == req.model_type,
+            models.ModelSalesLimit.order_type == "print",
+        )
+        .first()
+    )
+    if not limit_cfg:
+        raise HTTPException(status_code=400, detail="Invalid model type")
+    stock = limit_cfg.stock
+    specifications = (
+        schemas.KitSpecifications.model_validate(limit_cfg.kit_specifications)
+        if limit_cfg.kit_specifications
+        else None
+    )
+    if req.model_type == "Cute DIY Kit" and specifications is None:
+        raise HTTPException(status_code=409, detail="Kit specifications are unavailable")
+    if stock <= 0:
+        raise HTTPException(status_code=400, detail="This model is sold out")
+    if req.quantity > stock:
+        raise HTTPException(status_code=400, detail="Insufficient stock for this quantity")
+
+    items_to_create = []
+    if req.log_id:
+        log_entry = (
+            db.query(models.GenerationLog)
             .filter(
-                models.ModelSalesLimit.model_type == req.model_type,
-                models.ModelSalesLimit.order_type == req.order_type,
+                models.GenerationLog.id == req.log_id,
+                models.GenerationLog.is_deleted == False,
+                models.GenerationLog.status == "success",
             )
             .first()
         )
-        if not limit_cfg:
-            raise HTTPException(status_code=400, detail="Invalid subscription type")
-        price = limit_cfg.price
+        if not log_entry:
+            raise HTTPException(status_code=400, detail="Invalid model reference log")
+        if not log_entry.is_public and log_entry.user_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Unauthorized to use this private model for ordering")
+        if not log_entry.result or log_entry.withdrawal is not None:
+            raise HTTPException(status_code=409, detail="Source skin image is unavailable")
+        saved_sticker = sticker_snapshot(db, log_entry, req.model_type, req.sticker_language, specifications)
+        publisher = db.query(models.User).filter_by(id=log_entry.user_id).first() if log_entry.user_id else None
+        log_snapshot = SimpleNamespace(
+            id=log_entry.id,
+            result=log_entry.result,
+            is_public=log_entry.is_public,
+            name=log_entry.name,
+            user_id=log_entry.user_id,
+            parent=log_entry.parent,
+            license=log_entry.license,
+            public_license=log_entry.public_license,
+            license_version=log_entry.license_version,
+        )
+        items_to_create.extend(
+            {
+                "item_id": models.generate_base58_id(),
+                "log_entry": log_snapshot,
+                "model_type": req.model_type,
+                "price": 0.0 if use_credits else limit_cfg.price,
+                "sticker_snapshot": saved_sticker,
+                "publisher_name": publisher.public_username if publisher else None,
+            }
+            for _ in range(req.quantity)
+        )
 
-        order = models.Order(
-            user_id=current_user.id,
-            address_id=None,
-            order_type="subscription",
-            status="pending_payment",
-            price=price,
-            shipping_fee=0.0,
-            total_price=price,
-        )
-        db.add(order)
-        db.flush()
+    if not items_to_create:
+        raise HTTPException(status_code=400, detail="Checkout queue is empty")
 
-        db.add(
-            models.OrderItem(
-                order_id=order.id,
-                skin_url=None,
-                model_type=req.model_type,
-                price=price,
-            )
-        )
-    else:
-        use_credits = req.payment_method == "credits"
-        if use_credits and not FIGURE_CREDITS_REDEMPTION_ENABLED:
-            raise HTTPException(
-                status_code=400,
-                detail="AI Credits are for digital AI generation only and cannot be redeemed for physical products",
-            )
-        if use_credits and not current_user.is_pro_active:
-            raise HTTPException(
-                status_code=403,
-                detail="Redeeming figures with Credits is exclusive to active Pro members",
-            )
-        promotion = (
-            {"discount_bps": 0, "version": 0}
-            if use_credits
-            else current_discount(db, req.global_discount_version)
-        )
-        if not req.address_id:
-            raise HTTPException(status_code=400, detail="A saved US shipping address is required")
-        address = (
-            db.query(models.ShippingAddress)
+    shipping_fee = model_shipping_fee(db, "print", req.model_type, req.expected_shipping_fee)
+
+    def _find_matching_cart(*, for_update: bool) -> models.Order | None:
+        if req.checkout_mode != "cart":
+            return None
+        query = (
+            db.query(models.Order)
             .filter(
-                models.ShippingAddress.id == req.address_id,
-                models.ShippingAddress.user_id == current_user.id,
+                models.Order.user_id == current_user.id,
+                models.Order.address_id == req.address_id,
+                models.Order.shipping_source == "address_book",
+                models.Order.checkout_mode == "cart",
+                models.Order.payment_method == req.payment_method,
+                models.Order.status == "pending_payment",
+                models.Order.order_type == "print",
+                models.Order.capture_started == False,
             )
-            .first()
+            .order_by(models.Order.created_at.asc(), models.Order.id.asc())
         )
-        if not address:
-            raise HTTPException(status_code=400, detail="Invalid shipping address or address does not belong to you")
-        try:
-            shipping_fields = validate_address({key: getattr(address, key) for key in ADDRESS_FIELDS})
-        except ShippingAddressError as exc:
-            if exc.fields.get("country") == "country_unsupported":
-                raise HTTPException(
-                    status_code=409,
-                    detail="Physical figure orders currently ship to United States (US) addresses only under DDP.",
-                )
-            raise HTTPException(status_code=409, detail=str(exc))
-
-        items_to_create = []
-        limit_cfg = (
-            db.query(models.ModelSalesLimit)
-            .filter(
-                models.ModelSalesLimit.model_type == req.model_type,
-                models.ModelSalesLimit.order_type == req.order_type,
-            )
-            .first()
-        )
-        if not limit_cfg:
-            raise HTTPException(status_code=400, detail="Invalid model type")
-        stock = limit_cfg.stock
-        specifications = (
-            schemas.KitSpecifications.model_validate(limit_cfg.kit_specifications)
-            if limit_cfg.kit_specifications
-            else None
-        )
-        if req.model_type == "Cute DIY Kit" and specifications is None:
-            raise HTTPException(status_code=409, detail="Kit specifications are unavailable")
-        if stock <= 0:
-            raise HTTPException(status_code=400, detail="This model is sold out")
-        if req.quantity > stock:
-            raise HTTPException(status_code=400, detail="Insufficient stock for this quantity")
-
-        if req.log_id:
-            log_entry = (
-                db.query(models.GenerationLog)
-                .filter(
-                    models.GenerationLog.id == req.log_id,
-                    models.GenerationLog.is_deleted == False,
-                    models.GenerationLog.status == "success",
-                )
-                .with_for_update()
-                .populate_existing()
-                .first()
-            )
-            if not log_entry:
-                raise HTTPException(status_code=400, detail="Invalid model reference log")
-            if not log_entry.is_public and log_entry.user_id != current_user.id:
-                raise HTTPException(status_code=403, detail="Unauthorized to use this private model for ordering")
-            if not log_entry.result:
-                raise HTTPException(status_code=409, detail="Source skin image is unavailable")
-            saved_sticker = sticker_snapshot(db, log_entry, req.model_type, req.sticker_language, specifications)
-            publisher = db.query(models.User).filter_by(id=log_entry.user_id).first() if log_entry.user_id else None
-            items_to_create.extend(
-                {
-                    "log_entry": log_entry,
-                    "model_type": req.model_type,
-                    "price": 0.0 if use_credits else limit_cfg.price,
-                    "sticker_snapshot": saved_sticker,
-                    "publisher_name": publisher.public_username if publisher else None,
-                }
-                for _ in range(req.quantity)
-            )
-
-        if not items_to_create:
-            raise HTTPException(status_code=400, detail="Checkout queue is empty")
-
-        shipping_fee = model_shipping_fee(db, req.order_type, req.model_type, req.expected_shipping_fee)
-
-        candidates = []
-        if req.checkout_mode == "cart":
-            candidates = (
-                db.query(models.Order)
-                .filter(
-                    models.Order.user_id == current_user.id,
-                    models.Order.address_id == req.address_id,
-                    models.Order.shipping_source == "address_book",
-                    models.Order.checkout_mode == "cart",
-                    models.Order.payment_method == req.payment_method,
-                    models.Order.status == "pending_payment",
-                    models.Order.order_type == "print",
-                    models.Order.capture_started == False,
-                )
-                .order_by(models.Order.created_at.asc(), models.Order.id.asc())
-                .with_for_update()
-                .populate_existing()
-                .all()
-            )
-        existing_order = next(
+        if for_update:
+            query = query.with_for_update().populate_existing()
+        candidates = query.all()
+        return next(
             (
                 candidate
                 for candidate in candidates
@@ -655,7 +709,125 @@ def create_order(
             None,
         )
 
+    # Pre-check existing cart & limits BEFORE performing external S3 / Stripe I/O.
+    preflight_cart = _find_matching_cart(for_update=False)
+    preflight_cart_id = preflight_cart.id if preflight_cart else None
+    expired_session_id = None
+    if preflight_cart:
+        current_count = db.query(models.OrderItem).filter(models.OrderItem.order_id == preflight_cart.id).count()
+        if current_count + len(items_to_create) > 10:
+            raise HTTPException(status_code=400, detail="Item limit for unpaid orders reached")
+        model_count = (
+            db.query(models.OrderItem)
+            .filter(
+                models.OrderItem.order_id == preflight_cart.id,
+                models.OrderItem.model_type == req.model_type,
+            )
+            .count()
+        )
+        available_for_order = stock + (model_count if preflight_cart.inventory_reserved else 0)
+        if model_count + req.quantity > available_for_order:
+            raise HTTPException(status_code=400, detail="Insufficient stock for this quantity")
+        target_order_id = preflight_cart.id
+        expired_session_id = preflight_cart.stripe_checkout_session_id
+    else:
+        target_order_id = models.generate_base58_id()
+
+    # Release any read transaction before external Stripe / S3 HTTP calls.
+    db.rollback()
+
+    # Expire any active Stripe checkout on the target cart without holding DB row locks.
+    if expired_session_id:
+        proxy = SimpleNamespace(stripe_checkout_session_id=expired_session_id)
+        try:
+            expire_order_checkout(proxy)
+        except CheckoutAlreadyPaid as exc:
+            paid_order = lock_order(db, target_order_id, current_user.id)
+            _record_order_payment(db, paid_order, exc.session)
+            raise
+
+    # Copy custom skin snapshots to private S3 without holding DB row locks.
+    uploaded_keys: list[str] = []
+    cloned_skin_urls: list[str | None] = []
+    try:
+        for it in items_to_create:
+            skin_url = clone_skin_for_order(it["log_entry"], target_order_id, it["item_id"]) if it["log_entry"] else None
+            cloned_skin_urls.append(skin_url)
+            if skin_url:
+                uploaded_keys.append(skin_url)
+    except Exception:
+        for key in uploaded_keys:
+            try:
+                s3_client.delete_object(Bucket=settings.AWS_PRIVATE_BUCKET_NAME, Key=key)
+            except Exception:
+                pass
+        raise
+
+    # Purely local DB transaction: lock user row, enforce writability, re-validate, and commit.
+    try:
+        locked_user = _lock_writable_user(db, current_user.id)
+        order_count = (
+            db.query(models.Order)
+            .filter(
+                models.Order.user_id == locked_user.id,
+                models.Order.order_type.is_distinct_from("credits"),
+                models.Order.created_at >= today_start,
+            )
+            .count()
+        )
+        if order_count >= 100:
+            raise HTTPException(status_code=429, detail="Daily order limit reached (100 times)")
+
+        locked_limit = (
+            db.query(models.ModelSalesLimit)
+            .filter(
+                models.ModelSalesLimit.model_type == req.model_type,
+                models.ModelSalesLimit.order_type == "print",
+            )
+            .first()
+        )
+        if not locked_limit or locked_limit.stock <= 0:
+            raise HTTPException(status_code=400, detail="This model is sold out")
+        if req.quantity > locked_limit.stock:
+            raise HTTPException(status_code=400, detail="Insufficient stock for this quantity")
+
+        if req.log_id:
+            locked_log = (
+                db.query(models.GenerationLog)
+                .filter(
+                    models.GenerationLog.id == req.log_id,
+                    models.GenerationLog.is_deleted == False,
+                    models.GenerationLog.status == "success",
+                )
+                .with_for_update()
+                .populate_existing()
+                .first()
+            )
+            if not locked_log:
+                raise HTTPException(status_code=400, detail="Invalid model reference log")
+            if not locked_log.is_public and locked_log.user_id != locked_user.id:
+                raise HTTPException(status_code=403, detail="Unauthorized to use this private model for ordering")
+            if not locked_log.result or locked_log.withdrawal is not None:
+                raise HTTPException(status_code=409, detail="Source skin image is unavailable")
+
+        existing_order = _find_matching_cart(for_update=True)
+        if (existing_order.id if existing_order else None) != preflight_cart_id:
+            # The copied keys belong to the preflight cart. Never reuse a cancelled
+            # or paid primary key, or silently split a concurrently created cart.
+            raise HTTPException(409, "Cart changed while adding items. Refresh and try again.")
+
         if existing_order:
+            if existing_order.stripe_checkout_session_id:
+                if existing_order.stripe_checkout_session_id == expired_session_id:
+                    existing_order.stripe_checkout_session_id = None
+                else:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "payment_pending",
+                            "message": "Cart checkout changed concurrently; please refresh and try again.",
+                        },
+                    )
             current_count = db.query(models.OrderItem).filter(models.OrderItem.order_id == existing_order.id).count()
             if current_count + len(items_to_create) > 10:
                 raise HTTPException(status_code=400, detail="Item limit for unpaid orders reached")
@@ -667,13 +839,13 @@ def create_order(
                 )
                 .count()
             )
-            available_for_order = stock + (model_count if existing_order.inventory_reserved else 0)
+            available_for_order = locked_limit.stock + (model_count if existing_order.inventory_reserved else 0)
             if model_count + req.quantity > available_for_order:
                 raise HTTPException(status_code=400, detail="Insufficient stock for this quantity")
 
         credits_needed = FIGURE_CREDITS_PER_ITEM * len(items_to_create) if use_credits else 0
         if use_credits:
-            remaining_credits = lock_balance(db, current_user)
+            remaining_credits = lock_balance(db, locked_user)
             if remaining_credits < credits_needed:
                 raise HTTPException(
                     status_code=400,
@@ -683,23 +855,20 @@ def create_order(
         added_price = 0.0 if use_credits else sum(item["price"] for item in items_to_create)
         if existing_order:
             order = existing_order
-            expire_order_checkout(order)
             release_inventory(db, order)
             order.price = 0.0 if use_credits else order.price + added_price
             order.credits_charged = int(order.credits_charged or 0) + credits_needed
         else:
             order = models.Order(
-                user_id=current_user.id,
+                id=target_order_id,
+                user_id=locked_user.id,
                 address_id=req.address_id,
                 shipping_source="address_book",
                 checkout_mode=req.checkout_mode,
                 payment_method=req.payment_method,
                 credits_charged=credits_needed,
                 credits_refunded=False,
-                address_snapshot={
-                    **schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json"),
-                    **shipping_fields,
-                },
+                address_snapshot=address_snapshot_payload,
                 order_type="print",
                 status="pending_payment",
                 price=added_price,
@@ -712,22 +881,20 @@ def create_order(
             db.flush()
 
         if use_credits and credits_needed > 0:
-            current_user.credits = int(current_user.credits or 0) - credits_needed
+            locked_user.credits = int(locked_user.credits or 0) - credits_needed
             db.add(
                 models.CreditLog(
-                    user_id=current_user.id,
+                    user_id=locked_user.id,
                     amount=-credits_needed,
                     action="figure_redemption",
                     source=f"Figure Order: {order.id}",
                 )
             )
 
-        for it in items_to_create:
-            item_id = models.generate_base58_id()
-            skin_url = clone_skin_for_order(it["log_entry"], order.id, item_id) if it["log_entry"] else None
+        for it, skin_url in zip(items_to_create, cloned_skin_urls):
             db.add(
                 models.OrderItem(
-                    id=item_id,
+                    id=it["item_id"],
                     order_id=order.id,
                     skin_url=skin_url,
                     model_type=it["model_type"],
@@ -759,9 +926,30 @@ def create_order(
             order.inventory_consumed = bool(order.inventory_reserved)
             order.inventory_reserved = False
             order.inventory_reserved_until = None
-            _activate_order_benefits(order, db, current_user)
+            _activate_order_benefits(order, db, locked_user)
 
-    db.commit()
+        db.commit()
+    except Exception:
+        db.rollback()
+        # A disconnect during COMMIT can leave the outcome unknown. Only remove
+        # snapshots when the database confirms they are not referenced.
+        if uploaded_keys:
+            try:
+                retained = {row[0] for row in db.query(models.OrderItem.skin_url).filter(
+                    models.OrderItem.skin_url.in_(uploaded_keys)
+                )}
+                uploaded_keys = [key for key in uploaded_keys if key not in retained]
+                db.rollback()
+            except Exception:
+                logger.exception("Unable to check snapshot references for order %s", target_order_id)
+                uploaded_keys = []
+        for key in uploaded_keys:
+            try:
+                s3_client.delete_object(Bucket=settings.AWS_PRIVATE_BUCKET_NAME, Key=key)
+            except Exception:
+                pass
+        raise
+
     db.refresh(order)
     return order_response(db, order)
 
@@ -776,7 +964,15 @@ def get_order(
     if id.startswith(CREDIT_ORDER_PREFIX):
         purchase, payment = _credit_purchase(db, current_user.id, id)
         return credit_purchase_order(purchase, payment)
-    order = lock_order(db, id, current_user.id)
+    order = (
+        db.query(models.Order)
+        .filter(
+            models.Order.id == id,
+            models.Order.user_id == current_user.id,
+            models.Order.order_type.is_distinct_from("credits"),
+        )
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     return order_response(db, order)
@@ -1003,7 +1199,7 @@ def delete_order_item(
 
 
 def _build_order_stripe_line_items(db: Session, order: models.Order) -> list[dict]:
-    items = db.query(models.OrderItem).filter_by(order_id=order.id).all()
+    items = db.query(models.OrderItem).filter_by(order_id=order.id).order_by(models.OrderItem.id).all()
     item_count = max(1, len(items))
     shipping_cents = _order_cents(order.shipping_fee)
     total_cents = _order_cents(order.total_price)
@@ -1092,109 +1288,308 @@ def create_order_checkout_session(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    """Create or resume a Stripe Checkout Session for an unpaid order."""
+    """Create or resume a Stripe Checkout Session for an unpaid physical order."""
     if not backend_utils.is_payment_enabled():
         raise HTTPException(status_code=503, detail="Payment service is under maintenance")
 
+    # Phase 1: Lock user (enforce writability) and read order state.
+    _lock_writable_user(db, current_user.id)
     order = lock_order(db, id, current_user.id)
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
     if order.status != "pending_payment":
-        raise HTTPException(status_code=400, detail="Order is not in pending payment status")
-
-    if order.order_type not in ("subscription", "print"):
-        raise HTTPException(status_code=400, detail="Unsupported checkout product")
-    if order.order_type == "print" and not backend_utils.is_figure_ordering_enabled():
-        raise HTTPException(status_code=503, detail="Physical orders are currently unavailable")
-
-    if order.capture_started:
-        if req is not None and order.stripe_checkout_session_id:
-            return {"id": order.stripe_checkout_session_id, "status": "CAPTURE_PENDING"}
-        raise HTTPException(status_code=409, detail="Payment confirmation is pending")
-
-    try:
-        reserve_inventory(db, order)
-        shipping_payload = _stripe_shipping_for_order(order) if order.order_type == "print" else None
-
-        existing_session = (
-            get_stripe_checkout_session_api(order.stripe_checkout_session_id, expand=["payment_intent"])
-            if order.stripe_checkout_session_id
-            else None
-        )
-        if existing_session is not None:
-            if existing_session.get("payment_status") == "paid":
-                db.commit()
-                return {
-                    "id": order.stripe_checkout_session_id,
-                    "status": "PAID",
-                    "checkout_url": None,
-                }
-            if checkout_closed_unpaid(existing_session):
-                existing_session = None
-            elif existing_session.get("status") != "open" or not existing_session.get("url"):
-                raise HTTPException(409, "Payment confirmation is pending")
-
-        if existing_session is None:
-            base_return = str(req.return_url) if req else None
-            success_url = append_checkout_return_params(
-                base_return,
-                default_path="/skin/orders",
-                include_session_id=True,
-                order_id=order.id,
-            )
-            cancel_url = append_checkout_return_params(
-                base_return,
-                default_path="/skin/orders",
-                include_session_id=False,
-                order_id=order.id,
-                checkout_cancelled="1",
-            )
-            pi_data: dict = {
-                "statement_descriptor_suffix": "FIGURE",
-                "metadata": {
-                    "kind": "order",
-                    "order_id": order.id,
-                    "user_id": order.user_id,
-                },
-            }
-            if shipping_payload:
-                pi_data["shipping"] = shipping_payload
-
-            existing_session = create_stripe_checkout_session_api(
-                mode="payment",
-                success_url=success_url,
-                cancel_url=cancel_url,
-                client_reference_id=order.id,
-                customer=current_user.stripe_customer_id or None,
-                customer_email=None if current_user.stripe_customer_id else current_user.email,
-                line_items=_build_order_stripe_line_items(db, order),
-                metadata={
-                    "kind": "order",
-                    "order_id": order.id,
-                    "user_id": order.user_id,
-                },
-                payment_intent_data=pi_data,
-            )
-            order.stripe_checkout_session_id = existing_session["id"]
-
-        db.commit()
-        if req is None:
-            return {"id": order.stripe_checkout_session_id}
-        return {
-            "id": order.stripe_checkout_session_id,
-            "status": existing_session.get("status"),
-            "checkout_url": existing_session.get("url"),
-        }
-    except StripeNotConfiguredError:
         db.rollback()
-        raise HTTPException(status_code=503, detail="Payment service is not yet configured")
+        raise HTTPException(status_code=400, detail="Order is not in pending payment status")
+    if order.order_type != "print":
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Unsupported checkout product")
+    if not backend_utils.is_figure_ordering_enabled():
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Physical orders are currently unavailable")
+    if order.capture_started:
+        session_id = order.stripe_checkout_session_id
+        db.rollback()
+        if req is not None and session_id:
+            return {"id": session_id, "status": "CAPTURE_PENDING"}
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "payment_pending",
+                "message": "Payment confirmation is pending",
+            },
+        )
+
+    existing_session_id = order.stripe_checkout_session_id
+    # Release DB locks BEFORE any Stripe lookup so we never block global stock or user rows.
+    db.rollback()
+
+    existing_session = None
+    if existing_session_id:
+        try:
+            existing_session = get_stripe_checkout_session_api(existing_session_id, expand=["payment_intent"])
+        except StripeNotConfiguredError:
+            raise HTTPException(status_code=503, detail="Payment service is not yet configured")
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"Error fetching Stripe checkout session: {e}")
+            raise HTTPException(status_code=500, detail="Failed to create payment session")
+
+        if existing_session.get("payment_status") == "paid":
+            return {
+                "id": existing_session_id,
+                "status": "PAID",
+                "checkout_url": None,
+            }
+        if checkout_closed_unpaid(existing_session):
+            existing_session = None
+        elif existing_session.get("status") != "open" or not existing_session.get("url"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "payment_pending",
+                    "message": "Payment confirmation is pending",
+                },
+            )
+        else:
+            # Resume open session: lock user + order, validate shipping, ensure/refresh hold (+30m), commit.
+            try:
+                _lock_writable_user(db, current_user.id)
+                order = lock_order(db, id, current_user.id)
+                if order.status != "pending_payment":
+                    raise HTTPException(status_code=400, detail="Order is not in pending payment status")
+                if order.capture_started:
+                    if req is not None and order.stripe_checkout_session_id:
+                        db.rollback()
+                        return {"id": order.stripe_checkout_session_id, "status": "CAPTURE_PENDING"}
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "payment_pending",
+                            "message": "Payment confirmation is pending",
+                        },
+                    )
+                if order.stripe_checkout_session_id != existing_session_id:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "payment_pending",
+                            "message": "Checkout session was updated concurrently; please retry.",
+                        },
+                    )
+                snapshot_address(db, order)
+                _stripe_shipping_for_order(order)
+                reserve_inventory(db, order, refresh_hold=True)
+                db.commit()
+            except HTTPException:
+                db.rollback()
+                raise
+            if req is None:
+                return {"id": existing_session_id}
+            return {
+                "id": existing_session_id,
+                "status": existing_session.get("status"),
+                "checkout_url": existing_session.get("url"),
+            }
+
+    # Validate return URLs before reserving stock or calling Stripe.
+    base_return = str(req.return_url) if req else None
+    success_url = append_checkout_return_params(
+        base_return,
+        default_path="/skin/orders",
+        include_session_id=True,
+        order_id=id,
+    )
+    cancel_url = append_checkout_return_params(
+        base_return,
+        default_path="/skin/orders",
+        include_session_id=False,
+        order_id=id,
+        checkout_cancelled="1",
+    )
+
+    # Phase 2: Short local DB transaction — lock user + order, validate shipping,
+    # reserve/refresh inventory (+30m), and COMMIT to release the global ModelSalesLimit lock
+    # BEFORE calling Stripe. Because inventory_reserved=True is now committed, concurrent
+    # account freeze/deletion is blocked while Stripe creation is in flight.
+    try:
+        locked_user = _lock_writable_user(db, current_user.id)
+        order = lock_order(db, id, current_user.id)
+        if order.status != "pending_payment":
+            raise HTTPException(status_code=400, detail="Order is not in pending payment status")
+        if order.order_type != "print":
+            raise HTTPException(status_code=400, detail="Unsupported checkout product")
+        if order.capture_started:
+            if req is not None and order.stripe_checkout_session_id:
+                session_id = order.stripe_checkout_session_id
+                db.rollback()
+                return {"id": session_id, "status": "CAPTURE_PENDING"}
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "payment_pending",
+                    "message": "Payment confirmation is pending",
+                },
+            )
+        if order.stripe_checkout_session_id != existing_session_id:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "payment_pending",
+                    "message": "Checkout session was updated concurrently; please retry.",
+                },
+            )
+
+        # A second request cannot steal an active attempt's stock. A crashed
+        # creator can be retried without waiting for the full inventory hold.
+        if order.checkout_attempt_id and order.updated_at:
+            started = order.updated_at
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            if started > datetime.datetime.now(timezone.utc) - datetime.timedelta(minutes=2):
+                raise HTTPException(409, detail={"code": "payment_pending", "message": "Checkout is being created"})
+        snapshot_address(db, order)
+        shipping_payload = _stripe_shipping_for_order(order)
+        was_reserved = bool(order.inventory_reserved)
+        reserve_inventory(db, order, refresh_hold=True)
+        attempt_id = uuid.uuid4().hex
+        order.checkout_attempt_id = attempt_id
+        if existing_session_id is not None:
+            order.stripe_checkout_session_id = None
+
+        line_items = _build_order_stripe_line_items(db, order)
+        expected_cents = _order_cents(order.total_price)
+        order_id = order.id
+        order_user_id = order.user_id
+        stripe_customer = locked_user.stripe_customer_id or None
+        stripe_email = None if locked_user.stripe_customer_id else locked_user.email
+        db.commit()
     except HTTPException:
         db.rollback()
         raise
     except Exception as e:
         db.rollback()
+        print(f"Error preparing Stripe checkout session: {e}")
+        raise HTTPException(status_code=500, detail="Failed to create payment session")
+
+    # Phase 3: External Stripe API call with ZERO DB row locks held.
+    pi_data: dict = {
+        "statement_descriptor_suffix": "FIGURE",
+        "metadata": {
+            "kind": "order",
+            "order_id": order_id,
+            "user_id": order_user_id,
+        },
+        "shipping": shipping_payload,
+    }
+    idempotency_key = f"order-checkout:{order_id}:{attempt_id}"
+
+    def _abandon_checkout_attempt(unpublished_id: str | None = None) -> None:
+        try:
+            db.rollback()
+            locked = lock_order(db, order_id, order_user_id)
+            # COMMIT may have succeeded even if the connection failed. Never
+            # expire a published session or undo a later attempt's inventory.
+            if unpublished_id and db.query(models.Order.id).filter_by(stripe_checkout_session_id=unpublished_id).first():
+                db.rollback()
+                return
+            if (
+                locked.status == "pending_payment"
+                and not locked.capture_started
+                and not locked.stripe_checkout_session_id
+                and locked.checkout_attempt_id == attempt_id
+            ):
+                locked.checkout_attempt_id = None
+                if not was_reserved:
+                    release_inventory(db, locked)
+                db.commit()
+            else:
+                db.rollback()
+        except Exception:
+            db.rollback()
+            logger.exception("Unable to clear checkout attempt for order %s", order_id)
+            return
+        if unpublished_id:
+            try:
+                expire_stripe_checkout_session_api(unpublished_id)
+            except Exception:
+                logger.warning("Could not expire superseded checkout for order %s", order_id, exc_info=True)
+
+    try:
+        created_session = create_stripe_checkout_session_api(
+            mode="payment",
+            success_url=success_url,
+            cancel_url=cancel_url,
+            client_reference_id=order_id,
+            customer=stripe_customer,
+            customer_email=stripe_email,
+            line_items=line_items,
+            metadata={
+                "kind": "order",
+                "order_id": order_id,
+                "user_id": order_user_id,
+            },
+            payment_intent_data=pi_data,
+            idempotency_key=idempotency_key,
+        )
+        created_id = created_session.get("id") if isinstance(created_session, dict) else None
+        if not isinstance(created_id, str) or not _STRIPE_ID_RE.fullmatch(created_id):
+            raise RuntimeError("Stripe checkout session missing id")
+    except StripeNotConfiguredError:
+        _abandon_checkout_attempt()
+        raise HTTPException(status_code=503, detail="Payment service is not yet configured")
+    except HTTPException:
+        _abandon_checkout_attempt()
+        raise
+    except Exception as e:
+        _abandon_checkout_attempt()
         print(f"Error creating Stripe checkout session: {e}")
         raise HTTPException(status_code=500, detail="Failed to create payment session")
+
+    # Phase 4: Re-verify writable user + order state, bind created session ID, and commit.
+    try:
+        _lock_writable_user(db, order_user_id)
+        order = lock_order(db, order_id, order_user_id)
+        expires = order.inventory_reserved_until
+        if expires and expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if (
+            order.status != "pending_payment"
+            or order.capture_started
+            or order.checkout_attempt_id != attempt_id
+            or order.stripe_checkout_session_id
+            or not order.inventory_reserved
+            or not expires or expires <= datetime.datetime.now(timezone.utc)
+            or _order_cents(order.total_price) != expected_cents
+            or created_session.get("amount_total", expected_cents) != expected_cents
+            or _build_order_stripe_line_items(db, order) != line_items
+            or _stripe_shipping_for_order(order) != shipping_payload
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "cart_changed",
+                    "message": "Cart changed during checkout. Refresh and try again.",
+                },
+            )
+        order.stripe_checkout_session_id = created_id
+        order.checkout_attempt_id = None
+        if order.inventory_reserved and not order.capture_started:
+            order.inventory_reserved_until = datetime.datetime.now(timezone.utc) + datetime.timedelta(minutes=30)
+        db.commit()
+    except HTTPException:
+        _abandon_checkout_attempt(created_id)
+        raise
+    except Exception as e:
+        _abandon_checkout_attempt(created_id)
+        print(f"Error saving Stripe checkout session: {e}")
+        raise HTTPException(status_code=500, detail="Failed to create payment session")
+
+    if req is None:
+        return {"id": created_id}
+    return {
+        "id": created_id,
+        "status": created_session.get("status"),
+        "checkout_url": created_session.get("url"),
+    }
 
 
 @router.get("/stripe/config")
@@ -1256,6 +1651,8 @@ def create_subscription(
             duration_days=req.duration_days,
             action=req.action,
             return_url=req.return_url,
+            expected_amount_cents=req.expected_amount_cents,
+            expected_credits=req.expected_credits,
         )
     except HTTPException:
         db.rollback()

@@ -11,7 +11,7 @@ import auth
 from config import settings
 from database import get_db
 from figure_discounts import money, reprice_order
-from figure_orders import notify_order, process_refund
+from figure_orders import can_sync_external_refund, notify_order, process_refund
 import models
 from order_inventory import expire_order_checkout, lock_order, quantities, release_inventory, reserve_inventory
 from order_stickers import visible_publisher_snapshot
@@ -126,7 +126,7 @@ def list_orders(
     elif stage == "shipping":
         query = query.filter(models.Order.status == "shipping")
     elif stage == "refunds":
-        query = query.filter(models.Order.status.in_(["refund_pending", "refunded"]))
+        query = query.filter(models.Order.status.in_(["refund_pending", "refunded", "partially_refunded", "disputed"]))
     total = query.count()
     order_by = (models.Order.created_at, models.Order.id)
     if stage == "cart":
@@ -188,7 +188,7 @@ def review_order(
     )
     if order.figure_review_status == target and not unallocated:
         return admin_response(db, order)
-    if order.status != "paid" or (order.figure_review_status not in (None, "pending") and not unallocated):
+    if order.status != "paid" or order.refund_status or (order.figure_review_status not in (None, "pending") and not unallocated):
         raise HTTPException(409, "Only paid orders awaiting review can be reviewed")
     if target == "approved" and not order.inventory_consumed:
         if not quantities(db, order):
@@ -220,8 +220,8 @@ def review_order(
 @router.post("/{order_id}/refund/sync")
 def sync_refund(order_id: str, db: Session = Depends(get_db)):
     order = figure_order(db, order_id)
-    if order.figure_review_status != "rejected":
-        raise HTTPException(409, "Only rejected orders have a refund to sync")
+    if order.figure_review_status != "rejected" and not can_sync_external_refund(order):
+        raise HTTPException(409, "No outstanding refund to sync")
     order = process_refund(db, order.id)
     return admin_response(db, order)
 
@@ -254,7 +254,7 @@ def _sync_tracking_to_stripe(order: models.Order) -> None:
 @router.post("/{order_id}/fulfillment")
 def update_fulfillment(order_id: str, req: FulfillmentRequest, db: Session = Depends(get_db)):
     order = figure_order(db, order_id)
-    if order.figure_review_status != "approved" or order.status not in ("paid", "shipping", "completed"):
+    if order.figure_review_status != "approved" or order.refund_status or order.status not in ("paid", "shipping", "completed"):
         raise HTTPException(409, "Human approval is required before production or shipment")
     if order.goods_status == req.stage:
         return admin_response(db, order)
@@ -288,7 +288,7 @@ def update_fulfillment(order_id: str, req: FulfillmentRequest, db: Session = Dep
 @router.get("/{order_id}/items/{item_id}/production-source", response_model=schemas.OrderItemResponse)
 def production_source(order_id: str, item_id: str, db: Session = Depends(get_db)):
     order = figure_order(db, order_id)
-    if order.figure_review_status != "approved" or order.status not in ("paid", "shipping", "completed"):
+    if order.figure_review_status != "approved" or order.refund_status or order.status not in ("paid", "shipping", "completed"):
         raise HTTPException(409, "An approved paid order is required for production")
     if not order.inventory_consumed:
         raise HTTPException(409, "Inventory must be allocated before production")

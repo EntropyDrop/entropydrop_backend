@@ -351,8 +351,18 @@ def test_list_comments_paginated(client, db):
 
 
 def test_create_post_confirm_temp_images(client, db):
+    from io import BytesIO
+    from PIL import Image
     from unittest.mock import patch
+
+    def _fake_get_object(Bucket, Key):
+        buf = BytesIO()
+        fmt = "JPEG" if Key.endswith(".jpg") else "PNG"
+        Image.new("RGB", (16, 16), color="blue").save(buf, format=fmt)
+        return {"Body": BytesIO(buf.getvalue())}
+
     with patch("routers.forum.s3_client") as mock_s3:
+        mock_s3.get_object.side_effect = _fake_get_object
         payload = {
             "title": "Temp Image Post",
             "content": "Check out this image: ![figure](https://cdn.example.test/forum/temp/abc123xyz.png)!",
@@ -400,8 +410,16 @@ def test_create_showcase_post_without_image_fails(client, db):
 
 
 def test_create_showcase_post_with_image_succeeds(client, db):
+    from io import BytesIO
+    from PIL import Image
     from unittest.mock import patch
+
+    buf = BytesIO()
+    Image.new("RGB", (16, 16), color="green").save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+
     with patch("routers.forum.s3_client") as mock_s3:
+        mock_s3.get_object.side_effect = lambda **kw: {"Body": BytesIO(jpg_bytes)}
         payload = {
             "title": "Showcase With Image",
             "content": "This is a post with an image: ![printed figure](https://cdn.example.test/forum/temp/img123.jpg)",
@@ -731,13 +749,21 @@ def test_create_post_external_image_rejected(client):
 
 
 def test_create_post_internal_image_allowed(client, db):
+    from io import BytesIO
+    from PIL import Image
+    from unittest.mock import patch
+
+    buf = BytesIO()
+    Image.new("RGB", (16, 16), color="red").save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
     payload = {
         "title": "Internal Image Allowed",
         "content": "Look at this internal image: ![alt](https://cdn.example.test/forum/temp/image.png)",
         "category": "discussions"
     }
-    from unittest.mock import patch
     with patch("routers.forum.s3_client") as mock_s3:
+        mock_s3.get_object.side_effect = lambda **kw: {"Body": BytesIO(png_bytes)}
         response = client.post("/skin/api/forum/posts", json=payload)
         assert response.status_code == 200
         data = response.json()

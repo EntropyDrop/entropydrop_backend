@@ -1,6 +1,7 @@
 """Figure fulfillment and Stripe refund state. Every mutation holds the order row lock."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import logging
 import re
 from uuid import NAMESPACE_URL, uuid5
 
@@ -8,14 +9,17 @@ from fastapi import HTTPException
 from credit_balance import lock_balance
 from figure_discounts import money
 import models
-from order_inventory import lock_order, quantities
+from order_inventory import lock_order, restore_unshipped_inventory
+from payment_review import apply_payment_holds
 from payment_utils import (
     create_stripe_refund_api,
+    get_stripe_charge_items_api,
     get_stripe_checkout_session_api,
     get_stripe_payment_intent_api,
     get_stripe_refund_api,
 )
 
+logger = logging.getLogger(__name__)
 _STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,120}$")
 
 
@@ -76,6 +80,23 @@ def _manual(order, message):
     order.refund_error = message
 
 
+def settle_figure_refund(db, order: models.Order, refund_id: str | None = None) -> None:
+    """Settle a verified full refund once, whether observed by webhook or sync."""
+    if refund_id:
+        order.stripe_refund_id = refund_id
+    if order.status == "refunded":
+        return
+    restore_unshipped_inventory(db, order)
+    if order.goods_status not in ("shipping", "completed", "rejected"):
+        order.goods_status = "refunded"
+    order.status = "refunded"
+    order.refund_status = "completed"
+    order.refund_error = None
+    if getattr(order, "payment_method", "usd") == "credits":
+        refund_order_credits(db, order, reason=f"Figure Order Refunded: {order.id}")
+    notify_order(db, order, "refunded", order.figure_review_reason)
+
+
 def _apply_refund(db, order: models.Order, refund: dict):
     refund_id = _validate_stripe_id(refund.get("id"), "Stripe refund ID")
     currency = str(refund.get("currency") or "").lower()
@@ -102,24 +123,111 @@ def _apply_refund(db, order: models.Order, refund: dict):
     order.stripe_refund_id = refund_id
     order.refund_error = None
     if status == "succeeded":
-        order.status = "refunded"
-        order.refund_status = "completed"
-        if order.inventory_consumed:
-            for model_type, count in sorted(quantities(db, order).items()):
-                db.query(models.ModelSalesLimit).filter_by(model_type=model_type, order_type="print").update(
-                    {models.ModelSalesLimit.stock: models.ModelSalesLimit.stock + count},
-                    synchronize_session=False,
-                )
-            order.inventory_consumed = False
-        if getattr(order, "payment_method", "usd") == "credits":
-            refund_order_credits(db, order, reason=f"Figure Order Refunded: {order.id}")
-        notify_order(db, order, "refunded", order.figure_review_reason)
+        settle_figure_refund(db, order, refund_id)
     elif status in ("pending", "requires_action"):
         order.refund_status = "pending"
     else:
         order.refund_status = "failed"
         order.refund_error = f"Stripe refund {status}; resolve in Stripe Dashboard, then sync again."
         notify_order(db, order, "refund_delayed", order.figure_review_reason)
+
+
+def _reconcile_charge_refunds(db, order: models.Order, charge_id: str | None) -> bool:
+    """List all refunds on the charge, ignore failed/canceled ones, and settle once succeeded total matches."""
+    cid = _validate_stripe_id(charge_id, "Stripe charge ID")
+    listing = get_stripe_charge_items_api(cid, "refunds")
+    if not isinstance(listing, dict) or listing.get("has_more") is not False or not isinstance(listing.get("data"), list):
+        raise ValueError("Truncated refund history requires manual reconciliation")
+
+    expected_cents = _order_cents(order)
+    history: dict[str, dict] = {}
+    succeeded_total = 0
+    pending_total = 0
+    succeeded_ids: list[str] = []
+    pending_ids: list[str] = []
+
+    for item in listing["data"]:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Stripe refund record")
+        refund_id = _validate_stripe_id(item.get("id"), "Stripe refund ID")
+        if refund_id in history:
+            raise ValueError("Duplicate Stripe refund ID in refund listing")
+
+        item_charge = item.get("charge")
+        if isinstance(item_charge, dict):
+            item_charge = item_charge.get("id")
+        if item_charge is not None and item_charge != cid:
+            raise ValueError("Refund charge does not match the order")
+
+        item_pi = item.get("payment_intent")
+        if isinstance(item_pi, dict):
+            item_pi = item_pi.get("id")
+        if item_pi and order.stripe_payment_intent_id and item_pi != order.stripe_payment_intent_id:
+            raise ValueError("Refund payment intent does not match the order")
+
+        currency = str(item.get("currency") or "").lower()
+        if currency != "usd":
+            raise ValueError("Refund currency does not match the order")
+        raw_amount = item.get("amount")
+        if type(raw_amount) is not int or raw_amount <= 0:
+            raise ValueError("Invalid Stripe refund amount")
+
+        status = str(item.get("status") or "").lower()
+        history[refund_id] = {"status": status, "amount": raw_amount}
+        if status == "succeeded":
+            succeeded_total += raw_amount
+            succeeded_ids.append(refund_id)
+        elif status in ("pending", "requires_action"):
+            pending_total += raw_amount
+            pending_ids.append(refund_id)
+        elif status in ("failed", "canceled"):
+            continue
+        else:
+            raise ValueError("Unknown Stripe refund status")
+
+    if succeeded_total + pending_total > expected_cents:
+        raise ValueError("Refunds exceed order total; manual reconciliation required")
+
+    # A Dashboard refund is read-only. Never use the rejection path to create a
+    # replacement. Do not drop a pending hold based on a stale/incomplete listing.
+    external = order.figure_review_status != "rejected"
+    if external:
+        state = dict(order.payment_review_state or {})
+        known = state.get("refunds", {})
+        if not history or (order.stripe_refund_id and order.stripe_refund_id not in history):
+            raise ValueError("Known refund missing from Stripe history; sync again.")
+        for key, previous in known.items():
+            if key not in history or (previous["status"] in ("succeeded", "failed", "canceled")
+                                      and previous["status"] != history[key]["status"]):
+                raise ValueError("Stripe refund history changed; sync again.")
+        state["refunds"] = history
+        if succeeded_total and succeeded_total < expected_cents:
+            state["partial_refund"] = True
+        order.payment_review_state = state
+
+    if succeeded_total == expected_cents and pending_total == 0 and succeeded_ids:
+        settle_figure_refund(db, order, succeeded_ids[-1])
+        return True
+
+    if external:
+        if pending_ids:
+            order.stripe_refund_id = pending_ids[0]
+        apply_payment_holds(order)
+        return True
+
+    if pending_total > 0:
+        order.refund_status = "pending"
+        order.refund_error = None
+        if len(pending_ids) == 1 and succeeded_total == 0:
+            order.stripe_refund_id = pending_ids[0]
+        return True
+
+    if succeeded_total > 0:
+        raise ValueError(
+            f"Partial refund recorded ({succeeded_total}/{expected_cents} cents); resolve remaining refund in Stripe Dashboard, then sync again."
+        )
+
+    return False
 
 
 def _resolve_payment_intent_for_order(order: models.Order) -> dict:
@@ -175,46 +283,61 @@ def _resolve_payment_intent_for_order(order: models.Order) -> dict:
     return pi
 
 
+def can_sync_external_refund(order: models.Order) -> bool:
+    return (order.order_type == "print" and order.figure_review_status != "rejected"
+            and _order_cents(order) > 0 and (
+                order.status in ("refund_pending", "partially_refunded")
+                or (order.status in ("shipping", "completed")
+                    and order.refund_status in ("pending", "failed", "manual_review"))
+            ))
+
+
 def process_refund(db, order_id):
     order = lock_order(db, order_id)
-    if order.order_type != "print" or order.figure_review_status != "rejected" or order.status != "refund_pending":
+    external = can_sync_external_refund(order)
+    if not external and (order.order_type != "print" or order.figure_review_status != "rejected"
+                         or order.status != "refund_pending"):
         return order
     now = datetime.now(timezone.utc)
     order.refund_checked_at = now
     if getattr(order, "payment_method", "usd") == "credits" and _order_cents(order) == 0:
-        order.status = "refunded"
-        order.refund_status = "completed"
-        order.refund_error = None
-        if order.inventory_consumed:
-            for model_type, count in sorted(quantities(db, order).items()):
-                db.query(models.ModelSalesLimit).filter_by(model_type=model_type, order_type="print").update(
-                    {models.ModelSalesLimit.stock: models.ModelSalesLimit.stock + count},
-                    synchronize_session=False,
-                )
-            order.inventory_consumed = False
-        refund_order_credits(db, order, reason=f"Figure Order Refunded: {order.id}")
-        notify_order(db, order, "refunded", order.figure_review_reason)
+        settle_figure_refund(db, order)
         db.commit()
         return order
     try:
-        if order.stripe_refund_id:
+        if external:
+            if not order.stripe_charge_id:
+                _resolve_payment_intent_for_order(order)
+            _reconcile_charge_refunds(db, order, order.stripe_charge_id)
+        elif order.refund_status in ("failed", "canceled", "manual_review"):
+            _resolve_payment_intent_for_order(order)
+            if not _reconcile_charge_refunds(db, order, order.stripe_charge_id):
+                order.refund_error = (
+                    "No active or succeeded replacement refund found in Stripe; resolve in Stripe Dashboard, then sync again."
+                )
+        elif order.stripe_refund_id:
             _apply_refund(db, order, get_stripe_refund_api(_validate_stripe_id(order.stripe_refund_id)))
         else:
             pi = _resolve_payment_intent_for_order(order)
             latest_charge = pi.get("latest_charge")
-            existing_refunds = []
-            if isinstance(latest_charge, dict):
-                existing_refunds = ((latest_charge.get("refunds") or {}).get("data")) or []
+            refunds_obj = latest_charge.get("refunds") if isinstance(latest_charge, dict) else None
+            existing_refunds = (refunds_obj.get("data") or []) if isinstance(refunds_obj, dict) else []
+            has_more_inline = bool(refunds_obj.get("has_more")) if isinstance(refunds_obj, dict) else False
             if existing_refunds:
-                if len(existing_refunds) != 1:
-                    raise ValueError("Multiple refunds require manual reconciliation")
-                existing = existing_refunds[0]
-                refund_obj = (
-                    existing
-                    if isinstance(existing, dict) and existing.get("status")
-                    else get_stripe_refund_api(_validate_stripe_id(existing.get("id")))
-                )
-                _apply_refund(db, order, refund_obj)
+                if len(existing_refunds) == 1 and not has_more_inline:
+                    existing = existing_refunds[0]
+                    refund_obj = (
+                        existing
+                        if isinstance(existing, dict) and existing.get("status")
+                        else get_stripe_refund_api(_validate_stripe_id(existing.get("id")))
+                    )
+                    _apply_refund(db, order, refund_obj)
+                else:
+                    if not _reconcile_charge_refunds(db, order, order.stripe_charge_id):
+                        _manual(
+                            order,
+                            "Previous Stripe refund failed or was canceled; resolve in Stripe Dashboard, then sync again.",
+                        )
             elif pi.get("status") != "succeeded":
                 raise ValueError("Payment intent is not refundable; check Stripe Dashboard before proceeding")
             else:
@@ -239,7 +362,7 @@ def process_refund(db, order_id):
         _manual(order, str(getattr(exc, "detail", exc))[:500])
     except Exception:
         order.refund_error = "Stripe confirmation unavailable. Sync to check the existing refund."
-        if order.refund_status not in ("failed", "manual_review"):
+        if order.refund_status not in ("failed", "canceled", "manual_review"):
             order.refund_status = "pending"
     db.commit()
     return order
@@ -250,21 +373,29 @@ def reconcile_figure_refunds():
 
     with SessionLocal() as db:
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
-        ids = [
-            row.id
-            for row in db.query(models.Order.id)
-            .filter(
-                models.Order.order_type == "print",
-                models.Order.status == "refund_pending",
-                models.Order.refund_status.in_(["queued", "pending"]),
-                (models.Order.refund_checked_at.is_(None)) | (models.Order.refund_checked_at < cutoff),
-            )
-            .order_by(models.Order.refund_requested_at)
-            .limit(20)
-        ]
-        db.commit()
+        try:
+            ids = [
+                row.id
+                for row in db.query(models.Order.id)
+                .filter(
+                    models.Order.order_type == "print",
+                    models.Order.status.in_(("refund_pending", "shipping", "completed")),
+                    (models.Order.refund_status.in_(["queued", "pending"]))
+                    | ((models.Order.figure_review_status.is_distinct_from("rejected"))
+                       & (models.Order.refund_status == "failed")),
+                    (models.Order.refund_checked_at.is_(None)) | (models.Order.refund_checked_at < cutoff),
+                )
+                .order_by(models.Order.refund_requested_at)
+                .limit(20)
+            ]
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to query pending figure refunds")
+            return
         for order_id in ids:
             try:
                 process_refund(db, order_id)
             except Exception:
                 db.rollback()
+                logger.exception("Failed to reconcile figure refund for order %s", order_id)

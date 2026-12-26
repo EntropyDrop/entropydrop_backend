@@ -227,7 +227,8 @@ def test_update_log_collections(client, db):
         id=models.generate_base58_id(),
         user_id="1",
         mode="edit",
-        is_public=True
+        is_public=True,
+        status="success",
     )
     db.add(log)
     db.commit()

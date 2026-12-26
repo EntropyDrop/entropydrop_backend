@@ -6,7 +6,7 @@ import auth
 import figure_orders
 from main import app
 import models
-from routers import figure_admin
+from routers import figure_admin, webhooks
 
 
 @pytest.fixture
@@ -96,6 +96,139 @@ def context(db, monkeypatch):
 
 def review(client, **kwargs):
     return client.post("/api/figure/orders/figure-order/review", json=kwargs)
+
+
+def _start_printing(client):
+    assert review(client, decision="approve").status_code == 200
+    assert client.post("/api/figure/orders/figure-order/fulfillment", json={"stage": "printing"}).status_code == 200
+
+
+def _dispute(db, status, dispute_id="dp_1"):
+    event = "closed" if status in ("won", "lost") else "created"
+    webhooks._handle_dispute_event(db, "charge.dispute." + event, {
+        "id": dispute_id, "charge": "ch_test_fig_1", "status": status,
+    })
+
+
+@pytest.mark.parametrize("partial_first", [False, True])
+def test_partial_refund_and_disputes_are_independent(client, db, context, partial_first):
+    _start_printing(client)
+    order = context["order"]
+    partial = {**context["refund"], "amount": 1200}
+    if partial_first:
+        webhooks._handle_refund_updated(db, partial)
+    _dispute(db, "needs_response")
+    if not partial_first:
+        webhooks._handle_refund_updated(db, partial)
+    assert order.status == "disputed"
+    _dispute(db, "won")
+    _dispute(db, "needs_response")  # late open event
+    webhooks._handle_refund_updated(db, {**partial, "status": "pending"})
+    assert (order.status, order.refund_status) == ("partially_refunded", "manual_review")
+    assert order.payment_review_state["resume"]["goods_status"] == "printing"
+    assert client.post("/api/figure/orders/figure-order/fulfillment",
+                       json={"stage": "shipping", "tracking_number": "abc"}).status_code == 409
+    assert order.inventory_consumed and context["cfg"].stock == 298
+    webhooks._handle_refund_updated(db, {**partial, "id": "re_rest", "amount": 4800})
+    _dispute(db, "lost", "dp_2")
+    webhooks._handle_refund_updated(db, partial)
+    assert order.status == "refunded" and context["cfg"].stock == 300
+    assert db.query(models.ForumNotification).filter_by(type="figure_refunded").count() == 1
+
+
+def test_only_last_payment_hold_restores_previous_production_stage(client, db, context):
+    _start_printing(client)
+    order = context["order"]
+    _dispute(db, "needs_response")
+    _dispute(db, "under_review", "dp_2")
+    webhooks._handle_refund_updated(db, {**context["refund"], "status": "pending"})
+    _dispute(db, "won")
+    assert order.status == "disputed"
+    _dispute(db, "won", "dp_2")
+    assert order.status == "refund_pending"
+    webhooks._handle_refund_updated(db, {**context["refund"], "status": "failed"})
+    webhooks._handle_refund_updated(db, {**context["refund"], "status": "pending"})
+    assert (order.status, order.goods_status, order.refund_status) == ("paid", "printing", None)
+    assert context["cfg"].stock == 298
+    context["post"].assert_not_called()
+
+
+@pytest.mark.parametrize("terminal", ["failed", "canceled", "succeeded"])
+def test_dashboard_refund_sync_is_read_only_and_checks_complete_history(client, db, context, monkeypatch, terminal):
+    _start_printing(client)
+    order = context["order"]
+    webhooks._handle_refund_updated(db, {**context["refund"], "status": "pending"})
+    listing = {"has_more": True, "data": [{**context["refund"], "status": terminal}]}
+    read = Mock(return_value=listing)
+    monkeypatch.setattr(figure_orders, "get_stripe_charge_items_api", read)
+    path = "/api/figure/orders/figure-order/refund/sync"
+    assert client.post(path).json()["refund_status"] == "manual_review"
+    assert order.status == "refund_pending"
+    listing["has_more"] = False
+    assert client.post(path).status_code == 200
+    if terminal == "succeeded":
+        assert (order.status, order.goods_status) == ("refunded", "refunded")
+        assert context["cfg"].stock == 300
+    else:
+        assert (order.status, order.goods_status, order.refund_status) == ("paid", "printing", None)
+        assert context["cfg"].stock == 298
+    assert read.call_count == 2
+    context["post"].assert_not_called()
+
+
+def test_legacy_failed_external_refund_requires_manual_stage_check(client, db, context, monkeypatch):
+    order = context["order"]
+    order.status = order.goods_status = "refund_pending"
+    order.figure_review_status = "approved"
+    order.refund_status = "failed"
+    order.stripe_refund_id = "re_test_1"
+    db.commit()
+    listing = {"has_more": False, "data": [{**context["refund"], "status": "failed"}]}
+    monkeypatch.setattr(figure_orders, "get_stripe_charge_items_api", Mock(return_value=listing))
+    result = client.post("/api/figure/orders/figure-order/refund/sync")
+    assert result.status_code == 200
+    assert result.json()["refund_status"] == "manual_review"
+    assert order.status == "refund_pending"
+    assert client.post("/api/figure/orders/figure-order/fulfillment", json={"stage": "printing"}).status_code == 409
+    context["post"].assert_not_called()
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_charge_total_including_pending_refund_does_not_settle_it(client, db, context, inline):
+    _start_printing(client)
+    order = context["order"]
+    pending = {**context["refund"], "status": "pending"}
+    charge = {"id": order.stripe_charge_id, "amount_refunded": 6000, "refunded": True}
+    if inline:
+        charge["refunds"] = {"data": [pending], "has_more": False}
+    else:
+        webhooks._handle_refund_updated(db, pending)
+    webhooks._handle_charge_refunded(db, charge)
+    assert order.status == "refund_pending" and order.inventory_consumed
+    webhooks._handle_refund_updated(db, {**pending, "status": "failed"})
+    assert (order.status, order.goods_status) == ("paid", "printing")
+    if inline:
+        webhooks._handle_charge_refunded(db, charge)
+        assert (order.status, order.goods_status) == ("paid", "printing")
+    assert context["cfg"].stock == 298
+    assert db.query(models.ForumNotification).filter_by(type="figure_refunded").count() == 0
+    context["post"].assert_not_called()
+
+
+def test_shipped_order_refund_never_returns_inventory(client, db, context, monkeypatch):
+    _start_printing(client)
+    assert client.post("/api/figure/orders/figure-order/fulfillment",
+                       json={"stage": "shipping", "tracking_number": "abc"}).status_code == 200
+    webhooks._handle_refund_updated(db, {**context["refund"], "status": "pending"})
+    assert context["order"].status == "refund_pending"
+    assert context["order"].goods_status == "shipping"
+    listing = {"has_more": False, "data": [context["refund"]]}
+    monkeypatch.setattr(figure_orders, "get_stripe_charge_items_api", Mock(return_value=listing))
+    result = client.post("/api/figure/orders/figure-order/refund/sync")
+    assert result.status_code == 200
+    assert (result.json()["status"], result.json()["goods_status"]) == ("refunded", "shipping")
+    assert context["cfg"].stock == 298
+    context["post"].assert_not_called()
 
 
 def test_non_admin_cannot_read_or_mutate(client, context, monkeypatch):

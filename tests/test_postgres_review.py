@@ -3,6 +3,7 @@
 Set REVIEW_POSTGRES_URL to a disposable database, then run this module.
 """
 import importlib.util
+import inspect
 import os
 from pathlib import Path
 import subprocess
@@ -110,6 +111,89 @@ def seed_orders(engine, count):
         db.commit()
 
 
+def test_concurrent_session_creation_cannot_steal_the_in_flight_hold(postgres, monkeypatch):
+    from test_billing_review_fixes import VALID_US_ADDRESS
+
+    engine, _ = postgres
+    seed_orders(engine, 1)
+    with Session(engine) as db:
+        order = db.get(models.Order, "race-0")
+        order.stripe_checkout_session_id = None
+        order.address_snapshot = VALID_US_ADDRESS
+        db.commit()
+    started, release = threading.Event(), threading.Event()
+    requests = []
+
+    def create(**payload):
+        requests.append(payload["idempotency_key"])
+        started.set()
+        assert release.wait(timeout=10)
+        return {"id": "cs_winner", "url": "https://checkout.stripe.com/c/pay/cs_winner"}
+
+    monkeypatch.setattr(backend_utils, "is_payment_enabled", lambda: True)
+    monkeypatch.setattr(backend_utils, "is_figure_ordering_enabled", lambda: True)
+    monkeypatch.setattr(orders, "create_stripe_checkout_session_api", create)
+
+    def checkout():
+        with Session(engine) as db:
+            return inspect.unwrap(orders.create_order_checkout_session)(
+                request=None, id="race-0", db=db, current_user=db.get(models.User, "race-user"),
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner = pool.submit(checkout)
+        try:
+            assert started.wait(timeout=5)
+            with pytest.raises(HTTPException) as blocked:
+                pool.submit(checkout).result(timeout=5)
+            assert blocked.value.status_code == 409 and blocked.value.detail["code"] == "payment_pending"
+            with Session(engine) as db:
+                order = db.get(models.Order, "race-0")
+                assert requests == [f"order-checkout:{order.id}:{order.checkout_attempt_id}"]
+                assert order.inventory_reserved and db.query(models.ModelSalesLimit).one().stock == 0
+        finally:
+            release.set()
+        assert winner.result(timeout=5) == {"id": "cs_winner"}
+    with Session(engine) as db:
+        order = db.get(models.Order, "race-0")
+        assert order.checkout_attempt_id is None and order.stripe_checkout_session_id == "cs_winner"
+        assert order.inventory_reserved and db.query(models.ModelSalesLimit).one().stock == 0
+
+
+def test_concurrent_old_pass_reversal_and_renewal_keep_only_new_grants(postgres, monkeypatch):
+    from routers import webhooks
+    from test_pro_pass_and_risk_webhooks import _paid_pro_pass_session
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", lambda db, user_id: None)
+    with Session(engine) as db:
+        first = _paid_pro_pass_session("cs_first", user_id="race-user", duration_days=93)
+        subscription_billing.fulfill_stripe_pro_session(db, first)
+        expiry = db.get(models.User, "race-user").pro_expires_at
+    renewal = _paid_pro_pass_session("cs_new", user_id="race-user", duration_days=93,
+                                     pi_id="pi_new", charge_id="ch_new")
+    barrier = threading.Barrier(3)
+
+    def process(reverse):
+        with Session(engine) as db:
+            barrier.wait(timeout=5)
+            if reverse:
+                webhooks._handle_charge_refunded(db, {"id": "ch_pass_1", "refunded": True})
+            else:
+                subscription_billing.fulfill_stripe_pro_session(db, renewal)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(process, [True, False, True]))
+    with Session(engine) as db:
+        user = db.get(models.User, "race-user")
+        new_order = db.query(models.Order).filter_by(stripe_checkout_session_id="cs_new").one()
+        assert user.pro_credit_grants_remaining == 3 and user.credits == 90
+        assert user.pro_expires_at == expiry + timedelta(days=93)
+        assert [g["order_id"] for g in user.pro_credit_schedule] == [new_order.id] * 3
+        assert db.query(models.Order).filter_by(status="refunded").count() == 1
+
+
 @pytest.mark.parametrize("same_order", [False, True])
 def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypatch, same_order):
     engine, _ = postgres
@@ -127,7 +211,19 @@ def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypa
             "amount_total": 2000,
             "client_reference_id": f"race-{order_idx}",
             "metadata": {"kind": "order", "order_id": f"race-{order_idx}"},
-            "payment_intent": {"id": f"pi_{order_idx}", "status": "succeeded"},
+            "payment_intent": {
+                "id": f"pi_{order_idx}",
+                "status": "succeeded",
+                "latest_charge": {
+                    "id": f"ch_{order_idx}",
+                    "payment_intent": f"pi_{order_idx}",
+                    "status": "succeeded",
+                    "currency": "usd",
+                    "amount_captured": 2000,
+                    "amount_refunded": 0,
+                    "disputed": False,
+                },
+            },
         }
     monkeypatch.setattr(orders, "get_stripe_checkout_session_api", payload)
     barrier = threading.Barrier(2)
@@ -420,10 +516,9 @@ def test_concurrent_digital_reviews_grant_only_once(postgres, monkeypatch):
 def test_review_history_migration_preserves_existing_intents(postgres):
     engine, url = postgres
     migrate(url, "upgrade", "8ac4fd62310e")
-    with Session(engine) as db:
-        db.add(models.User(id="review-user", email="review@example.test"))
-        db.commit()
     with engine.begin() as conn:
+        # Seed only columns present at this historical revision.
+        conn.execute(sa.text("INSERT INTO users (id, email) VALUES ('review-user', 'review@example.test')"))
         conn.execute(sa.text("""
             INSERT INTO digital_checkouts(id,user_id,product,state,created_at,next_check_at,attempts)
             VALUES ('review-intent','review-user','{}','manual_review',now(),now(),0)
@@ -435,3 +530,74 @@ def test_review_history_migration_preserves_existing_intents(postgres):
     migrate(url, "downgrade", "8ac4fd62310e")
     with engine.connect() as conn:
         assert conn.scalar(sa.text("SELECT state FROM digital_checkouts WHERE id='review-intent'")) == "manual_review"
+
+
+def test_checkout_review_migration_round_trip_keeps_legacy_grants_and_orders(postgres):
+    engine, url = postgres
+    migrate(url, "upgrade", "9b3f6c2e1d4a")
+    with engine.begin() as conn:
+        conn.execute(sa.text("""
+            INSERT INTO users(id, email, pro_credit_grants_remaining, pro_credit_next_grant_at)
+            VALUES ('prior-user', 'prior@example.test', 2, now())
+        """))
+        conn.execute(sa.text("""
+            INSERT INTO orders(id, user_id, order_type, status, price, shipping_fee, total_price)
+            VALUES ('prior-order', 'prior-user', 'subscription', 'paid', 10, 0, 10)
+        """))
+    for _ in range(2):
+        migrate(url, "upgrade", "c0b9a4df617e")
+        with Session(engine) as db:
+            user = db.get(models.User, "prior-user")
+            order = db.get(models.Order, "prior-order")
+            assert user.pro_credit_grants_remaining == 2 and user.pro_credit_next_grant_at
+            assert user.pro_credit_schedule is None
+            assert order.checkout_attempt_id is None and order.payment_review_state is None
+            assert order.status == "paid" and order.total_price == 10
+            user.pro_credit_schedule = [{"order_id": order.id, "at": user.pro_credit_next_grant_at.isoformat()}]
+            order.payment_review_state = {"partial_refund": True}
+            order.checkout_attempt_id = "a" * 32
+            db.commit()
+            assert order.payment_review_state["partial_refund"] is True
+            assert user.pro_credit_schedule[0]["order_id"] == order.id
+        migrate(url, "downgrade", "9b3f6c2e1d4a")
+        assert "pro_credit_schedule" not in {c["name"] for c in sa.inspect(engine).get_columns("users")}
+        assert not {"checkout_attempt_id", "payment_review_state"} & {
+            c["name"] for c in sa.inspect(engine).get_columns("orders")
+        }
+
+
+def test_user_likes_unique_and_legacy_subscription_cleanup_migration(postgres):
+    engine, url = postgres
+    migrate(url, "upgrade", "0ea1bc4689df")
+    with engine.begin() as conn:
+        conn.execute(sa.text("INSERT INTO users (id, email) VALUES ('u-dedupe', 'dedupe@example.test')"))
+        conn.execute(sa.text(
+            "INSERT INTO generation_logs (id, user_id, mode, is_public, status, likes_count, license_granted_at) "
+            "VALUES ('log-dedupe', 'u-dedupe', 'edit', true, 'success', 2, now())"
+        ))
+        conn.execute(sa.text(
+            "INSERT INTO user_likes (id, user_id, log_id, created_at) VALUES "
+            "('lk-1', 'u-dedupe', 'log-dedupe', now() - interval '2 minutes'), "
+            "('lk-2', 'u-dedupe', 'log-dedupe', now() - interval '1 minute')"
+        ))
+        conn.execute(sa.text(
+            "INSERT INTO model_sales_limits (id, model_type, order_type, stock, price) VALUES "
+            "('lim-sub', 'pro-plus-legacy', 'subscription', 999, 8.0)"
+        ))
+
+    migrate(url, "upgrade", "head")
+    with engine.connect() as conn:
+        assert conn.scalar(sa.text("SELECT COUNT(*) FROM user_likes WHERE user_id='u-dedupe' AND log_id='log-dedupe'")) == 1
+        assert conn.scalar(sa.text("SELECT likes_count FROM generation_logs WHERE id='log-dedupe'")) == 1
+        assert conn.scalar(sa.text("SELECT COUNT(*) FROM model_sales_limits WHERE order_type='subscription'")) == 0
+        assert conn.scalar(sa.text("SELECT COUNT(*) FROM model_sales_limits WHERE model_type='Cute DIY Kit'")) == 1
+
+    with pytest.raises(sa.exc.IntegrityError):
+        with engine.begin() as conn:
+            conn.execute(sa.text(
+                "INSERT INTO user_likes (id, user_id, log_id, created_at) "
+                "VALUES ('lk-3', 'u-dedupe', 'log-dedupe', now())"
+            ))
+
+    migrate(url, "downgrade", "0ea1bc4689df")
+    migrate(url, "upgrade", "head")

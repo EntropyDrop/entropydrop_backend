@@ -88,6 +88,20 @@ def test_item_prices_follow_this_cart_through_merge_removal_and_checkout(client,
     monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", Mock(return_value={
         "id": "cs_new", "mode": "payment", "client_reference_id": cart["id"], "currency": "usd",
         "amount_total": 3999, "payment_status": "paid",
+        "payment_intent": {
+            "id": "pi_cart_new",
+            "status": "succeeded",
+            "latest_charge": {
+                "id": "ch_cart_new",
+                "payment_intent": "pi_cart_new",
+                "status": "succeeded",
+                "currency": "usd",
+                "amount_captured": 3999,
+                "amount_refunded": 0,
+                "refunded": False,
+                "disputed": False,
+            },
+        },
     }))
     paid = client.post(f"/api/orders/{cart['id']}/pay", json={"session_id": "cs_new"})
     assert paid.status_code == 200 and paid.json()["status"] == "paid"

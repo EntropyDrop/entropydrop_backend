@@ -253,6 +253,19 @@ def validate_runtime_settings() -> None:
     if not settings.GOOGLE_CLIENT_ID:
         errors.append("GOOGLE_CLIENT_ID must be configured")
 
+    space_service_token = settings.SPACE_ACCOUNT_SERVICE_TOKEN.strip()
+    if space_service_token and (
+        space_service_token.lower() in placeholder_secrets or len(space_service_token) < 32
+    ):
+        errors.append(
+            "SPACE_ACCOUNT_SERVICE_TOKEN must be a non-placeholder secret of at least 32 characters"
+        )
+
+    if settings.AWS_CDN_DOMAIN.strip() and not settings.AWS_CLOUDFRONT_DISTRIBUTION_ID.strip():
+        errors.append(
+            "AWS_CLOUDFRONT_DISTRIBUTION_ID must be configured when AWS_CDN_DOMAIN is set"
+        )
+
     if errors:
         raise RuntimeError("Invalid production configuration: " + "; ".join(errors))
 

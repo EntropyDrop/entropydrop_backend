@@ -6,6 +6,7 @@ import re
 
 from fastapi import HTTPException
 
+from account_deletion import ensure_user_writable
 from credit_balance import lock_balance
 from digital_checkout import lock_purchase, mark_fulfilled
 import models
@@ -177,18 +178,19 @@ def fulfill_stripe_credit_session(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    lock_balance(db, user)
+    lock_balance(db, user, allow_frozen=True)
     purchase = lock_purchase(db, session_payload, dispute_cleared=dispute_cleared)
-    customer_id = session_payload.get("customer")
-    if isinstance(customer_id, dict):
-        customer_id = customer_id.get("id")
-    if isinstance(customer_id, str) and customer_id and not user.stripe_customer_id:
-        conflict = db.query(models.User.id).filter(
-            models.User.stripe_customer_id == customer_id,
-            models.User.id != user.id,
-        ).first()
-        if not conflict:
-            user.stripe_customer_id = customer_id
+    if not user.is_deletion_frozen:
+        customer_id = session_payload.get("customer")
+        if isinstance(customer_id, dict):
+            customer_id = customer_id.get("id")
+        if isinstance(customer_id, str) and customer_id and not user.stripe_customer_id:
+            conflict = db.query(models.User.id).filter(
+                models.User.stripe_customer_id == customer_id,
+                models.User.id != user.id,
+            ).first()
+            if not conflict:
+                user.stripe_customer_id = customer_id
 
     existing = (
         db.query(models.CreditLog)
@@ -208,6 +210,7 @@ def fulfill_stripe_credit_session(
             "duplicate": True,
         }
 
+    ensure_user_writable(user)
     user.credits = (user.credits or 0) + credits_to_award
     log = models.CreditLog(
         user_id=user.id,

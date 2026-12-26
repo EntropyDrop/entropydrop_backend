@@ -38,7 +38,13 @@ router = APIRouter(
 )
 
 # Use the same connection params as in worker_tasks.py
-redis_conn = Redis.from_url(settings.REDIS_URL)
+redis_conn = Redis.from_url(
+    settings.REDIS_URL,
+    health_check_interval=20,
+    socket_timeout=5,
+    socket_connect_timeout=5,
+    retry_on_timeout=True,
+)
 MONITOR_READ_RATE_LIMIT = "240/minute; 10000/hour"
 MONITOR_WRITE_RATE_LIMIT = "30/minute; 300/hour"
 MONITOR_CONFIG_RATE_LIMIT = "60/minute; 600/hour"
@@ -521,7 +527,7 @@ def admin_delete_log(
         raise HTTPException(status_code=404, detail="Log not found")
         
     from sqlalchemy import or_
-    from routers.generate import cancel_generation_jobs
+    from routers.generate import cancel_generation_jobs, invalidate_discovery_cache
     from skin_withdrawal import begin, resume, ASSET_FIELDS
 
     # Check and reset any user who used this skin as their personal character
@@ -543,7 +549,10 @@ def admin_delete_log(
     if reset_users_count > 0:
         db.flush()
 
+    was_public = bool(log.is_public)
     begin(db, log)
+    if was_public:
+        invalidate_discovery_cache()
     cancel_generation_jobs(log.id)
     resume(db, log, allow_pending_cdn=True)
 
@@ -571,14 +580,18 @@ def admin_delete_all_failed_tasks(
     if not failed_logs:
         return {"message": "No failed tasks to delete", "deleted_count": 0}
         
-    from routers.generate import cancel_generation_jobs
+    from routers.generate import cancel_generation_jobs, invalidate_discovery_cache
     from skin_withdrawal import begin, resume
     count = 0
+    had_public = False
     for log in failed_logs:
+        had_public = had_public or bool(log.is_public)
         begin(db, log)
         cancel_generation_jobs(log.id)
         resume(db, log, allow_pending_cdn=True)
         count += 1
+    if had_public:
+        invalidate_discovery_cache()
     return {"message": "Failed tasks deleted and public files withdrawn", "deleted_count": count}
 
 
@@ -772,6 +785,7 @@ def set_user_membership_by_email(
     if req.pro_level == "free":
         user.pro_level = "free"
         user.pro_expires_at = None
+        user.pro_credit_schedule = None
         user.pro_credit_grants_remaining = 0
         user.pro_credit_next_grant_at = None
     else:
@@ -791,6 +805,7 @@ def set_user_membership_by_email(
         if req.clear_pending_grants or (
             user.pro_credit_next_grant_at is not None and utc(user.pro_credit_next_grant_at) >= expiry
         ):
+            user.pro_credit_schedule = None
             user.pro_credit_grants_remaining = 0
             user.pro_credit_next_grant_at = None
 

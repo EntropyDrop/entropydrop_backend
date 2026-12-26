@@ -1,10 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from io import BytesIO
+from PIL import Image
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, or_
+from sqlalchemy import case, desc, func, literal, or_, select
+from starlette.concurrency import run_in_threadpool
 from typing import List, Optional
 from pydantic import BaseModel
 import uuid
 import os
+import re
 import datetime
 
 import models
@@ -17,13 +22,29 @@ from media_validation import forum_image_url
 from redis import Redis
 from rate_limit import limiter, get_authenticated_or_remote_address
 
-redis_client = Redis.from_url(settings.REDIS_URL)
+redis_client = Redis.from_url(
+    settings.REDIS_URL,
+    health_check_interval=20,
+    socket_timeout=5,
+    socket_connect_timeout=5,
+    retry_on_timeout=True,
+)
 ALLOWED_FORUM_UPLOAD_TYPES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
+FORUM_IMAGE_FORMAT_MIME = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "WEBP": "image/webp",
+    "GIF": "image/gif",
+}
+MAX_FORUM_IMAGE_BYTES = 512 * 1024
+MAX_FORUM_IMAGE_DIM = 8192
+MAX_FORUM_IMAGE_PIXELS = 25_000_000
+MAX_COMMENT_TREE_DEPTH = 20
 
 def check_rate_limit(user_id: str, action: str, limit: int, err_msg: str, period: int = 86400):
     """
@@ -108,7 +129,7 @@ async def get_presigned_url(
         }
     except Exception as e:
         print(f"Error generating presigned POST data: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to generate upload config: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to generate upload config")
 
 
 def get_relative_time(dt: datetime.datetime) -> str:
@@ -131,32 +152,70 @@ def get_relative_time(dt: datetime.datetime) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+def _build_comment_tree_iterative(
+    root_comments: list[models.ForumComment],
+    replies: list[models.ForumComment],
+    user_map: dict[str, models.User],
+    *,
+    max_depth: int = MAX_COMMENT_TREE_DEPTH,
+) -> List[schemas.ForumCommentResponse]:
+    children_by_parent: dict[str, list[models.ForumComment]] = {}
+    for reply in replies:
+        if reply.parent_id is not None:
+            children_by_parent.setdefault(reply.parent_id, []).append(reply)
+    for child_list in children_by_parent.values():
+        child_list.sort(key=lambda x: x.created_at)
+
+    def _to_node(c: models.ForumComment) -> schemas.ForumCommentResponse:
+        u = user_map.get(c.user_id)
+        return schemas.ForumCommentResponse(
+            id=c.id,
+            author=(u.public_username if u else None) or "GuestMaker",
+            avatarUrl=u.public_picture if u else None,
+            skinUrl=u.skin_url if u else None,
+            isPro=u.is_pro if u else False,
+            content=c.content,
+            createdAt=get_relative_time(c.created_at),
+            replies=[],
+        )
+
+    roots_sorted = sorted(root_comments, key=lambda x: x.created_at)
+    root_nodes: list[schemas.ForumCommentResponse] = []
+    stack: list[tuple[str, schemas.ForumCommentResponse, int]] = []
+    visited: set[str] = set()
+
+    for root in roots_sorted:
+        if root.id in visited:
+            continue
+        visited.add(root.id)
+        node = _to_node(root)
+        root_nodes.append(node)
+        stack.append((root.id, node, 0))
+
+    while stack:
+        parent_id, parent_node, depth = stack.pop()
+        if depth >= max_depth:
+            parent_node.canReply = False
+            continue
+        for child in children_by_parent.get(parent_id, ()):
+            if child.id in visited:
+                continue
+            visited.add(child.id)
+            child_node = _to_node(child)
+            parent_node.replies.append(child_node)
+            stack.append((child.id, child_node, depth + 1))
+
+    return root_nodes
+
+
 def get_comment_tree(db: Session, post_id: str) -> List[schemas.ForumCommentResponse]:
     comments = db.query(models.ForumComment).filter(models.ForumComment.post_id == post_id).all()
     user_ids = {c.user_id for c in comments}
     users = db.query(models.User).filter(models.User.id.in_(user_ids)).all() if user_ids else []
     user_map = {u.id: u for u in users}
-
-    def build_tree(parent_id: Optional[str] = None) -> List[schemas.ForumCommentResponse]:
-        tree = []
-        level_comments = [c for c in comments if c.parent_id == parent_id]
-        level_comments.sort(key=lambda x: x.created_at)
-        for c in level_comments:
-            u = user_map.get(c.user_id)
-            replies = build_tree(c.id)
-            tree.append(schemas.ForumCommentResponse(
-                id=c.id,
-                author=(u.public_username if u else None) or "GuestMaker",
-                avatarUrl=u.public_picture if u else None,
-                skinUrl=u.skin_url if u else None,
-                isPro=u.is_pro if u else False,
-                content=c.content,
-                createdAt=get_relative_time(c.created_at),
-                replies=replies
-            ))
-        return tree
-
-    return build_tree(None)
+    roots = [c for c in comments if c.parent_id is None]
+    replies = [c for c in comments if c.parent_id is not None]
+    return _build_comment_tree_iterative(roots, replies, user_map)
 
 
 @router.get("/forum/posts", response_model=schemas.ForumPostsPaginatedResponse)
@@ -164,8 +223,8 @@ async def list_posts(
     category: Optional[str] = None,
     search: Optional[str] = None,
     sort: str = "latest",
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: Optional[models.User] = Depends(auth.get_current_user_optional)
 ):
@@ -320,8 +379,8 @@ async def get_post(
 @router.get("/forum/posts/{post_id}/comments", response_model=schemas.ForumCommentsPaginatedResponse)
 async def list_comments(
     post_id: str,
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db)
 ):
     # Get total count of first-level comments
@@ -340,38 +399,12 @@ async def list_comments(
         models.ForumComment.parent_id != None
     ).all()
     
-    # Combine first_level_comments and replies to build the tree
     all_comments = first_level_comments + replies
-    
     user_ids = {c.user_id for c in all_comments}
     users = db.query(models.User).filter(models.User.id.in_(user_ids)).all() if user_ids else []
     user_map = {u.id: u for u in users}
-    
-    def build_tree(parent_id: Optional[str] = None, current_level_comments = None) -> List[schemas.ForumCommentResponse]:
-        tree = []
-        if current_level_comments is None:
-            # Root level, use paginated first level comments
-            level_comments = list(first_level_comments)
-        else:
-            level_comments = [c for c in replies if c.parent_id == parent_id]
-            
-        level_comments.sort(key=lambda x: x.created_at)
-        for c in level_comments:
-            u = user_map.get(c.user_id)
-            child_replies = build_tree(c.id, current_level_comments=replies)
-            tree.append(schemas.ForumCommentResponse(
-                id=c.id,
-                author=(u.public_username if u else None) or "GuestMaker",
-                avatarUrl=u.public_picture if u else None,
-                skinUrl=u.skin_url if u else None,
-                isPro=u.is_pro if u else False,
-                content=c.content,
-                createdAt=get_relative_time(c.created_at),
-                replies=child_replies
-            ))
-        return tree
 
-    res = build_tree(None)
+    res = _build_comment_tree_iterative(first_level_comments, replies, user_map)
     return schemas.ForumCommentsPaginatedResponse(
         comments=res,
         total=total,
@@ -380,30 +413,93 @@ async def list_comments(
     )
 
 
+def validate_forum_image(data: bytes) -> str:
+    """Decode and verify uploaded forum image bytes before publishing to forum/active/."""
+    if not data or len(data) > MAX_FORUM_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid uploaded image file. / 上传的图片文件无效。",
+        )
+    try:
+        with Image.open(BytesIO(data), formats=tuple(FORUM_IMAGE_FORMAT_MIME)) as img:
+            width, height = img.size
+            if (
+                width <= 0
+                or height <= 0
+                or width > MAX_FORUM_IMAGE_DIM
+                or height > MAX_FORUM_IMAGE_DIM
+                or width * height > MAX_FORUM_IMAGE_PIXELS
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid image dimensions. / 图片尺寸无效。",
+                )
+            detected = img.format
+            img.verify()
+        with Image.open(BytesIO(data), formats=(detected,)) as img:
+            img.load()
+    except HTTPException:
+        raise
+    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError, EOFError, OverflowError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid uploaded image file. / 上传的图片文件无效。",
+        ) from exc
+    if detected not in FORUM_IMAGE_FORMAT_MIME:
+        raise HTTPException(
+            status_code=400,
+            detail="Only PNG, JPEG, WebP, and GIF uploads are allowed",
+        )
+    return FORUM_IMAGE_FORMAT_MIME[detected]
+
+
+def _temp_image_names(content: str, image_url: Optional[str]) -> list[str]:
+    names = re.findall(r'forum/temp/([a-zA-Z0-9]+\.[a-zA-Z0-9]+)', content + "\n" + (image_url or ""))
+    return list(dict.fromkeys(names))
+
+
+def _cleanup_temp_images(content: str, image_url: Optional[str] = None) -> None:
+    """Only committed posts and replies can retire their retryable upload URLs."""
+    for name in _temp_image_names(content, image_url):
+        try:
+            s3_client.delete_object(Bucket=settings.AWS_BUCKET_NAME, Key=f"forum/temp/{name}")
+        except Exception as exc:
+            print(f"Failed to clean up temporary forum upload {name}: {exc}")
+
+
 def confirm_temp_images(content: str, image_url: Optional[str] = None) -> tuple[str, Optional[str]]:
-    """
-    Finds any temporary S3 forum uploads in the content and image_url,
-    copies them to the active/ permanent folder, deletes the temporary ones,
-    and updates the URLs.
-    """
-    import re
+    """Validate the entire batch, then copy to deterministic, retry-safe keys."""
     bucket = settings.AWS_BUCKET_NAME
-    
-    # Find all temp filenames in content
-    content_filenames = re.findall(r'forum/temp/([a-zA-Z0-9]+\.[a-zA-Z0-9]+)', content)
-    
-    # Find if image_url is also temp
-    image_filename = None
-    if image_url:
-        match = re.search(r'forum/temp/([a-zA-Z0-9]+\.[a-zA-Z0-9]+)', image_url)
-        if match:
-            image_filename = match.group(1)
-            
-    # Combine unique filenames to process
-    all_filenames = list(set(content_filenames + ([image_filename] if image_filename else [])))
-    
-    # Move each file in S3
-    for fname in all_filenames:
+    validated = []
+    for fname in _temp_image_names(content, image_url):
+        src_key = f"forum/temp/{fname}"
+        try:
+            obj = s3_client.get_object(Bucket=bucket, Key=src_key)
+            body = obj["Body"]
+            try:
+                raw_bytes = body.read(MAX_FORUM_IMAGE_BYTES + 1)
+            finally:
+                if hasattr(body, "close"):
+                    body.close()
+        except Exception as exc:
+            print(f"Failed to fetch temporary forum upload {src_key}: {exc}")
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded image was not found or could not be verified. / 无法验证上传的图片。",
+            ) from exc
+
+        try:
+            detected_content_type = validate_forum_image(raw_bytes)
+        except HTTPException:
+            try:
+                s3_client.delete_object(Bucket=bucket, Key=src_key)
+            except Exception:
+                pass
+            raise
+
+        validated.append((fname, detected_content_type, obj.get("ETag")))
+
+    for fname, detected_content_type, etag in validated:
         src_key = f"forum/temp/{fname}"
         dest_key = f"forum/active/{fname}"
         try:
@@ -411,11 +507,18 @@ def confirm_temp_images(content: str, image_url: Optional[str] = None) -> tuple[
                 Bucket=bucket,
                 CopySource={'Bucket': bucket, 'Key': src_key},
                 Key=dest_key,
-                ACL='public-read'
+                ACL='public-read',
+                MetadataDirective='REPLACE',
+                ContentType=detected_content_type,
+                ContentDisposition='inline',
+                **({"CopySourceIfMatch": etag} if etag else {}),
             )
-            s3_client.delete_object(Bucket=bucket, Key=src_key)
-        except Exception as e:
-            print(f"Failed to move S3 object {src_key} to {dest_key}: {e}")
+        except Exception as exc:
+            print(f"Failed to promote S3 object {src_key} to {dest_key}: {exc}")
+            raise HTTPException(
+                status_code=503,
+                detail="Failed to publish uploaded image. Please retry shortly.",
+            ) from exc
             
     # Rewrite URLs in content and image_url
     new_content = content.replace("forum/temp/", "forum/active/")
@@ -424,50 +527,87 @@ def confirm_temp_images(content: str, image_url: Optional[str] = None) -> tuple[
     return new_content, new_image_url
 
 
+_MD_INLINE_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<dest>[^)]*)\)", re.DOTALL)
+_MD_REF_DEF_RE = re.compile(
+    r"(?m)^(?:[ \t]*>[ \t]*|[ \t]*(?:[-+*]|\d+[.)])[ \t]+)*[ \t]{0,3}\[[^\]]+\]\s*:"
+)
+_MD_REF_LINK_RE = re.compile(r"!?\[[^\]]*\]\s*\[[^\]]*\]", re.DOTALL)
+_MD_INLINE_LINK_OR_IMG_RE = re.compile(r"!?\[[^\]]*\]\s*\([^\)]*\)", re.DOTALL)
+_HTML_TAG_OR_AUTOLINK_RE = re.compile(
+    r"<\s*(?:!--|/?\s*[a-zA-Z][^>]*>|[a-zA-Z][a-zA-Z0-9+.-]*:|//)"
+    r"|<\s*(?:script|iframe|svg|object|embed|img|a)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_DANGEROUS_SCHEME_RE = re.compile(r"\b(?:javascript|vbscript|data)\s*:", re.IGNORECASE)
+_RAW_URL_RE = re.compile(
+    r"https?://[^\s\)]+|\bwww\.[a-zA-Z0-9-]+\.[a-zA-Z]{2,}",
+    re.IGNORECASE,
+)
+_PROTOCOL_RELATIVE_URL_RE = re.compile(
+    r"(?:^|[\s(\[<\"'=:])//(?:"
+    r"\[[0-9a-fA-F:.]+\](?::\d+)?(?:/[^\s\)\]>\"']*)?"
+    r"|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/[^\s\)\]>\"']*)?"
+    r"|[a-zA-Z0-9][a-zA-Z0-9.-]*(?:\.[a-zA-Z0-9-]+|:\d+|/[^\s\)\]>\"']*)"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def validate_post_content(content: str, category: str):
-    import re
-    # 2. Raw HTML is not allowed in user-authored forum markdown.
-    if re.search(r'<\s*/?\s*[a-zA-Z][^>]*>', content):
+    # 1. Raw HTML tags, comments, and autolinks are never allowed.
+    if _HTML_TAG_OR_AUTOLINK_RE.search(content):
         raise HTTPException(
             status_code=400,
             detail="Raw HTML is not allowed. / 帖子中不允许包含 HTML。"
         )
 
-    # 3. Extract markdown images: ![alt](url)
-    md_images = re.findall(r'!\[.*?\]\((.*?)\)', content)
+    # 2. Reference-style markdown link/image definitions and usages are rejected
+    #    because they can smuggle arbitrary schemes or external URLs.
+    if _MD_REF_DEF_RE.search(content) or _MD_REF_LINK_RE.search(content):
+        raise HTTPException(
+            status_code=400,
+            detail="Clickable links are not allowed. / 帖子中不允许包含可点击的链接。"
+        )
 
-    all_images = md_images
+    # 3. Extract inline markdown images (including multiline alt text) and validate every URL.
+    all_images = []
+    for match in _MD_INLINE_IMAGE_RE.finditer(content):
+        raw_dest = match.group("dest").strip()
+        if raw_dest.startswith("<") and raw_dest.endswith(">"):
+            raw_dest = raw_dest[1:-1].strip()
+        forum_image_url(raw_dest)
+        all_images.append(raw_dest)
     
-    # 4. Showcase must have at least one image
+    # 4. Showcase must have at least one valid internal image.
     if category == "showcase" and not all_images:
         raise HTTPException(
             status_code=400,
             detail="Showcase posts must contain at least one image. / 玩家晒图必须包含至少一张图片。"
         )
-    
-    # 5. Check for external images
-    for img_url in all_images:
-        forum_image_url(img_url.strip())
 
-    # 6. Remove all valid images from the content to inspect what's left
-    temp_content = re.sub(r'!\[.*?\]\(.*?\)', '', content)
-    
-    # 7. Check for remaining markdown links: [text](url)
-    if re.search(r'\[.*?\]\(.*?\)', temp_content):
+    # 5. Strip only validated inline images before inspecting remaining text.
+    temp_content = _MD_INLINE_IMAGE_RE.sub("", content)
+
+    # 6. Check for remaining inline markdown links/images (including multiline forms).
+    if _MD_INLINE_LINK_OR_IMG_RE.search(temp_content):
         raise HTTPException(
             status_code=400,
             detail="Clickable links are not allowed. / 帖子中不允许包含可点击的链接。"
         )
         
-    # 8. Check for HTML links: <a ...>
-    if re.search(r'<a\s+.*?>', temp_content, re.IGNORECASE) or re.search(r'href\s*=', temp_content, re.IGNORECASE):
+    # 7. Check for HTML links / href attributes or dangerous URI schemes.
+    if (
+        re.search(r"<a\s+.*?>", temp_content, re.IGNORECASE | re.DOTALL)
+        or re.search(r"href\s*=", temp_content, re.IGNORECASE)
+        or _DANGEROUS_SCHEME_RE.search(temp_content)
+    ):
         raise HTTPException(
             status_code=400,
             detail="Clickable links are not allowed. / 帖子中不允许包含可点击的链接。"
         )
         
-    # 9. Check for raw URLs: http:// or https:// or www.
-    if re.search(r'https?://[^\s\)]+', temp_content, re.IGNORECASE) or re.search(r'\bwww\.[a-zA-Z0-9-]+\.[a-zA-Z]{2,}', temp_content, re.IGNORECASE):
+    # 8. Check for raw URLs (http://, https://, www.) and protocol-relative URLs (//host/...).
+    if _RAW_URL_RE.search(temp_content) or _PROTOCOL_RELATIVE_URL_RE.search(temp_content):
         raise HTTPException(
             status_code=400,
             detail="Raw URLs are not allowed. / 帖子中不允许包含网址。"
@@ -490,7 +630,7 @@ async def create_post(
 
     # Move temp images to active in S3 and rewrite URLs
     cover = forum_image_url(req.image) if req.image is not None else None
-    content, image = confirm_temp_images(req.content, cover)
+    content, image = await run_in_threadpool(confirm_temp_images, req.content, cover)
 
     tags = []
     if req.body_type:
@@ -514,6 +654,7 @@ async def create_post(
     )
     db.add(post)
     db.commit()
+    await run_in_threadpool(_cleanup_temp_images, req.content, cover)
     db.refresh(post)
 
     role = "Member"
@@ -556,48 +697,95 @@ async def like_post(
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    existing_like = db.query(models.ForumPostLike).filter(
-        models.ForumPostLike.user_id == current_user.id,
-        models.ForumPostLike.post_id == post.id
-    ).first()
+    deleted = (
+        db.query(models.ForumPostLike)
+        .filter(
+            models.ForumPostLike.user_id == current_user.id,
+            models.ForumPostLike.post_id == post.id,
+        )
+        .delete(synchronize_session=False)
+    )
 
-    if existing_like:
-        db.delete(existing_like)
-        post.likes_count = max(0, post.likes_count - 1)
-        db.commit()
-        db.refresh(post)
-        
-        # Remove unread like notification if it exists
-        notif = db.query(models.ForumNotification).filter(
+    if deleted:
+        db.query(models.ForumPost).filter(
+            models.ForumPost.id == post.id
+        ).update(
+            {
+                models.ForumPost.likes_count: case(
+                    (
+                        func.coalesce(models.ForumPost.likes_count, 0) > deleted,
+                        func.coalesce(models.ForumPost.likes_count, 0) - deleted,
+                    ),
+                    else_=0,
+                )
+            },
+            synchronize_session=False,
+        )
+        db.query(models.ForumNotification).filter(
             models.ForumNotification.user_id == post.user_id,
             models.ForumNotification.sender_id == current_user.id,
             models.ForumNotification.type == "like",
-            models.ForumNotification.post_id == post.id
-        ).first()
-        if notif:
-            db.delete(notif)
-            db.commit()
-
-        return {"isLiked": False, "likes": post.likes_count}
-    else:
-        like = models.ForumPostLike(user_id=current_user.id, post_id=post.id)
-        db.add(like)
-        post.likes_count += 1
+            models.ForumNotification.post_id == post.id,
+        ).delete(synchronize_session=False)
         db.commit()
-        db.refresh(post)
-
-        if post.user_id != current_user.id:
-            notif = models.ForumNotification(
-                user_id=post.user_id,
-                sender_id=current_user.id,
-                type="like",
-                post_id=post.id,
-                is_read=False
+        is_liked = False
+    else:
+        try:
+            with db.begin_nested():
+                db.add(models.ForumPostLike(user_id=current_user.id, post_id=post.id))
+                db.flush()
+            db.query(models.ForumPost).filter(
+                models.ForumPost.id == post.id
+            ).update(
+                {
+                    models.ForumPost.likes_count: func.coalesce(
+                        models.ForumPost.likes_count, 0
+                    ) + 1
+                },
+                synchronize_session=False,
             )
-            db.add(notif)
+            if post.user_id != current_user.id:
+                db.add(
+                    models.ForumNotification(
+                        user_id=post.user_id,
+                        sender_id=current_user.id,
+                        type="like",
+                        post_id=post.id,
+                        is_read=False,
+                    )
+                )
             db.commit()
+            is_liked = True
+        except IntegrityError:
+            db.rollback()
+            is_liked = True
 
-        return {"isLiked": True, "likes": post.likes_count}
+    db.expire_all()
+    likes = (
+        db.query(models.ForumPost.likes_count)
+        .filter(models.ForumPost.id == post_id)
+        .scalar()
+    )
+    return {"isLiked": is_liked, "likes": int(likes or 0)}
+
+
+def _reply_depth(db: Session, post_id: str, parent_id: str) -> int:
+    """Count ancestors in one bounded query, requiring a root in this post."""
+    comment = models.ForumComment
+    chain = select(comment.parent_id, literal(1).label("depth")).where(
+        comment.id == parent_id, comment.post_id == post_id
+    ).cte(recursive=True)
+    chain = chain.union_all(
+        select(comment.parent_id, chain.c.depth + 1)
+        .join(chain, comment.id == chain.c.parent_id)
+        .where(comment.post_id == post_id, chain.c.depth < MAX_COMMENT_TREE_DEPTH)
+    )
+    last = db.execute(select(chain).order_by(chain.c.depth.desc()).limit(1)).first()
+    if not last:
+        raise HTTPException(400, "Parent comment not found")
+    if last.parent_id is not None:
+        raise HTTPException(400, "Reply depth limit reached. Reply to an earlier comment instead. / 回复层数已达上限，请回复上一级评论。")
+    return last.depth
 
 
 @router.post("/forum/posts/{post_id}/comments", response_model=schemas.ForumCommentResponse)
@@ -613,26 +801,23 @@ async def create_comment(
         50,
         "Daily limit of 50 comments/replies exceeded. / 每日回复次数已达上限（50次）。"
     )
+    validate_post_content(req.content, "comment")
     post = db.query(models.ForumPost).filter(models.ForumPost.id == post_id).first()
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    if req.parent_id:
-        parent_comment = db.query(models.ForumComment).filter(
-            models.ForumComment.id == req.parent_id,
-            models.ForumComment.post_id == post_id
-        ).first()
-        if not parent_comment:
-            raise HTTPException(status_code=400, detail="Parent comment not found")
+    depth = _reply_depth(db, post_id, req.parent_id) if req.parent_id is not None else 0
+    comment_content, _ = await run_in_threadpool(confirm_temp_images, req.content)
 
     comment = models.ForumComment(
         post_id=post_id,
         parent_id=req.parent_id,
         user_id=current_user.id,
-        content=req.content
+        content=comment_content
     )
     db.add(comment)
     db.commit()
+    await run_in_threadpool(_cleanup_temp_images, req.content)
     db.refresh(comment)
 
     if req.parent_id:
@@ -669,14 +854,15 @@ async def create_comment(
         isPro=current_user.is_pro,
         content=comment.content,
         createdAt=get_relative_time(comment.created_at),
+        canReply=depth < MAX_COMMENT_TREE_DEPTH,
         replies=[]
     )
 
 
 @router.get("/forum/notifications", response_model=schemas.ForumNotificationsPaginatedResponse)
 async def list_notifications(
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):

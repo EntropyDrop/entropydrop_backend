@@ -1,11 +1,14 @@
 from credit_balance import lock_balance
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Form, BackgroundTasks, Query, Request, Response
+import hashlib
 import json
+import logging
 import os
 import time
 from media_validation import validate_image
 from typing import Literal, Optional
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, case, func, or_
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 import models
 import schemas
@@ -39,6 +42,7 @@ redis_conn = Redis.from_url(
 )
 
 router = APIRouter(prefix="/api", tags=["generate"])
+logger = logging.getLogger(__name__)
 ACTIVE_GENERATION_STATUSES = ["pending", "processing", "pending_skin", "processing_skin"]
 RECOVERABLE_GENERATION_STATUSES = ACTIVE_GENERATION_STATUSES
 SECOND_STAGE_STATUSES = {"pending_skin", "processing_skin"}
@@ -65,6 +69,18 @@ RENDER_TO_UV_RETRY_INTERVALS_SECONDS = [
 ]
 RESULT_QUEUE_KEY = os.getenv("GENERATE_RESULT_QUEUE_KEY", "generate_results")
 RESULT_PROCESSING_QUEUE_KEY = os.getenv("GENERATE_RESULT_PROCESSING_QUEUE_KEY", "generate_results_processing")
+RESULT_DLQ_KEY = os.getenv("GENERATE_RESULT_DLQ_KEY", "generate_results_dlq")
+RESULT_DLQ_MAX_LEN = int(os.getenv("GENERATE_RESULT_DLQ_MAX_LEN", "1000"))
+RESULT_MAX_RETRIES = int(os.getenv("GENERATE_RESULT_MAX_RETRIES", "5"))
+RESULT_RETRY_TTL_SECONDS = int(os.getenv("GENERATE_RESULT_RETRY_TTL_SECONDS", "86400"))
+VALID_RESULT_STATUSES = frozenset({
+    "pending",
+    "processing",
+    "pending_skin",
+    "processing_skin",
+    "success",
+    "failed",
+})
 GENERATION_RECOVERY_MIN_AGE_SECONDS = int(os.getenv("GENERATION_RECOVERY_MIN_AGE_SECONDS", "300"))
 GENERATION_CANCELLATION_TTL_SECONDS = int(
     os.getenv("GENERATION_CANCELLATION_TTL_SECONDS", str(7 * 24 * 3600))
@@ -628,6 +644,46 @@ async def get_generation_credit_cost(
 
 
 _QUEUE_STATUS_CACHE: dict[str, dict] = {}
+QUEUE_STATUS_CACHE_MAXSIZE = 128
+QUEUE_STATUS_CACHE_TTL_SECONDS = 3.0
+
+
+def _is_cacheable_queue_status_filter(
+    model_version: Optional[str],
+    aux_model_version: Optional[str],
+    mode: Optional[str],
+) -> bool:
+    known_models = (
+        set(MODEL_PIPELINES)
+        | set(AVAILABLE_IMAGE_TO_SKIN_MODELS)
+        | {LEGACY_SKIN_MODEL_VERSION}
+    )
+    known_aux_models = (
+        set(AVAILABlE_TEXT_TO_IMAGE_MODELS) | set(AVAILABLE_IMAGE_EDIT_MODELS)
+    )
+    if model_version and model_version not in known_models:
+        return False
+    if aux_model_version and aux_model_version not in known_aux_models:
+        return False
+    if mode and mode not in ALLOWED_MODES:
+        return False
+    return True
+
+
+def _prune_and_store_queue_status_cache(cache_key: str, data: dict, now: float) -> None:
+    expired_keys = [
+        k for k, v in _QUEUE_STATUS_CACHE.items()
+        if now >= v.get("expires_at", 0.0)
+    ]
+    for k in expired_keys:
+        _QUEUE_STATUS_CACHE.pop(k, None)
+    while len(_QUEUE_STATUS_CACHE) >= QUEUE_STATUS_CACHE_MAXSIZE and cache_key not in _QUEUE_STATUS_CACHE:
+        oldest_key = next(iter(_QUEUE_STATUS_CACHE))
+        _QUEUE_STATUS_CACHE.pop(oldest_key, None)
+    _QUEUE_STATUS_CACHE[cache_key] = {
+        "expires_at": now + QUEUE_STATUS_CACHE_TTL_SECONDS,
+        "data": data,
+    }
 
 
 @router.get("/generate/queue_status")
@@ -643,14 +699,25 @@ def get_queue_status(
     """
     Get the generation queue status for waiting and processing tasks.
     Can be filtered by model_version, aux_model_version, and/or mode.
-    Cached for 3 seconds per filter combination to prevent database load spikes.
+    Cached for 3 seconds per valid filter combination to prevent database load spikes.
     """
     global _QUEUE_STATUS_CACHE
+    model_version = model_version or None
+    aux_model_version = aux_model_version or None
+    mode = mode or None
+    if mode is not None and mode not in ALLOWED_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid mode. Allowed: {', '.join(sorted(ALLOWED_MODES))}",
+        )
+
     now = time.time()
+    cacheable = _is_cacheable_queue_status_filter(model_version, aux_model_version, mode)
     cache_key = f"{model_version or ''}:{aux_model_version or ''}:{mode or ''}"
-    cached_entry = _QUEUE_STATUS_CACHE.get(cache_key)
-    if cached_entry and now < cached_entry.get("expires_at", 0.0):
-        return cached_entry.get("data")
+    if cacheable:
+        cached_entry = _QUEUE_STATUS_CACHE.get(cache_key)
+        if cached_entry and now < cached_entry.get("expires_at", 0.0):
+            return cached_entry.get("data")
 
     query = (
         db.query(models.GenerationLog.status, func.count(models.GenerationLog.id))
@@ -674,10 +741,8 @@ def get_queue_status(
         "processing_count": processing_count,
         "total_queue_count": total_queue_count,
     }
-    _QUEUE_STATUS_CACHE[cache_key] = {
-        "expires_at": now + 3.0,
-        "data": data,
-    }
+    if cacheable:
+        _prune_and_store_queue_status_cache(cache_key, data, now)
     return data
 
 
@@ -834,26 +899,7 @@ async def generate_image(
             detail="The selected model is exclusive to Pro users. Please upgrade your subscription to access this model."
         )
 
-    # Quota Check
-    generation_credit_cost = pricing["credits"]
-    remaining = lock_balance(db, current_user)
-    if remaining < generation_credit_cost:
-        raise HTTPException(status_code=403, detail="Insufficient credits")
-    
-    # Deduct credit
-    current_user.credits = max(0, (current_user.credits or 0) - generation_credit_cost)
-    # Record credit log
-    log_entry = models.CreditLog(
-        user_id=current_user.id,
-        amount=-generation_credit_cost,
-        action="generation",
-        source=f"Skin Generation: {log_id}"
-    )
-    db.add(log_entry)
-    # Limit removed for default collections
-
-    # Validation and Defaults
-
+    # Validation and Defaults BEFORE file I/O, S3 upload, or acquiring the user DB row lock.
     if guidance is None:
         guidance = 4.0
     if not (0.1 <= guidance <= 15.0):
@@ -861,68 +907,144 @@ async def generate_image(
     if n_step is not None and not (20 <= n_step <= 120):
         raise HTTPException(status_code=400, detail="n_step must be between 20 and 120")
 
+    requires_file = mode in {"aigc_image_to_skin", "aigc_image_edit_to_skin"}
+    if requires_file and file is None:
+        raise HTTPException(status_code=400, detail="Source image file is required for this mode")
+
     file_content = None
     content_type = None
-    if file:
+    extension = None
+    if file is not None:
         file_content = await file.read()
+        if not file_content:
+            raise HTTPException(status_code=400, detail="Source image file is required for this mode")
         if len(file_content) > 512 * 1024:
             raise HTTPException(status_code=400, detail="File too large (Max 512KB)")
         content_type, extension = await asyncio.to_thread(validate_image, file_content, skin=False)
 
+    license_code = licenses.generated_license(
+        current_user, parent_log, source_rights or ("external" if file else None)
+    )
+
     source_filename = None
-    
     if file_content:
         source_filename = f"uploads/{log_id}.{extension}"
         try:
-            upload_to_s3(file_content, source_filename, is_public, content_type or "image/png")
+            await asyncio.to_thread(
+                upload_to_s3,
+                file_content,
+                source_filename,
+                is_public,
+                content_type or "image/png",
+            )
         except Exception as e:
             import traceback
             err_detail = traceback.format_exc()
             print(f"S3 upload error for {log_id}: {err_detail}")
             raise HTTPException(status_code=500, detail="Image upload failed, please try again later")
 
-    license_code = licenses.generated_license(
-        current_user, parent_log, source_rights or ("external" if file else None)
-    )
-    log = models.GenerationLog(
-        id=log_id,
-        prompt=prompt,
-        name= f"{display_log_name(parent_log)[:20]}...{(prompt or '')[:20]} " if mode == "aigc_image_edit_to_skin" and parent_log else (prompt[:100] if prompt else "Untitled"),
-        mode=mode,
-        user_id=current_user.id,
-        is_public=is_public,
-        model_version=model_version,
-        aux_model_version=aux_model_version,
-        credits_charged=generation_credit_cost,
-        recoverable=(model_version == LEGACY_SKIN_MODEL_VERSION),
-        provider_submission_state=(
-            "not_started"
-            if is_sking_ddj_model(model_version)
-            else None
-        ),
-        parent=parent,
-        seed=seed,
-        n_step=n_step,
-        guidance=guidance,
-        status="pending",
-        is_pro=current_user.is_pro_active,
-        pro_priority=current_user.is_pro_active,
-        license=license_code,
-        public_license=licenses.public_license_for(license_code, is_public, consent=public_license_consent),
-        license_version=licenses.LICENSE_VERSION,
-        source=source_filename
-    )
-    db.add(log)
-    db.commit()
-    db.refresh(log)
+    # Quota, queue/private limits, and credit deduction are verified under the user row lock
+    # AFTER slow file validation and S3 upload so the row lock and event loop are never stalled.
+    generation_credit_cost = pricing["credits"]
+    owner_id = current_user.id
+    committing = False
+    try:
+        remaining = lock_balance(db, current_user)
+
+        if not is_public:
+            if not current_user.is_pro_active:
+                raise HTTPException(status_code=403, detail="Free users have no private quota, please subscribe to Pro")
+            total_private_files = db.query(models.GenerationLog).filter(
+                models.GenerationLog.user_id == current_user.id,
+                models.GenerationLog.is_public == False,
+                models.GenerationLog.is_deleted == False,
+            ).count()
+            private_limit = 5000 if current_user.pro_level == "pro-max" else 1000
+            if total_private_files >= private_limit:
+                raise HTTPException(status_code=400, detail=f"Total private assets limit reached ({private_limit} items)")
+
+        user_queue_count = db.query(models.GenerationLog).filter(
+            models.GenerationLog.user_id == current_user.id,
+            models.GenerationLog.status.in_(ACTIVE_GENERATION_STATUSES),
+        ).count()
+        queue_max_len = 2 if current_user.is_pro_active else 1
+        if user_queue_count >= queue_max_len:
+            raise HTTPException(
+                status_code=429,
+                detail=f"You already have {queue_max_len} task(s) in the queue. Please wait for them to finish.",
+            )
+
+        if remaining < generation_credit_cost:
+            raise HTTPException(status_code=403, detail="Insufficient credits")
+
+        # Deduct credit
+        current_user.credits = max(0, (current_user.credits or 0) - generation_credit_cost)
+        # Record credit log
+        log_entry = models.CreditLog(
+            user_id=current_user.id,
+            amount=-generation_credit_cost,
+            action="generation",
+            source=f"Skin Generation: {log_id}"
+        )
+        db.add(log_entry)
+
+        log = models.GenerationLog(
+            id=log_id,
+            prompt=prompt,
+            name= f"{display_log_name(parent_log)[:20]}...{(prompt or '')[:20]} " if mode == "aigc_image_edit_to_skin" and parent_log else (prompt[:100] if prompt else "Untitled"),
+            mode=mode,
+            user_id=current_user.id,
+            is_public=is_public,
+            model_version=model_version,
+            aux_model_version=aux_model_version,
+            credits_charged=generation_credit_cost,
+            recoverable=(model_version == LEGACY_SKIN_MODEL_VERSION),
+            provider_submission_state=(
+                "not_started"
+                if is_sking_ddj_model(model_version)
+                else None
+            ),
+            parent=parent,
+            seed=seed,
+            n_step=n_step,
+            guidance=guidance,
+            status="pending",
+            is_pro=current_user.is_pro_active,
+            pro_priority=current_user.is_pro_active,
+            license=license_code,
+            public_license=licenses.public_license_for(license_code, is_public, consent=public_license_consent),
+            license_version=licenses.LICENSE_VERSION,
+            source=source_filename
+        )
+        db.add(log)
+        committing = True
+        db.commit()
+    except BaseException:
+        db.rollback()
+        remove_source = bool(source_filename)
+        if committing:
+            # A lost COMMIT acknowledgement can leave a paid, unqueued task.
+            # Preserve its source and refund it in a new, locked transaction.
+            try:
+                stored = _fail_unqueued_generation(db, log_id, owner_id, "Unconfirmed database commit")
+                remove_source = bool(source_filename) and not stored
+            except Exception:
+                remove_source = False
+                db.rollback()
+                logger.exception("Could not verify source ownership for %s", log_id)
+        if remove_source:
+            try:
+                await asyncio.to_thread(delete_from_s3, source_filename, is_public)
+            except Exception:
+                logger.exception("Failed to clean up unused source for %s", log_id)
+        raise
 
     try:
+        db.refresh(log)
         enqueue_generation_task(log, current_user.is_pro_active, content_type or "image/png")
     except Exception as e:
-        log.status = "failed"
-        log.error_msg = f"Failed to enqueue: {e}"
-        refund_generation_credits(db, log)
-        db.commit()
+        db.rollback()
+        _fail_unqueued_generation(db, log_id, owner_id, str(e))
         raise HTTPException(status_code=500, detail="Failed to push to queue")
 
     return {
@@ -931,34 +1053,156 @@ async def generate_image(
         "message": "Task queued"
     }
 
+def _fail_unqueued_generation(db: Session, log_id: str, owner_id: str, reason: str) -> bool:
+    """Return whether the log is durable. Never overwrite a worker's progress."""
+    stored = db.query(models.GenerationLog).filter_by(id=log_id).with_for_update().populate_existing().first()
+    if not stored or stored.user_id != owner_id or stored.status != "pending":
+        db.rollback()
+        return stored is not None
+    stored.status = "failed"
+    stored.recoverable = False
+    stored.error_msg = f"Failed to enqueue: {reason}"
+    refund_generation_credits(db, stored)
+    db.commit()
+    return True
+
+
 def decode_result_message(raw_message):
     if isinstance(raw_message, bytes):
         return raw_message.decode("utf-8")
-    return raw_message
+    if isinstance(raw_message, str):
+        return raw_message
+    raise TypeError(f"Unsupported result message type: {type(raw_message).__name__}")
+
+
+def _result_retry_key(raw_message) -> str:
+    raw_bytes = (
+        raw_message
+        if isinstance(raw_message, bytes)
+        else str(raw_message).encode("utf-8", errors="surrogateescape")
+    )
+    return f"generate_results:retries:{hashlib.sha256(raw_bytes).hexdigest()}"
+
+
+def _validate_optional_result_str(
+    data: dict,
+    field: str,
+    max_len: int,
+) -> Optional[str]:
+    if field not in data or data[field] is None:
+        return None
+    val = data[field]
+    if not isinstance(val, str):
+        return f"{field} must be a string"
+    if "\x00" in val:
+        return f"{field} contains null byte"
+    if len(val) > max_len:
+        return f"{field} exceeds max length {max_len}"
+    return None
+
+
+def validate_result_payload(data) -> tuple[bool, Optional[str]]:
+    if not isinstance(data, dict):
+        return False, f"expected JSON object, got {type(data).__name__}"
+
+    log_id = data.get("log_id")
+    if not isinstance(log_id, str) or not log_id.strip() or "\x00" in log_id or len(log_id) > 64:
+        return False, "invalid log_id"
+
+    status = data.get("status")
+    if not isinstance(status, str) or status not in VALID_RESULT_STATUSES:
+        return False, "invalid status"
+
+    field_limits = (
+        ("result", 500),
+        ("edited_result", 500),
+        ("image_to_skin_edited_result", 500),
+        ("provider_task_id", 100),
+        ("provider_submission_state", 20),
+        ("model_version", 50),
+        ("stage", 50),
+        ("error_msg", 10000),
+    )
+    for field, max_len in field_limits:
+        err = _validate_optional_result_str(data, field, max_len)
+        if err:
+            return False, err
+
+    return True, None
 
 
 def recover_inflight_result_messages():
-    """Move unacked result messages back to the main queue after a listener restart."""
+    """Atomically move unacked result messages back to the main queue after a listener restart."""
     recovered = 0
+    use_lmove = hasattr(redis_conn, "lmove")
     while True:
-        raw_message = redis_conn.rpop(RESULT_PROCESSING_QUEUE_KEY)
+        if use_lmove:
+            raw_message = redis_conn.lmove(
+                RESULT_PROCESSING_QUEUE_KEY,
+                RESULT_QUEUE_KEY,
+                "RIGHT",
+                "LEFT",
+            )
+        else:
+            raw_message = redis_conn.rpoplpush(
+                RESULT_PROCESSING_QUEUE_KEY,
+                RESULT_QUEUE_KEY,
+            )
         if not raw_message:
             break
-        redis_conn.rpush(RESULT_QUEUE_KEY, raw_message)
         recovered += 1
     if recovered:
         print(f"[*] Recovered {recovered} unacked generation result message(s).")
 
 
 def ack_result_message(raw_message):
-    redis_conn.lrem(RESULT_PROCESSING_QUEUE_KEY, 1, raw_message)
-
-
-def requeue_result_message(raw_message):
+    retry_key = _result_retry_key(raw_message)
     with redis_conn.pipeline() as pipe:
         pipe.lrem(RESULT_PROCESSING_QUEUE_KEY, 1, raw_message)
-        pipe.rpush(RESULT_QUEUE_KEY, raw_message)
+        pipe.delete(retry_key)
         pipe.execute()
+
+
+def dead_letter_result_message(raw_message, reason: str):
+    retry_key = _result_retry_key(raw_message)
+    if isinstance(raw_message, bytes):
+        preview = raw_message[:1024].decode("utf-8", errors="replace")
+    else:
+        preview = str(raw_message)[:1024]
+    dlq_entry = json.dumps(
+        {
+            "reason": reason,
+            "payload": preview,
+            "timestamp": time.time(),
+        }
+    )
+    with redis_conn.pipeline() as pipe:
+        pipe.lrem(RESULT_PROCESSING_QUEUE_KEY, 1, raw_message)
+        pipe.lpush(RESULT_DLQ_KEY, dlq_entry)
+        pipe.ltrim(RESULT_DLQ_KEY, 0, RESULT_DLQ_MAX_LEN - 1)
+        pipe.delete(retry_key)
+        pipe.execute()
+
+
+def requeue_result_message(raw_message, reason: str = "processing_error") -> bool:
+    """Requeue to the tail of the FIFO queue up to RESULT_MAX_RETRIES, then route to DLQ."""
+    retry_key = _result_retry_key(raw_message)
+    retry_count = int(redis_conn.incr(retry_key))
+    if retry_count == 1:
+        redis_conn.expire(retry_key, RESULT_RETRY_TTL_SECONDS)
+
+    if retry_count > RESULT_MAX_RETRIES:
+        print(f"[!] Generation result exceeded {RESULT_MAX_RETRIES} retries ({reason}); moving to DLQ.")
+        dead_letter_result_message(raw_message, f"max_retries_exceeded:{reason}")
+        return False
+
+    with redis_conn.pipeline() as pipe:
+        pipe.lrem(RESULT_PROCESSING_QUEUE_KEY, 1, raw_message)
+        # brpoplpush pops from the RIGHT, so lpush places retries at the tail
+        # without starving healthy messages behind a failing one.
+        pipe.lpush(RESULT_QUEUE_KEY, raw_message)
+        pipe.execute()
+    return True
 
 
 def should_apply_generation_status(log: models.GenerationLog, data: dict) -> bool:
@@ -969,6 +1213,10 @@ def should_apply_generation_status(log: models.GenerationLog, data: dict) -> boo
     if not incoming_status:
         return False
     if current_status == "deleted" or log.is_deleted or log.withdrawal:
+        return False
+    # A retried progress message may arrive after the same task's terminal
+    # failure. A paid retry has its own log, never this refunded one.
+    if log.credits_refunded:
         return False
     if current_status == "success":
         return incoming_status == "success" and not log.result
@@ -1104,6 +1352,69 @@ def refund_generation_credits(db: Session, log: models.GenerationLog) -> int:
     return charged
 
 
+def process_result_message(raw_message) -> bool:
+    """Validate and apply one dequeued result message. Returns False if requeued for backoff."""
+    try:
+        data_str = decode_result_message(raw_message)
+    except (UnicodeDecodeError, TypeError) as decode_error:
+        print(f"Malformed UTF-8 generation result moved to DLQ: {decode_error}")
+        dead_letter_result_message(raw_message, f"decode_error:{type(decode_error).__name__}")
+        return True
+
+    try:
+        data = json.loads(data_str)
+    except json.JSONDecodeError as json_error:
+        print(f"Invalid JSON generation result moved to DLQ: {json_error}")
+        dead_letter_result_message(raw_message, "json_decode_error")
+        return True
+
+    is_valid, validation_error = validate_result_payload(data)
+    if not is_valid:
+        print(f"Invalid generation result schema moved to DLQ: {validation_error}")
+        dead_letter_result_message(raw_message, f"invalid_payload:{validation_error}")
+        return True
+
+    log_id = data["log_id"]
+    status = data["status"]
+
+    db = SessionLocal()
+    try:
+        log = (
+            db.query(models.GenerationLog)
+            .filter(models.GenerationLog.id == log_id)
+            .with_for_update()
+            .first()
+        )
+        if log:
+            updated = apply_generation_result_update(log, data)
+            refunded = (
+                refund_generation_credits(db, log)
+                if updated and status == "failed" and not log.recoverable
+                else 0
+            )
+            db.commit()
+            if updated:
+                print(f"[*] Task {log_id} status updated to {status}")
+                if refunded:
+                    print(f"[*] Task {log_id} refunded {refunded} credits")
+            else:
+                print(f"[*] Task {log_id} stale status {status} ignored")
+        ack_result_message(raw_message)
+        return True
+    except DataError as data_err:
+        db.rollback()
+        print(f"Non-retryable DB data error on result message moved to DLQ: {data_err}")
+        dead_letter_result_message(raw_message, "db_data_error")
+        return True
+    except Exception as dbe:
+        db.rollback()
+        print(f"Result write error: {dbe}")
+        requeue_result_message(raw_message, reason=type(dbe).__name__)
+        return False
+    finally:
+        db.close()
+
+
 async def start_result_listener():
     """Listen to Redis results in the background and write to the database."""
     await asyncio.to_thread(recover_inflight_result_messages)
@@ -1120,52 +1431,17 @@ async def start_result_listener():
             if not raw_message:
                 continue
 
-            data_str = decode_result_message(raw_message)
-            try:
-                data = json.loads(data_str)
-            except json.JSONDecodeError as json_error:
-                print(f"Invalid generation result payload discarded: {json_error}")
-                await asyncio.to_thread(ack_result_message, raw_message)
-                continue
-
-            log_id = data.get("log_id")
-            status = data.get("status")
-
-            db = SessionLocal()
-            try:
-                log = (
-                    db.query(models.GenerationLog)
-                    .filter(models.GenerationLog.id == log_id)
-                    .with_for_update()
-                    .first()
-                )
-                if log:
-                    updated = apply_generation_result_update(log, data)
-                    refunded = (
-                        refund_generation_credits(db, log)
-                        if updated and status == "failed" and not log.recoverable
-                        else 0
-                    )
-                    db.commit()
-                    if updated:
-                        print(f"[*] Task {log_id} status updated to {status}")
-                        if refunded:
-                            print(f"[*] Task {log_id} refunded {refunded} credits")
-                    else:
-                        print(f"[*] Task {log_id} stale status {status} ignored")
-                await asyncio.to_thread(ack_result_message, raw_message)
-            except Exception as dbe:
-                db.rollback()
-                print(f"Result write error: {dbe}")
-                await asyncio.to_thread(requeue_result_message, raw_message)
+            handled = await asyncio.to_thread(process_result_message, raw_message)
+            raw_message = None
+            if not handled:
                 await asyncio.sleep(1)
-            finally:
-                db.close()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             print(f"Result Listener loop error: {e}")
             if raw_message is not None:
                 try:
-                    await asyncio.to_thread(requeue_result_message, raw_message)
+                    await asyncio.to_thread(requeue_result_message, raw_message, type(e).__name__)
                 except Exception as requeue_error:
                     print(f"Result requeue error: {requeue_error}")
             await asyncio.sleep(1)
@@ -1178,32 +1454,68 @@ async def toggle_like(
 ):
     log = db.query(models.GenerationLog).filter(
         models.GenerationLog.id == log_id,
-        models.GenerationLog.is_deleted == False
+        models.GenerationLog.is_deleted == False,
+        models.GenerationLog.withdrawal.is_(None),
     ).first()
     if not log:
         raise HTTPException(status_code=404, detail="Log not found")
     if not log.is_public and log.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Permission denied")
-    
-    like = db.query(models.UserLike).filter(
-        models.UserLike.user_id == current_user.id,
-        models.UserLike.log_id == log_id
-    ).first()
-    
-    if like:
-        db.delete(like)
-        log.likes_count = max(0, (log.likes_count or 0) - 1)
+
+    deleted = (
+        db.query(models.UserLike)
+        .filter(
+            models.UserLike.user_id == current_user.id,
+            models.UserLike.log_id == log_id,
+        )
+        .delete(synchronize_session=False)
+    )
+    if deleted:
+        db.query(models.GenerationLog).filter(
+            models.GenerationLog.id == log_id
+        ).update(
+            {
+                models.GenerationLog.likes_count: case(
+                    (
+                        func.coalesce(models.GenerationLog.likes_count, 0) > deleted,
+                        func.coalesce(models.GenerationLog.likes_count, 0) - deleted,
+                    ),
+                    else_=0,
+                )
+            },
+            synchronize_session=False,
+        )
+        db.commit()
         action = "unliked"
     else:
-        new_like = models.UserLike(user_id=current_user.id, log_id=log_id)
-        db.add(new_like)
-        log.likes_count = (log.likes_count or 0) + 1
-        action = "liked"
-    
-    db.commit()
-    db.refresh(log)
-    
-    return {"status": "success", "action": action, "likes_count": log.likes_count}
+        try:
+            with db.begin_nested():
+                db.add(models.UserLike(user_id=current_user.id, log_id=log_id))
+                db.flush()
+            db.query(models.GenerationLog).filter(
+                models.GenerationLog.id == log_id
+            ).update(
+                {
+                    models.GenerationLog.likes_count: func.coalesce(
+                        models.GenerationLog.likes_count, 0
+                    ) + 1
+                },
+                synchronize_session=False,
+            )
+            db.commit()
+            action = "liked"
+        except IntegrityError:
+            db.rollback()
+            action = "liked"
+
+    db.expire_all()
+    likes_count = (
+        db.query(models.GenerationLog.likes_count)
+        .filter(models.GenerationLog.id == log_id)
+        .scalar()
+    )
+
+    return {"status": "success", "action": action, "likes_count": int(likes_count or 0)}
 
 @router.get("/history")
 @limiter.limit(
@@ -1286,7 +1598,15 @@ discovery_cache_last_updated = 0.0
 def set_local_discovery_cache(items):
     global discovery_cache_items, discovery_cache_last_updated
     discovery_cache_items = items
-    discovery_cache_last_updated = time.time()
+    discovery_cache_last_updated = time.time() if items else 0.0
+
+
+def invalidate_discovery_cache():
+    set_local_discovery_cache([])
+    try:
+        redis_conn.delete(DISCOVERY_CACHE_KEY)
+    except Exception as e:
+        print("Discovery cache Redis invalidation error:", e)
 
 def write_discovery_cache_to_redis(items):
     try:
@@ -1337,6 +1657,7 @@ def update_discovery_cache():
         eligible_ids_query = db.query(models.GenerationLog.id).filter(
             models.GenerationLog.is_public == True,
             models.GenerationLog.is_deleted == False,
+            models.GenerationLog.withdrawal.is_(None),
             models.GenerationLog.status == "success",
             sking_ddj_model_filter()
         )
@@ -1394,6 +1715,24 @@ async def start_discovery_cache_job():
 def get_discovery_logs(response: Response, db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     items = get_discovery_cache_items()
+    item_ids = {item.get("id") for item in items if item.get("id")}
+    if item_ids:
+        inactive_ids = {
+            row[0]
+            for row in db.query(models.GenerationLog.id)
+            .filter(
+                models.GenerationLog.id.in_(item_ids),
+                or_(
+                    models.GenerationLog.is_public == False,
+                    models.GenerationLog.is_deleted == True,
+                    models.GenerationLog.withdrawal.isnot(None),
+                    models.GenerationLog.status != "success",
+                ),
+            )
+            .all()
+        }
+        if inactive_ids:
+            items = [item for item in items if item.get("id") not in inactive_ids]
     creator_ids = {item["creator"]["id"] for item in items} - {None}
     creators = {
         user.id: {
@@ -1603,6 +1942,46 @@ async def get_derived_logs(
         })
     return {"items": results}
 
+CONSUME_DELETE_QUOTA_SCRIPT = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+if current > tonumber(ARGV[2]) then
+    redis.call('DECR', KEYS[1])
+    return 0
+end
+return current
+"""
+
+
+def _consume_delete_quota_atomic(day_key: str, *, ttl_seconds: int = 2 * 24 * 3600, limit: int = 1) -> bool:
+    try:
+        result = redis_conn.eval(CONSUME_DELETE_QUOTA_SCRIPT, 1, day_key, ttl_seconds, limit)
+        if isinstance(result, int):
+            return result > 0
+        # Fallback for unit-test FakeRedis doubles that do not execute Lua scripts.
+        count = int(redis_conn.incr(day_key))
+        if count == 1:
+            redis_conn.expire(day_key, ttl_seconds)
+        if count > limit:
+            redis_conn.incr(day_key, -1)
+            return False
+        return True
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Deletion quota service is temporarily unavailable.",
+        ) from exc
+
+
+def _rollback_delete_quota(day_key: str) -> None:
+    try:
+        redis_conn.incr(day_key, -1)
+    except Exception:
+        pass
+
+
 @router.delete("/logs/{id}")
 def delete_log(
     id: str,
@@ -1610,7 +1989,7 @@ def delete_log(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
-    from skin_withdrawal import begin, resume
+    from skin_withdrawal import begin, resume, validate_begin
     log = db.query(models.GenerationLog).filter_by(id=id).with_for_update().populate_existing().first()
     if not log:
         raise HTTPException(status_code=404, detail="Log not found")
@@ -1618,20 +1997,32 @@ def delete_log(
         raise HTTPException(status_code=403, detail="Permission denied")
     if log.is_deleted and not log.withdrawal:
         return {"message": "Creation deleted"}
+
+    # Validate withdrawal preconditions before consuming daily free deletion quota.
+    validate_begin(log)
+
+    day_key = None
     if not current_user.is_pro_active and not log.withdrawal and not log.is_deleted:
         import datetime
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(datetime.timezone.utc)
         day_key = f"delete_quota:{current_user.id}:{now.date()}"
-        
-        count = redis_conn.get(day_key)
-        if count and int(count) >= 1:
-            raise HTTPException(status_code=403, detail="Free users can only delete 1 skin per day. Please subscribe to Pro for unlimited deletions.")
-            
-        redis_conn.incr(day_key)
-        if not count:
-            redis_conn.expire(day_key, 2 * 24 * 3600)
+        if not _consume_delete_quota_atomic(day_key):
+            raise HTTPException(
+                status_code=403,
+                detail="Free users can only delete 1 skin per day. Please subscribe to Pro for unlimited deletions.",
+            )
 
-    begin(db, log)
+    was_public = bool(log.is_public)
+    try:
+        begin(db, log)
+    except Exception:
+        if day_key is not None:
+            _rollback_delete_quota(day_key)
+        raise
+
+    if was_public:
+        invalidate_discovery_cache()
+
     cancel_generation_jobs(log.id)
     resume(db, log)
     return {"message": "Creation deleted and public files withdrawn"}
@@ -1668,10 +2059,13 @@ async def create_log_feedback(
 ):
     log = db.query(models.GenerationLog).filter(
         models.GenerationLog.id == id,
-        models.GenerationLog.is_deleted == False
+        models.GenerationLog.is_deleted == False,
+        models.GenerationLog.withdrawal.is_(None),
     ).first()
     if not log:
         raise HTTPException(status_code=404, detail="Log not found")
+    if not log.is_public and (not current_user or log.user_id != current_user.id):
+        raise HTTPException(status_code=403, detail="Permission denied")
 
     if current_user:
         existing_feedback = db.query(models.UserFeedback).filter(
@@ -1702,13 +2096,20 @@ def collect_active_generation_log_ids(queues, registry_classes, job_class):
     active_log_ids = set()
 
     def add_job_log_id(job):
+        if job and job.args:
+            active_log_ids.add(job.args[0])
+
+    def add_registered_job(job_id, conn):
         try:
-            if job and job.args:
-                active_log_ids.add(job.args[0])
-        except Exception:
-            pass
+            job = job_class.fetch(job_id, connection=conn)
+        except NoSuchJobError:
+            # The job disappeared after enumeration. Redis errors, in contrast,
+            # must reach the caller so deletion and duplicate recovery stop.
+            return
+        add_job_log_id(job)
 
     for q in queues:
+        conn = getattr(q, "connection", None) or redis_conn
         for job in q.jobs:
             add_job_log_id(job)
 
@@ -1717,27 +2118,17 @@ def collect_active_generation_log_ids(queues, registry_classes, job_class):
         # recovery pass can duplicate a job during this short transition.
         intermediate_queue = getattr(q, "intermediate_queue", None)
         if intermediate_queue:
-            try:
-                for job_id in intermediate_queue.get_job_ids():
-                    add_job_log_id(
-                        job_class.fetch(job_id, connection=redis_conn)
-                    )
-            except Exception:
-                pass
+            for job_id in intermediate_queue.get_job_ids():
+                add_registered_job(job_id, conn)
 
         for RegistryCls in registry_classes:
-            registry = RegistryCls(name=q.name, connection=redis_conn)
+            registry = RegistryCls(name=q.name, connection=conn)
             try:
                 registry_job_ids = registry.get_job_ids(cleanup=False)
             except TypeError:
                 registry_job_ids = registry.get_job_ids()
             for job_id in registry_job_ids:
-                try:
-                    add_job_log_id(
-                        job_class.fetch(job_id, connection=redis_conn)
-                    )
-                except Exception:
-                    pass
+                add_registered_job(job_id, conn)
     return active_log_ids
 
 
@@ -1800,6 +2191,37 @@ def enqueue_recovered_generation_task(log: models.GenerationLog, is_pro_active: 
     return enqueue_generation_task(log, is_pro_active, "image/png")
 
 
+def _is_generation_log_recoverable(log: models.GenerationLog) -> bool:
+    if (
+        log is None
+        or log.is_deleted
+        or log.credits_refunded
+        or log.withdrawal is not None
+        or log.status not in RECOVERABLE_GENERATION_STATUSES
+    ):
+        return False
+    if log.recoverable:
+        return True
+    if not uses_real_to_render_pipeline(log):
+        return False
+    if log.status in SECOND_STAGE_STATUSES:
+        return True
+    if (
+        log.status in {"pending", "processing"}
+        and log.image_to_skin_edited_result is None
+        and log.result is None
+    ):
+        if log.provider_task_id is not None:
+            return True
+        if log.provider_submission_state in (None, "not_started"):
+            return True
+    return False
+
+
+def _is_generation_cancelled_in_redis(log_id: str) -> bool:
+    return bool(redis_conn.get(generation_cancellation_key(log_id)))
+
+
 def re_enqueue_if_missing():
     import datetime
     from rq.job import Job
@@ -1839,6 +2261,7 @@ def re_enqueue_if_missing():
         )
         stale_logs = db.query(models.GenerationLog).filter(
             models.GenerationLog.is_deleted == False,
+            models.GenerationLog.credits_refunded == False,
             models.GenerationLog.withdrawal.is_(None),
             models.GenerationLog.status.in_(RECOVERABLE_GENERATION_STATUSES),
             or_(
@@ -1875,33 +2298,60 @@ def re_enqueue_if_missing():
         )
                         
         re_enqueued_count = 0
-        for log in stale_logs:
-            if log.id not in active_log_ids:
+        for candidate in stale_logs:
+            if candidate.id in active_log_ids:
+                continue
+
+            try:
+                if _is_generation_cancelled_in_redis(candidate.id):
+                    print(f"[*] Skipping cancelled generation {candidate.id}.")
+                    continue
+            except Exception as cancel_check_err:
+                print(
+                    f"[!] Could not verify cancellation state for {candidate.id}: "
+                    f"{cancel_check_err}; skipping recovery."
+                )
+                continue
+
+            try:
+                log = (
+                    db.query(models.GenerationLog)
+                    .filter(models.GenerationLog.id == candidate.id)
+                    .with_for_update(skip_locked=True)
+                    .populate_existing()
+                    .first()
+                )
+                if log is None or not _is_generation_log_recoverable(log):
+                    db.rollback()
+                    continue
+                if _is_generation_cancelled_in_redis(log.id):
+                    db.rollback()
+                    continue
+
                 print(f"[*] Task {log.id} missing from Redis. Re-enqueueing...")
                 user = db.query(models.User).filter(models.User.id == log.user_id).first()
-                
-                try:
-                    reused_job = False
-                    if (
-                        is_sking_ddj_model(log.model_version)
-                        and log.mode == "aigc_image_to_skin"
-                        and log.status in {"pending", "processing"}
-                        and not log.provider_task_id
-                        and not log.image_to_skin_edited_result
-                        and not log.result
-                    ):
-                        reused_job = requeue_existing_dense_uv_stage_one_job(log)
 
-                    if not reused_job:
-                        enqueue_recovered_generation_task(
-                            log,
-                            bool(user and user.is_pro_active),
-                        )
-                    db.commit()
-                    re_enqueued_count += 1
-                except Exception as e:
-                    db.rollback()
-                    print(f"[*] Failed to re-enqueue {log.id}: {e}")
+                reused_job = False
+                if (
+                    is_sking_ddj_model(log.model_version)
+                    and log.mode == "aigc_image_to_skin"
+                    and log.status in {"pending", "processing"}
+                    and not log.provider_task_id
+                    and not log.image_to_skin_edited_result
+                    and not log.result
+                ):
+                    reused_job = requeue_existing_dense_uv_stage_one_job(log)
+
+                if not reused_job:
+                    enqueue_recovered_generation_task(
+                        log,
+                        bool(user and user.is_pro_active),
+                    )
+                db.commit()
+                re_enqueued_count += 1
+            except Exception as e:
+                db.rollback()
+                print(f"[*] Failed to re-enqueue {candidate.id}: {e}")
                     
         if re_enqueued_count > 0:
             print(f"[*] Successfully recovered {re_enqueued_count} tasks.")

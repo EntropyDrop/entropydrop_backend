@@ -14,7 +14,7 @@ import backend_utils
 from main import app
 import models
 import payment_utils
-from routers import order as order_router
+from routers import order as order_router, webhooks
 import subscription_billing
 
 
@@ -106,6 +106,112 @@ def _paid_upgrade_session(
             "latest_charge": {"id": charge_id},
         },
     }
+
+
+def _buy_pass(db, user, name, days=93, tier="pro_plus"):
+    payment = _paid_pro_pass_session(
+        f"cs_{name}", user_id=user.id, tier=tier, duration_days=days,
+        pi_id=f"pi_{name}", charge_id=f"ch_{name}",
+    )
+    subscription_billing.fulfill_stripe_pro_session(db, payment)
+    return db.query(models.Order).filter_by(stripe_checkout_session_id=f"cs_{name}").one()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("outcome", ["refund", "lost"])
+def test_delayed_reversal_keeps_extension_dates_and_credit_grants(db, pro_user, monkeypatch, legacy, outcome):
+    user, _ = pro_user
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", Mock())
+    first = _buy_pass(db, user, "first")
+    extension = _buy_pass(db, user, "extension")
+    expiry = user.pro_expires_at
+    balance = user.credits
+    assert user.pro_credit_grants_remaining == 5
+    surviving = user.pro_credit_schedule[2:]
+    if legacy:
+        user.pro_credit_schedule = None
+        db.commit()
+    for _ in range(2):
+        if outcome == "refund":
+            webhooks._handle_charge_refunded(db, {"id": first.stripe_charge_id, "refunded": True})
+        else:
+            webhooks._handle_dispute_event(db, "charge.dispute.closed", {
+                "id": "dp_lost", "charge": first.stripe_charge_id, "status": "lost",
+            })
+        assert user.pro_credit_schedule == surviving
+        assert user.pro_credit_grants_remaining == 3
+        assert user.pro_expires_at == expiry and user.credits == balance
+        assert all(grant["order_id"] == extension.id for grant in surviving)
+    first_due = datetime.fromisoformat(surviving[0]["at"])
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due - timedelta(seconds=1)) == 0
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due) == 90
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due) == 0
+    assert user.credits == balance + 90
+    assert user.pro_credit_schedule == surviving[1:]
+
+
+def test_refunded_extension_leaves_a_gap_and_does_not_advance_later_credits(db, pro_user, monkeypatch):
+    user, _ = pro_user
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", Mock())
+    base = _buy_pass(db, user, "base")
+    middle = _buy_pass(db, user, "middle", days=31)
+    last = _buy_pass(db, user, "last", days=31)
+    before = user.pro_credit_schedule
+    webhooks._handle_charge_refunded(db, {"id": middle.stripe_charge_id, "refunded": True})
+    assert [g["order_id"] for g in user.pro_credit_schedule] == [base.id, base.id, last.id]
+    assert user.pro_credit_schedule[-1]["at"] == before[-1]["at"]
+    due = datetime.fromisoformat(before[-2]["at"])
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 180
+    assert user.pro_credit_schedule == [before[-1]]
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due + timedelta(days=31)) == 90
+
+
+def test_refunded_upgrade_restores_plus_amount_without_removing_new_max_pass(db, pro_user, monkeypatch):
+    user, _ = pro_user
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", Mock())
+    _buy_pass(db, user, "base")
+    quote = subscription_billing.compute_pro_upgrade_quote(user)
+    upgrade = _paid_upgrade_session(
+        "cs_upgrade", user_id=user.id, amount_cents=quote["amount_cents"],
+        upgrade_credits=quote["immediate_bonus_credits"], remaining_days=quote["remaining_days"],
+    )
+    subscription_billing.fulfill_stripe_pro_session(db, upgrade)
+    _buy_pass(db, user, "max", days=372, tier="pro_max")
+    expiry = user.pro_expires_at
+    webhooks._handle_charge_refunded(db, {"id": "ch_upg_1", "refunded": True})
+    assert user.pro_credit_grants_remaining == 14 and user.pro_expires_at == expiry
+    due = datetime.fromisoformat(user.pro_credit_schedule[-1]["at"])
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 90 + 90 + 12 * 280
+    assert user.pro_credit_schedule is None
+
+
+def test_old_refund_replay_after_new_max_annual_purchase(db, pro_user, monkeypatch):
+    user, _ = pro_user
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", Mock())
+    first = _buy_pass(db, user, "month", days=31)
+    reversal = {"id": first.stripe_charge_id, "refunded": True}
+    webhooks._handle_charge_refunded(db, reversal)
+    _buy_pass(db, user, "annual", days=372, tier="pro_max")
+    schedule, expires = user.pro_credit_schedule, user.pro_expires_at
+    webhooks._handle_charge_refunded(db, reversal)
+    assert len(schedule) == 11 and user.pro_credit_schedule == schedule
+    assert user.pro_expires_at == expires
+
+
+def test_unknown_historical_grant_ownership_is_retained_for_review(db, pro_user, monkeypatch):
+    user, _ = pro_user
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", Mock())
+    first = _buy_pass(db, user, "older")
+    second = _buy_pass(db, user, "newer")
+    user.pro_credit_schedule = None
+    first.pro_grant_snapshot = second.pro_grant_snapshot = None
+    db.commit()
+    next_grant = user.pro_credit_next_grant_at
+    webhooks._handle_charge_refunded(db, {"id": first.stripe_charge_id, "refunded": True})
+    assert user.pro_credit_grants_remaining == 5
+    assert user.pro_credit_next_grant_at == next_grant
+    assert all(g["order_id"] is None for g in user.pro_credit_schedule)
+    assert first.payment_review_state["pro_schedule_review"] is True
 
 
 def test_pro_pass_catalog_and_cancel_endpoint_removed(client):
@@ -311,7 +417,7 @@ def test_rolling_31_day_monthly_login_countdown_in_profile(client, db, pro_user)
     assert backend_utils.get_generation_credit_cost() == 3
 
 
-def test_webhook_ignores_dispute_fraud_and_refund_events_without_mutating_state(client, db, pro_user):
+def test_webhook_handles_dispute_and_refund_events_while_ignoring_radar_warnings(client, db, pro_user):
     user, _ = pro_user
     user.pro_level = "pro-plus"
     user.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=85)
@@ -348,39 +454,66 @@ def test_webhook_ignores_dispute_fraud_and_refund_events_without_mutating_state(
     db.add_all([pro_order, print_order])
     db.commit()
 
-    for evt in (
-        {
+    # Radar early fraud warning remains a no-op
+    res_efw = client.post(
+        "/api/webhooks/stripe",
+        json={
             "id": "evt_efw_1",
             "type": "radar.early_fraud_warning.created",
             "data": {"object": {"id": "issfr_1", "payment_intent": "pi_print_noop", "charge": "ch_print_noop"}},
         },
-        {
+    )
+    assert res_efw.status_code == 200 and res_efw.json() == {"status": "success"}
+    db.refresh(print_order)
+    assert print_order.status == "paid" and print_order.goods_status == "preparing"
+
+    # Open dispute marks order disputed without wiping remaining cycles yet; won dispute restores paid status
+    res_dp_open = client.post(
+        "/api/webhooks/stripe",
+        json={
             "id": "evt_dp_1",
             "type": "charge.dispute.created",
-            "data": {"object": {"id": "dp_1", "payment_intent": "pi_pro_noop", "charge": "ch_pro_noop"}},
+            "data": {"object": {"id": "dp_1", "payment_intent": "pi_pro_noop", "charge": "ch_pro_noop", "status": "needs_response"}},
         },
-        {
+    )
+    assert res_dp_open.status_code == 200
+    db.refresh(pro_order)
+    db.refresh(user)
+    assert pro_order.status == "disputed"
+    assert user.pro_credit_grants_remaining == 2
+
+    res_dp_won = client.post(
+        "/api/webhooks/stripe",
+        json={
             "id": "evt_dp_2",
             "type": "charge.dispute.closed",
             "data": {"object": {"id": "dp_1", "payment_intent": "pi_pro_noop", "charge": "ch_pro_noop", "status": "won"}},
         },
-        {
+    )
+    assert res_dp_won.status_code == 200
+    db.refresh(pro_order)
+    db.refresh(user)
+    assert pro_order.status == "paid"
+    assert user.pro_credit_grants_remaining == 2
+
+    # Full refund marks Pro pass refunded and clears remaining scheduled credit cycles (no negative balance clawback)
+    res_ref = client.post(
+        "/api/webhooks/stripe",
+        json={
             "id": "evt_ref_1",
             "type": "charge.refunded",
             "data": {"object": {"id": "ch_pro_noop", "payment_intent": "pi_pro_noop", "amount": 2100, "amount_refunded": 2100, "refunded": True}},
         },
-    ):
-        res = client.post("/api/webhooks/stripe", json=evt)
-        assert res.status_code == 200
-        assert res.json() == {"status": "success"}
-
+    )
+    assert res_ref.status_code == 200
     db.refresh(user)
     db.refresh(pro_order)
     db.refresh(print_order)
     assert user.pro_level == "pro-plus"
     assert user.credits == 150
-    assert user.pro_credit_grants_remaining == 2
-    assert pro_order.status == "paid"
+    assert user.pro_credit_grants_remaining == 0
+    assert user.pro_credit_next_grant_at is None
+    assert pro_order.status == "refunded"
     assert print_order.status == "paid"
     assert print_order.goods_status == "preparing"
     assert db.query(models.CreditLog).filter_by(user_id=user.id).count() == 0

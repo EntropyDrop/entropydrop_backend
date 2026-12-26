@@ -207,13 +207,17 @@ async def get_collections(
 @router.post("/collections", response_model=schemas.CollectionResponse)
 async def create_collection(req: schemas.CollectionCreate, db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
     """Create new collection"""
+    if req.is_public is None:
+        raise HTTPException(status_code=422, detail="is_public must be a boolean")
+    is_public = bool(req.is_public)
+
     # Collection Count Limit Check
     count = db.query(models.Collection).filter(
         models.Collection.user_id == current_user.id,
-        models.Collection.is_public == req.is_public
+        models.Collection.is_public == is_public
     ).count()
     
-    if req.is_public:
+    if is_public:
         if count >= 100:
              raise HTTPException(status_code=400, detail="Public collection limit reached (100 collections)")
     else:
@@ -225,7 +229,7 @@ async def create_collection(req: schemas.CollectionCreate, db: Session = Depends
     col = models.Collection(
         name=req.name,
         user_id=current_user.id,
-        is_public=req.is_public
+        is_public=is_public
     )
     db.add(col)
     db.commit()
@@ -274,7 +278,7 @@ async def update_collection(id: str, req: schemas.CollectionCreate, db: Session 
 @router.get("/collections/items", response_model=schemas.PaginatedCollectionItems)
 async def get_collection_items(
     collection_id: str, 
-    user_id: str, 
+    user_id: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     name: Optional[str] = None,
@@ -290,6 +294,8 @@ async def get_collection_items(
                 raise HTTPException(status_code=403, detail="Permission denied")
             target_id = current_user.id
         else:
+            if not user_id or not user_id.strip():
+                raise HTTPException(status_code=422, detail="user_id is required for public creations")
             target_id = user_id
 
         skip = (page - 1) * page_size
@@ -636,16 +642,21 @@ async def get_log_collections(log_id: str, db: Session = Depends(get_db), curren
 @router.post("/logs/{log_id}/collections")
 async def update_log_collections(log_id: str, collection_ids: List[str], db: Session = Depends(get_db), current_user: models.User = Depends(auth.get_current_user)):
     """Update collections the log belongs to"""
-    # Get log info (optional, used for name etc.)
-    log = db.query(models.GenerationLog).filter(models.GenerationLog.id == log_id).first()
+    raw_log = db.query(models.GenerationLog).filter(models.GenerationLog.id == log_id).first()
+    if not raw_log:
+        raise HTTPException(status_code=404, detail="Log not found")
+
+    # Permission check: must be owner or public
+    if raw_log.user_id != current_user.id and not raw_log.is_public:
+        raise HTTPException(status_code=403, detail="Permission denied")
+
+    # Enforce visible_logs invariants (non-deleted, non-withdrawn, completed).
+    log = db.query(models.GenerationLog).filter(
+        models.GenerationLog.id == log_id,
+        *visible_logs(current_user.id),
+    ).first()
     if not log:
         raise HTTPException(status_code=404, detail="Log not found")
-        
-    # Permission check: must be owner or public
-    if log.user_id != current_user.id and not log.is_public:
-        raise HTTPException(status_code=403, detail="Permission denied")
-        
-    log_name = log.name if log and log.name else (log.prompt if log and log.prompt else f"Generation {log_id[:8]}")
 
     # Get current collection ownership
     current_items = db.query(models.CollectionItem).join(
@@ -658,37 +669,49 @@ async def update_log_collections(log_id: str, collection_ids: List[str], db: Ses
     current_col_ids = {item.collection_id for item in current_items}
     target_col_ids = set(collection_ids)
     
+    # Items to add — validate strictly against collections owned by current_user
+    to_add = target_col_ids - current_col_ids
+    owned_targets = (
+        db.query(models.Collection)
+        .filter(
+            models.Collection.id.in_(to_add),
+            models.Collection.user_id == current_user.id,
+        )
+        .all()
+        if to_add
+        else []
+    )
+    owned_by_id = {col.id: col for col in owned_targets}
+
+    validated_targets = []
+    for col_id in to_add:
+        col = owned_by_id.get(col_id)
+        if not col:
+            continue
+        if not col.is_public and not current_user.is_pro_active:
+            raise HTTPException(status_code=403, detail="Free users have no private file quota")
+        if col.is_public and not log.is_public:
+            raise HTTPException(status_code=400, detail="Private images cannot be added to public collections")
+        existing_count = (
+            db.query(models.CollectionItem)
+            .filter(models.CollectionItem.collection_id == col.id)
+            .count()
+        )
+        if existing_count >= 200:
+            raise HTTPException(status_code=400, detail=f"Collection '{col.name}' item limit reached (200 items)")
+        validated_targets.append(col)
+
     # Items to remove
     to_remove = [item for item in current_items if item.collection_id not in target_col_ids]
     for item in to_remove:
         db.delete(item)
-        
-    # Items to add
-    to_add = target_col_ids - current_col_ids
-    
-    # Pre-check collection file limit
-    for col_id in to_add:
-        col = db.query(models.Collection).filter(models.Collection.id == col_id).first()
-        if col:
-            existing_count = db.query(models.CollectionItem).filter(models.CollectionItem.collection_id == col_id).count()
-            if existing_count >= 200:
-                raise HTTPException(status_code=400, detail=f"Collection '{col.name}' item limit reached (200 items)")
 
-    for col_id in to_add:
-        # Verify collection ownership
-        col = db.query(models.Collection).filter(models.Collection.id == col_id, models.Collection.user_id == current_user.id).first()
-
-        if not col:
-            continue
-            
-        if col.is_public and not log.is_public:
-            raise HTTPException(status_code=400, detail="Private images cannot be added to public collections")
-            
+    for col in validated_targets:
         new_item = models.CollectionItem(
-            collection_id=col_id,
+            collection_id=col.id,
             type="image",
             log_id=log_id,
-            data={"id": log_id, "result": log.result if log else ""}
+            data={"id": log_id}
         )
         db.add(new_item)
         

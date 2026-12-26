@@ -1,5 +1,5 @@
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator
 from typing import Annotated, Optional, List, Literal
 from datetime import datetime
 
@@ -76,7 +76,7 @@ class AccessTokenResponse(BaseModel):
 
 class CollectionCreate(BaseModel):
     name: str = Field(..., max_length=100)
-    is_public: Optional[bool] = True
+    is_public: bool = True
 
 class CollectionResponse(BaseModel):
     id: str
@@ -141,7 +141,7 @@ class ShippingAddressBase(BaseModel):
     is_default: Optional[bool] = False
 
 class ShippingAddressCreate(ShippingAddressBase):
-    pass
+    is_default: bool = False
 
 class ShippingAddressUpdate(BaseModel):
     recipient_name: Optional[str] = Field(None, max_length=300)
@@ -152,6 +152,13 @@ class ShippingAddressUpdate(BaseModel):
     city: Optional[str] = Field(None, max_length=100)
     detail_address: Optional[str] = Field(None, max_length=1000)
     is_default: Optional[bool] = None
+
+    @field_validator("is_default")
+    @classmethod
+    def reject_null_is_default(cls, value: Optional[bool]) -> bool:
+        if value is None:
+            raise ValueError("is_default cannot be null")
+        return value
 
 class ShippingAddressResponse(ShippingAddressBase):
     id: str
@@ -169,7 +176,7 @@ class OrderBase(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
 class OrderCreate(OrderBase):
-    order_type: Literal["print", "subscription"] = "print"
+    order_type: Literal["print"] = "print"
     payment_method: Literal["usd", "credits"] = "usd"
     expected_shipping_fee: Optional[Decimal] = Field(None, ge=0, le=Decimal("999999.99"), max_digits=8, decimal_places=2, allow_inf_nan=False)
     global_discount_version: Optional[int] = Field(None, ge=0, strict=True)
@@ -274,6 +281,8 @@ class SubscriptionCreateRequest(BaseModel):
     duration_days: Literal[31, 93, 372] = 31
     action: Literal["purchase", "upgrade"] = "purchase"
     return_url: Optional[str] = None
+    expected_amount_cents: Optional[int] = Field(default=None, ge=1)
+    expected_credits: Optional[int] = Field(default=None, ge=0)
 
 class CreditPurchaseOrder(BaseModel):
     id: str
@@ -335,6 +344,7 @@ class ForumCommentCreate(BaseModel):
 
 class ForumCommentResponse(BaseModel):
     id: str
+    canReply: bool = True
     author: str
     avatarUrl: Optional[str] = None
     skinUrl: Optional[str] = None

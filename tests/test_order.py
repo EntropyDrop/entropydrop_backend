@@ -198,6 +198,7 @@ from unittest.mock import Mock, patch
 
 def stripe_order_session_payload(order, *, payment_status="paid", amount_cents=None, order_id=None, currency="usd"):
     total_cents = int(round((amount_cents if amount_cents is not None else order.total_price * 100)))
+    pi_id = f"pi_{order.id}"
     return {
         "id": order.stripe_checkout_session_id,
         "mode": "payment",
@@ -208,23 +209,30 @@ def stripe_order_session_payload(order, *, payment_status="paid", amount_cents=N
         "client_reference_id": order_id or order.id,
         "metadata": {"kind": "order", "order_id": order_id or order.id, "user_id": order.user_id},
         "payment_intent": {
-            "id": f"pi_{order.id}",
+            "id": pi_id,
             "status": "succeeded" if payment_status == "paid" else "requires_payment_method",
-            "latest_charge": {"id": f"ch_{order.id}"},
+            "latest_charge": {
+                "id": f"ch_{order.id}",
+                "payment_intent": pi_id,
+                "status": "succeeded" if payment_status == "paid" else "pending",
+                "currency": currency,
+                "amount_captured": total_cents if payment_status == "paid" else 0,
+                "amount_refunded": 0,
+                "refunded": False,
+                "disputed": False,
+            },
         },
     }
 
 def test_create_order_subscription(client, db):
-    """Test creating subscription order"""
+    """Legacy POST /api/orders rejects subscription orders (must use /api/orders/subscription/create)."""
     payload = {
         "order_type": "subscription",
         "model_type": "pro_1m"
     }
     response = client.post("/skin/api/orders", json=payload)
-    assert response.status_code == 200
-    data = response.json()
-    assert data["order_type"] == "subscription"
-    assert data["price"] == 10.0
+    assert response.status_code == 422
+    assert db.query(Order).count() == 0
 
 @patch("routers.order.clone_skin_for_order")
 def test_create_order_print_with_log(mock_clone, client, db):
@@ -737,7 +745,7 @@ def test_quantity_cannot_exceed_stock_even_after_merging(client, db, quantity_or
 
 def test_subscription_quantity_remains_one(client, db):
     response = client.post("/skin/api/orders", json={"order_type": "subscription", "model_type": "pro_1m", "quantity": 2})
-    assert response.status_code == 400
+    assert response.status_code == 422
     assert db.query(Order).count() == 0
 
 

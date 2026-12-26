@@ -101,8 +101,8 @@ def test_empty_or_unavailable_store_closes_all_checkout_paths(client, db, checko
         response = client.get("/api/orders/payment/status")
         assert response.json() == {"payment_enabled": False, "figure_orders_enabled": False}
         assert response.headers["Cache-Control"] == "no-store"
-        for kind in ("print", "subscription"):
-            assert client.post("/api/orders", json={"order_type": kind}).status_code == 503
+        assert client.post("/api/orders", json={"order_type": "print"}).status_code == 503
+        assert client.post("/api/orders", json={"order_type": "subscription"}).status_code == 422
         assert client.post("/api/credits/purchase", json={"amount": 5}).status_code == 503
         assert client.post("/api/orders/subscription/create", json={"tier": "pro_plus"}).status_code == 503
         assert client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL}).status_code == 503

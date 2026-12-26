@@ -37,6 +37,8 @@ class User(Base):
     pro_level = Column(String(20), default="free") # free, pro-plus, pro-max
     pro_credit_next_grant_at = Column(DateTime(timezone=True), nullable=True, index=True)
     pro_credit_grants_remaining = Column(Integer, default=0, nullable=False, server_default="0")
+    # Pending dates and their paying orders. The two fields above index the queue.
+    pro_credit_schedule = Column(JSON(none_as_null=True), nullable=True)
     stripe_customer_id = Column(String(100), unique=True, index=True, nullable=True)
     deletion_frozen_at = Column(DateTime(timezone=True), nullable=True, index=True)
     
@@ -251,6 +253,7 @@ class UserLike(Base):
     __tablename__ = "user_likes"
 
     __table_args__ = (
+        UniqueConstraint("user_id", "log_id", name="uq_user_likes_user_log"),
         Index('idx_user_like_user_log', 'user_id', 'log_id'),
     )
 
@@ -313,6 +316,8 @@ class Order(Base):
     checkout_mode = Column(String(20), nullable=False, default="cart", server_default="cart")
     inventory_reserved = Column(Boolean, nullable=False, default=False, server_default="0")
     inventory_reserved_until = Column(DateTime(timezone=True), nullable=True)
+    checkout_attempt_id = Column(String(32), nullable=True)
+    payment_review_state = Column(JSON(none_as_null=True), nullable=True)
     capture_started = Column(Boolean, nullable=False, default=False, server_default="0")
     
     order_type = Column(String(20), default="print") # print, subscription

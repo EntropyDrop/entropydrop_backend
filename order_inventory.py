@@ -5,12 +5,15 @@ confirmation keeps its hold until Stripe reconciliation; it must never expire bl
 """
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import logging
 
 from fastapi import HTTPException
 from requests import RequestException
 import models
 from payment_utils import StripeNotConfiguredError, expire_stripe_checkout_session_api, get_stripe_checkout_session_api
 import schemas
+
+logger = logging.getLogger(__name__)
 
 
 def lock_order(db, order_id, user_id=None):
@@ -31,7 +34,13 @@ def snapshot_address(db, order):
     if order.address_snapshot is None and order.address_id:
         address = db.query(models.ShippingAddress).filter_by(id=order.address_id, user_id=order.user_id).with_for_update().first()
         if not address:
-            raise HTTPException(status_code=409, detail="Shipping address is no longer available")
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "invalid_shipping_address",
+                    "message": "Shipping address is no longer available",
+                },
+            )
         order.address_snapshot = schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json")
 
 
@@ -39,9 +48,14 @@ class InsufficientStock(HTTPException):
     """Only inventory shortages may become paid backorders."""
 
 
-def reserve_inventory(db, order):
+def reserve_inventory(db, order, *, refresh_hold: bool = False):
     snapshot_address(db, order)
-    if order.order_type != "print" or order.inventory_reserved:
+    if order.order_type != "print":
+        return
+    if order.inventory_reserved:
+        if refresh_hold and not order.capture_started:
+            order.inventory_reserved_until = datetime.now(timezone.utc) + timedelta(minutes=30)
+            db.flush()
         return
     # Atomic conditional updates also protect SQLite tests; PostgreSQL locks
     # the stock rows. A savepoint rolls back ALL holds if any model sells out.
@@ -53,7 +67,14 @@ def reserve_inventory(db, order):
                 models.ModelSalesLimit.stock >= count,
             ).update({models.ModelSalesLimit.stock: models.ModelSalesLimit.stock - count}, synchronize_session=False)
             if changed != 1:
-                raise InsufficientStock(status_code=409, detail=f"Insufficient stock for {model_type}")
+                raise InsufficientStock(
+                    status_code=409,
+                    detail={
+                        "code": "insufficient_stock",
+                        "message": f"Insufficient stock for {model_type}",
+                        "model_type": model_type,
+                    },
+                )
         order.inventory_reserved = True
         order.inventory_reserved_until = datetime.now(timezone.utc) + timedelta(minutes=30)
         db.flush()
@@ -61,14 +82,38 @@ def reserve_inventory(db, order):
 
 def release_inventory(db, order):
     if order.capture_started:
-        raise HTTPException(status_code=409, detail="Payment is being reconciled; order cannot be changed yet")
-    if order.inventory_reserved:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "payment_pending",
+                "message": "Payment is being reconciled; order cannot be changed yet",
+            },
+        )
+    release_stock_hold(db, order)
+
+
+def release_stock_hold(db, order):
+    """Release a cart hold after a verified payment reversal or an allowed edit."""
+    order.checkout_attempt_id = None
+    if order.order_type == "print" and order.inventory_reserved:
         for model_type, count in sorted(quantities(db, order).items()):
             db.query(models.ModelSalesLimit).filter_by(model_type=model_type, order_type="print").update(
                 {models.ModelSalesLimit.stock: models.ModelSalesLimit.stock + count}, synchronize_session=False
             )
         order.inventory_reserved = False
         order.inventory_reserved_until = None
+
+
+def restore_unshipped_inventory(db, order):
+    """A reversal releases a hold or an allocation, never shipped goods."""
+    release_stock_hold(db, order)
+    if (order.inventory_consumed and order.status not in ("shipping", "completed")
+            and order.goods_status not in ("shipping", "completed")):
+        for model_type, count in sorted(quantities(db, order).items()):
+            db.query(models.ModelSalesLimit).filter_by(model_type=model_type, order_type="print").update(
+                {models.ModelSalesLimit.stock: models.ModelSalesLimit.stock + count}, synchronize_session=False
+            )
+        order.inventory_consumed = False
 
 
 def checkout_closed_unpaid(session):
@@ -119,16 +164,24 @@ def expire_inventory_holds(db):
     )]
     db.commit()
     for order_id in ids:
-        order = lock_order(db, order_id)
-        expires = order.inventory_reserved_until
-        if expires and expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        if order.status == "pending_payment" and not order.capture_started and expires and expires <= now:
-            try:
-                expire_order_checkout(order)
-            except HTTPException:
-                # Keep the binding and inventory for reconciliation or the next retry.
-                db.rollback()
-                continue
-            release_inventory(db, order)
-        db.commit()
+        try:
+            order = lock_order(db, order_id)
+            expires = order.inventory_reserved_until
+            if expires and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if order.status == "pending_payment" and not order.capture_started and expires and expires <= now:
+                try:
+                    expire_order_checkout(order)
+                except HTTPException:
+                    # Keep the binding and inventory for reconciliation or the next retry.
+                    db.rollback()
+                    continue
+                release_inventory(db, order)
+            db.commit()
+        except HTTPException as exc:
+            db.rollback()
+            if exc.status_code != 404:
+                logger.warning("Skipping expired hold cleanup for order %s (HTTP %s)", order_id, exc.status_code)
+        except Exception:
+            db.rollback()
+            logger.exception("Failed expiring inventory hold for order %s", order_id)

@@ -2,10 +2,11 @@
 import asyncio
 import hmac
 import ipaddress
+import posixpath
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from time import perf_counter
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 import httpx
 import websockets
 from anyio import CancelScope
@@ -13,6 +14,12 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 from config import settings
 from rate_limit import limiter, _is_trusted_proxy
+
+ACCOUNT_OWNED_SPACE_PREFIXES = (
+    "/space/api/v2/api-keys",
+    "/space/api/v2/agent-authorizations",
+)
+_FORBIDDEN_ENCODED_TOKENS = ("%2e", "%2f", "%5c", "%00")
 
 @asynccontextmanager
 async def lifespan(app):
@@ -74,17 +81,100 @@ def client_ip(request):
         return peer
 
 
-def target(path):
+def is_account_owned_space_path(path: str) -> bool:
+    trimmed = path.rstrip("/")
+    return any(
+        trimmed == prefix or trimmed.startswith(prefix + "/")
+        for prefix in ACCOUNT_OWNED_SPACE_PREFIXES
+    )
+
+
+def validate_space_path(path: str, raw_path: bytes | str | None = None) -> str:
+    """Reject traversal, backslashes, null bytes, encoded separators, and non-/space/ paths."""
+    if raw_path is not None:
+        raw_str = (
+            raw_path.decode("latin-1")
+            if isinstance(raw_path, (bytes, bytearray))
+            else str(raw_path)
+        )
+        raw_lower = raw_str.lower()
+        if (
+            "\x00" in raw_str
+            or "\\" in raw_str
+            or any(ord(c) < 32 or ord(c) == 127 for c in raw_str)
+            or any(token in raw_lower for token in _FORBIDDEN_ENCODED_TOKENS)
+            or raw_str.startswith("//")
+            or any(seg in {".", ".."} for seg in raw_str.split("/"))
+        ):
+            raise ValueError("Invalid Space path")
+
+    if not isinstance(path, str) or not path:
+        raise ValueError("Invalid Space path")
+    path_lower = path.lower()
+    if (
+        "\x00" in path
+        or "\\" in path
+        or any(ord(c) < 32 or ord(c) == 127 for c in path)
+        or any(token in path_lower for token in _FORBIDDEN_ENCODED_TOKENS)
+        or path.startswith("//")
+        or not path.startswith("/space/")
+    ):
+        raise ValueError("Invalid Space path")
+
+    decoded = unquote(path)
+    if (
+        "\x00" in decoded
+        or "\\" in decoded
+        or any(ord(c) < 32 or ord(c) == 127 for c in decoded)
+        or decoded.startswith("//")
+        or any(seg in {".", ".."} for seg in path.split("/"))
+        or any(seg in {".", ".."} for seg in decoded.split("/"))
+    ):
+        raise ValueError("Invalid Space path")
+
+    normalized = posixpath.normpath(path)
+    if path.endswith("/") and not normalized.endswith("/"):
+        normalized += "/"
+    if normalized.startswith("//") or not normalized.startswith("/space/"):
+        raise ValueError("Invalid Space path")
+    return normalized
+
+
+def target(path, raw_path=None):
+    normalized = validate_space_path(path, raw_path=raw_path)
     base = settings.SPACE_SERVICE_URL.rstrip("/")
     parsed = urlsplit(base)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path:
         raise RuntimeError("SPACE_SERVICE_URL must be a trusted origin without a path")
-    return base + path
+    resolved = base + normalized
+    resolved_parts = urlsplit(resolved)
+    if resolved_parts.netloc != parsed.netloc or not resolved_parts.path.startswith("/space/"):
+        raise ValueError("Invalid Space target path")
+    return resolved
 
 
-@router.api_route("/space/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+@router.api_route(
+    "/space/{path:path}",
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    include_in_schema=False,
+)
 @limiter.exempt
 async def forward(request: Request, path: str):
+    raw_path = request.scope.get("raw_path")
+    try:
+        normalized_path = validate_space_path(request.url.path, raw_path=raw_path)
+    except ValueError:
+        return JSONResponse(
+            {"detail": {"code": "INVALID_SPACE_PATH"}},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    if is_account_owned_space_path(normalized_path):
+        return JSONResponse(
+            {"detail": "Method Not Allowed"},
+            status_code=405,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
     headers.pop("x-space-service-token", None)
     for name in ("x-real-ip", "x-forwarded-for", "x-space-client-ip", "x-space-edge-token"):
@@ -94,7 +184,7 @@ async def forward(request: Request, path: str):
     client = request.app.state.space_proxy_client
     body = await request.body()
     upstream_request = client.build_request(request.method,
-        target(request.url.path), params=request.query_params.multi_items(), headers=headers,
+        target(normalized_path, raw_path=raw_path), params=request.query_params.multi_items(), headers=headers,
         content=body)
     started_at = perf_counter()
     try:
@@ -123,7 +213,13 @@ async def forward(request: Request, path: str):
 @router.websocket("/space/ws/v2/entity-messages")
 @router.websocket("/space/ws/v2")
 async def forward_socket(socket: WebSocket):
-    url = target(socket.url.path).replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+    raw_path = socket.scope.get("raw_path")
+    try:
+        normalized_path = validate_space_path(socket.url.path, raw_path=raw_path)
+    except ValueError:
+        await socket.close(code=1008)
+        return
+    url = target(normalized_path, raw_path=raw_path).replace("https://", "wss://", 1).replace("http://", "ws://", 1)
     if socket.url.query:
         url += "?" + socket.url.query
     protocols = [p.strip() for p in socket.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]

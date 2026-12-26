@@ -31,8 +31,8 @@ from config import _production_validation_enabled, allowed_web_origins, settings
 from instance_monitor import run_backend_instance_heartbeat
 
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
-from rate_limit import limiter, ensure_rate_limit_headers
+from rate_limit import ApplicationLimitMiddleware, limiter, ensure_rate_limit_headers
+from space.proxy import router as space_proxy_router, validate_space_path
 from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
@@ -116,15 +116,27 @@ SPACE_MARKET_REQUEST_BODY_LIMIT_BYTES = 9 * 1024 * 1024
 SPACE_ENTITY_REQUEST_BODY_LIMIT_BYTES = 17 * 1024 * 1024
 
 
+def _safe_space_path(request: Request) -> str | None:
+    try:
+        return validate_space_path(request.url.path, request.scope.get("raw_path"))
+    except ValueError:
+        return None
+
+
 def _is_space_market_publish(request: Request) -> bool:
+    path = _safe_space_path(request)
     return (
-        request.method == "POST"
-        and request.url.path.rstrip("/") == "/space/api/v2/market/resources"
+        path is not None
+        and request.method == "POST"
+        and path.rstrip("/") == "/space/api/v2/market/resources"
     )
 
 
 def _is_space_entity_definition_write(request: Request) -> bool:
-    path = request.url.path.rstrip("/")
+    safe_path = _safe_space_path(request)
+    if safe_path is None:
+        return False
+    path = safe_path.rstrip("/")
     return (
         path.startswith("/space/api/v2/worlds/")
         and (
@@ -245,7 +257,39 @@ async def unhandled_exception_handler(request, exc):
         content={"detail": "Internal server error"}
     )
 
-# CORS configuration
+# Middleware registration order matters in Starlette: the last registered
+# middleware runs outermost. Register rate limiting inside CORS so 429/413/500
+# responses always receive CORS and security headers.
+app.add_middleware(ApplicationLimitMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
+app.middleware("http")(ensure_rate_limit_headers)
+
+
+@app.middleware("http")
+async def agent_authorization_no_store(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path.rstrip("/")
+    if (
+        path == "/space/api/v2/agent-authorizations"
+        or path.startswith("/space/api/v2/agent-authorizations/")
+    ):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@app.middleware("http")
+async def security_response_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if _production_validation_enabled():
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
+# CORS configuration — registered last (outermost) so 429s and error responses carry CORS headers.
 _cors_origins = allowed_web_origins()
 
 app.add_middleware(
@@ -262,21 +306,6 @@ app.add_middleware(
         "Server-Timing",
     ],
 )
-
-app.add_middleware(SlowAPIMiddleware)
-app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
-app.middleware("http")(ensure_rate_limit_headers)
-
-
-@app.middleware("http")
-async def security_response_headers(request: Request, call_next):
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    if _production_validation_enabled():
-        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-    return response
 
 
 
@@ -309,16 +338,6 @@ app.include_router(space_billing.router)
 # Account-owned API keys and billing stay here; world requests always cross the gateway.
 app.include_router(space_accounts.api_key_router)
 app.include_router(space_agent_auth.router)
-
-@app.middleware("http")
-async def agent_authorization_no_store(request: Request, call_next):
-    response = await call_next(request)
-    if request.url.path.startswith("/space/api/v2/agent-authorizations/"):
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Pragma"] = "no-cache"
-    return response
-
-from space.proxy import router as space_proxy_router
 app.include_router(space_proxy_router)
 
 

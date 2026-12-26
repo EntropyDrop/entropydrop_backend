@@ -4,10 +4,11 @@ import datetime
 from decimal import Decimal
 import hashlib
 import re
-from typing import Any
+from typing import Any, Literal
 
 import boto3
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from config import settings
@@ -20,6 +21,8 @@ legacy_open_router = APIRouter(prefix="/api/open", tags=["ledger"])
 AWS_SOURCE = "AWS Cost Explorer"
 PUBLIC_LEDGER_STATUSES = {"posted", "estimated"}
 PUBLIC_LEDGER_PROVIDERS = {"aws", "stripe", "bank"}
+DEFAULT_PUBLIC_LEDGER_LIMIT = 500
+MAX_PUBLIC_LEDGER_LIMIT = 2000
 
 _aws_sync_state: dict[str, Any] = {"status": "not_synced", "last_synced_at": None}
 
@@ -190,18 +193,121 @@ def public_currency(value: str | None) -> str:
     return currency if re.fullmatch(r"[A-Z]{3}", currency) else "XXX"
 
 
-def public_external_entries(db: Session) -> list[dict[str, Any]]:
+def _format_entry_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value.strftime("%Y-%m-%d %H:%M")
+    if isinstance(value, str):
+        try:
+            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            return value[:16]
+    return None
+
+
+def public_external_entries(
+    db: Session,
+    *,
+    limit: int = DEFAULT_PUBLIC_LEDGER_LIMIT,
+    offset: int = 0,
+    provider: str | None = None,
+) -> list[dict[str, Any]]:
+    query = db.query(models.ExternalLedgerEntry).filter(
+        models.ExternalLedgerEntry.provider.in_(PUBLIC_LEDGER_PROVIDERS),
+        models.ExternalLedgerEntry.status.in_(PUBLIC_LEDGER_STATUSES),
+    )
+    if provider is not None:
+        query = query.filter(models.ExternalLedgerEntry.provider == provider)
     rows = (
-        db.query(models.ExternalLedgerEntry)
-        .filter(
-            models.ExternalLedgerEntry.provider.in_(PUBLIC_LEDGER_PROVIDERS),
-            models.ExternalLedgerEntry.status.in_(PUBLIC_LEDGER_STATUSES),
+        query.order_by(
+            models.ExternalLedgerEntry.posted_at.desc(),
+            models.ExternalLedgerEntry.id.desc(),
         )
-        .order_by(models.ExternalLedgerEntry.posted_at.desc())
+        .offset(max(0, int(offset)))
+        .limit(max(1, min(int(limit), MAX_PUBLIC_LEDGER_LIMIT)))
         .all()
     )
     entries = [public_entry_from_model(row) for row in rows]
     return sorted(entries, key=lambda entry: (entry["date"], entry["id"]), reverse=True)
+
+
+def build_summaries_from_db(db: Session) -> dict[str, dict[str, Any]]:
+    rows = (
+        db.query(
+            models.ExternalLedgerEntry.provider,
+            models.ExternalLedgerEntry.currency,
+            func.count(models.ExternalLedgerEntry.id),
+            func.coalesce(
+                func.sum(case((models.ExternalLedgerEntry.amount >= 0, models.ExternalLedgerEntry.amount), else_=0.0)),
+                0.0,
+            ),
+            func.coalesce(
+                func.sum(case((models.ExternalLedgerEntry.amount < 0, models.ExternalLedgerEntry.amount), else_=0.0)),
+                0.0,
+            ),
+            func.max(func.coalesce(models.ExternalLedgerEntry.posted_at, models.ExternalLedgerEntry.created_at)),
+        )
+        .filter(
+            models.ExternalLedgerEntry.provider.in_(PUBLIC_LEDGER_PROVIDERS),
+            models.ExternalLedgerEntry.status.in_(PUBLIC_LEDGER_STATUSES),
+        )
+        .group_by(models.ExternalLedgerEntry.provider, models.ExternalLedgerEntry.currency)
+        .all()
+    )
+
+    def _summarize(target_provider: str | None) -> dict[str, Any]:
+        buckets: dict[str, dict[str, Any]] = {}
+        total_count = 0
+        last_entry_at: str | None = None
+        for provider, raw_currency, count, rev_sum, exp_sum, max_posted in rows:
+            if target_provider is not None and provider != target_provider:
+                continue
+            cur = public_currency(raw_currency)
+            cnt = int(count or 0)
+            total_count += cnt
+            entry_date = _format_entry_date(max_posted)
+            if entry_date and (last_entry_at is None or entry_date > last_entry_at):
+                last_entry_at = entry_date
+            bucket = buckets.setdefault(cur, {"count": 0, "revenue": Decimal(0), "expense": Decimal(0)})
+            bucket["count"] += cnt
+            bucket["revenue"] += Decimal(str(round(float(rev_sum or 0.0), 2)))
+            bucket["expense"] += Decimal(str(round(float(exp_sum or 0.0), 2)))
+
+        by_currency: dict[str, dict[str, Any]] = {}
+        for cur, bucket in sorted(buckets.items()):
+            revenue_value = float(round(bucket["revenue"], 2))
+            expense_value = float(round(bucket["expense"], 2))
+            total_value = float(round(bucket["revenue"] + bucket["expense"], 2))
+            by_currency[cur] = {
+                "currency": cur,
+                "count": bucket["count"],
+                "total": format_money(total_value, cur),
+                "total_value": total_value,
+                "revenue": format_money(revenue_value, cur),
+                "revenue_value": revenue_value,
+                "expense": format_money(expense_value, cur),
+                "expense_value": expense_value,
+            }
+        single = next(iter(by_currency.values())) if len(by_currency) == 1 else {}
+        return {
+            "count": total_count,
+            "by_currency": by_currency,
+            "total": single.get("total", None if total_count else "+$0.00"),
+            "total_value": single.get("total_value", None if total_count else 0.0),
+            "revenue": single.get("revenue", None if total_count else "+$0.00"),
+            "revenue_value": single.get("revenue_value", None if total_count else 0.0),
+            "expense": single.get("expense", None if total_count else "+$0.00"),
+            "expense_value": single.get("expense_value", None if total_count else 0.0),
+            "last_entry_at": last_entry_at,
+        }
+
+    return {
+        "all": _summarize(None),
+        "aws": _summarize("aws"),
+        "stripe": _summarize("stripe"),
+    }
 
 
 def build_summary(entries: list[dict[str, Any]], provider: str | None = None) -> dict[str, Any]:
@@ -386,17 +492,19 @@ async def start_ledger_sync_job() -> None:
 
 @legacy_open_router.get("/ledger", include_in_schema=False)
 @router.get("/ledger")
-async def get_public_ledger(response: Response, db: Session = Depends(get_db)):
+def get_public_ledger(
+    response: Response,
+    limit: int = Query(default=DEFAULT_PUBLIC_LEDGER_LIMIT, ge=1, le=MAX_PUBLIC_LEDGER_LIMIT),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    provider: Literal["aws", "stripe", "bank"] | None = None,
+):
     response.headers["Cache-Control"] = "no-store"
-    entries = public_external_entries(db)
+    entries = public_external_entries(db, limit=limit, offset=offset, provider=provider)
 
     return {
         "entries": entries,
-        "summaries": {
-            "all": build_summary(entries),
-            "aws": build_summary(entries, "aws"),
-            "stripe": build_summary(entries, "stripe"),
-        },
+        "summaries": build_summaries_from_db(db),
         "sync": {
             "mode": "daily_api_snapshot",
             "interval_seconds": settings.LEDGER_SYNC_INTERVAL_SECONDS,

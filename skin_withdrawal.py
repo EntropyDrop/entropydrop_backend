@@ -26,15 +26,23 @@ def _save(db, log, state):
     db.flush()
 
 
-def begin(db, log):
-    log = db.query(models.GenerationLog).filter_by(id=log.id).with_for_update().populate_existing().one()
+def validate_begin(log):
+    """Validate withdrawal preconditions without mutating state or committing."""
     if log.withdrawal:
         if log.withdrawal.get("action") != "delete":
             raise HTTPException(status_code=409, detail="A previous file withdrawal is still pending")
-        return
+        return None
     keys = sorted({getattr(log, field) for field in ASSET_FIELDS if getattr(log, field)})
     if any(key.startswith(("http:", "https:")) for key in keys):
         raise HTTPException(status_code=409, detail="Legacy external assets require storage migration before withdrawal")
+    return keys
+
+
+def begin(db, log):
+    log = db.query(models.GenerationLog).filter_by(id=log.id).with_for_update().populate_existing().one()
+    keys = validate_begin(log)
+    if keys is None:
+        return
     # In-flight workers consult this tombstone before publishing results.
     log.is_deleted = True
     for key in keys:
@@ -130,11 +138,19 @@ def retry_pending():
                 if log:
                     resume(db, log)
             except HTTPException:
-                pass
+                db.rollback()
+            except Exception:
+                db.rollback()
+                logger.exception("Unexpected error retrying withdrawal for %s", log_id)
 
 
 async def start_withdrawal_job():
     import asyncio
     while True:
-        await asyncio.to_thread(retry_pending)
+        try:
+            await asyncio.to_thread(retry_pending)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Skin withdrawal job loop iteration failed")
         await asyncio.sleep(30)

@@ -96,8 +96,16 @@ def _count_active_redis_jobs_for_user(db: Session, user_id: str, redis_conn) -> 
         )
         active_str_ids = {item for item in active_log_ids if isinstance(item, str)}
         return len(user_log_ids & active_str_ids)
-    except Exception:
-        return 0
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "redis_unavailable",
+                "message": "Unable to verify active generation jobs in Redis. Please retry shortly.",
+            },
+        ) from exc
 
 
 def get_user_deletion_blockers(

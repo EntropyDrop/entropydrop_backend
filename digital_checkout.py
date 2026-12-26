@@ -221,5 +221,8 @@ def reconcile_digital_checkouts(batch_size=50, *, now=None):
 
 async def start_digital_checkout_job():
     while True:
-        await asyncio.to_thread(reconcile_digital_checkouts)
+        try:
+            await asyncio.to_thread(reconcile_digital_checkouts)
+        except Exception:
+            logger.exception("Unhandled error in digital checkout reconciliation job")
         await asyncio.sleep(60)

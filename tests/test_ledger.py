@@ -39,6 +39,24 @@ def add_external_entry(db, **overrides):
     return entry
 
 
+def test_filter_applies_before_pagination_and_keeps_global_summaries(client, db):
+    for day, provider in enumerate(("stripe", "stripe", "aws", "aws"), start=1):
+        add_external_entry(
+            db, provider=provider, external_id=f"day-{day}",
+            posted_at=datetime.datetime(2026, 5, day, tzinfo=datetime.timezone.utc),
+            amount=10.0 if provider == "stripe" else -1.0,
+        )
+    db.commit()
+    initial = client.get("/api/public/ledger?limit=2").json()
+    assert [row["provider"] for row in initial["entries"]] == ["aws", "aws"]
+    page = client.get("/api/public/ledger?limit=1&offset=1&provider=stripe").json()
+    assert len(page["entries"]) == 1
+    assert page["entries"][0]["date"].startswith("2026-05-01")
+    assert page["summaries"] == initial["summaries"]
+    assert page["summaries"]["all"]["by_currency"]["USD"]["total_value"] == 18.0
+    assert client.get("/api/public/ledger?provider=unknown").status_code == 422
+
+
 def test_get_public_ledger_endpoint_aggregates_stripe_and_aws(client, db):
     now = datetime.datetime(2026, 5, 24, 8, 30, tzinfo=datetime.timezone.utc)
     add_external_entry(db)

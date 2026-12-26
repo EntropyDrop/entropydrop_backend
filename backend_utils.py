@@ -1,4 +1,5 @@
 from credit_balance import lock_balance
+from fastapi import HTTPException
 from redis import Redis
 from config import settings
 import datetime
@@ -7,7 +8,13 @@ from sqlalchemy.orm import Session
 import models
 
 # Shared Redis connection
-redis_conn = Redis.from_url(settings.REDIS_URL)
+redis_conn = Redis.from_url(
+    settings.REDIS_URL,
+    health_check_interval=20,
+    socket_timeout=5,
+    socket_connect_timeout=5,
+    retry_on_timeout=True,
+)
 
 
 
@@ -106,20 +113,26 @@ def get_model_display_priority(model_name: str) -> int:
 def is_model_pro_exclusive(model_name: str) -> bool:
     try:
         val = redis_conn.get(f"config:model_pro:{model_name}")
-        if val is not None:
-            return val == b"1"
-    except Exception as e:
-        print(f"Failed to check config:model_pro:{model_name} in Redis: {e}")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Model configuration service is temporarily unavailable.",
+        ) from exc
+    if val is not None:
+        return val == b"1"
     return False
 
 
 def is_model_under_maintenance(model_name: str) -> bool:
     try:
         val = redis_conn.get(f"config:model_maintenance:{model_name}")
-        if val is not None:
-            return val == b"1"
-    except Exception as e:
-        print(f"Failed to check config:model_maintenance:{model_name} in Redis: {e}")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Model configuration service is temporarily unavailable.",
+        ) from exc
+    if val is not None:
+        return val == b"1"
     return False
 
 
