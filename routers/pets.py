@@ -1,0 +1,269 @@
+"""Cloud saves are explicit. Rendering, photo processing and export stay on the client."""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+from typing import Annotated, Literal
+import unicodedata
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session
+
+import auth
+from config import settings
+from database import get_db
+from models import Pet, PetLike, User
+
+
+def private_response(response: Response):
+    # Even discovery can include viewer-specific likes and ownership.
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+router = APIRouter(prefix="/api/pets", tags=["pets"], dependencies=[Depends(private_response)])
+SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "data/pet-v1.json").read_text())
+Species = Literal["dog", "cat"]
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+Revision = Annotated[int, Field(ge=1, le=2147483647)]
+COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def validate_config(species: Species, config: dict):
+    """Accept the canonical engine output, never photos, HTML, URLs or arbitrary extra fields."""
+    invalid = HTTPException(422, "invalid_pet")
+    schema = SCHEMA[species]
+    fields = {*schema["options"], *schema["colors"], "bodyScale", "legScale"}
+    optional = {"marks", "markingMap"} if species == "dog" else set()
+    if not fields <= config.keys() <= fields | optional:
+        raise invalid
+    for key, values in schema["options"].items():
+        if config[key] not in values:
+            raise invalid
+    for key in schema["colors"]:
+        value = config[key]
+        if species == "cat" and key == "eyes" and value == "odd":
+            continue
+        if not isinstance(value, str) or not COLOR.fullmatch(value):
+            raise invalid
+    for key, low, high in (("bodyScale", 70, 145), ("legScale", 55, 155)):
+        value = config[key]
+        if type(value) is not int or not low <= value <= high or value % 5:
+            raise invalid
+    if "marks" in config:
+        marks = config["marks"]
+        if not isinstance(marks, dict) or any(
+            key not in schema["marks"] or not isinstance(value, str) or not COLOR.fullmatch(value)
+            for key, value in marks.items()
+        ):
+            raise invalid
+    if "markingMap" in config:
+        grid = config["markingMap"]
+        sizes = schema["grids"][config["muzzle"]]
+        if not isinstance(grid, dict) or "face" not in grid or grid.keys() - sizes.keys():
+            raise invalid
+        for key, rows in grid.items():
+            w, h = sizes[key]
+            if not isinstance(rows, list) or len(rows) != h or any(
+                not isinstance(row, str) or len(row) != w or set(row) - set(schema["pixels"])
+                for row in rows
+            ):
+                raise invalid
+
+
+class PetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def clean_name(cls, name):
+        if name is not None and any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") or
+                                    (unicodedata.category(c) == "Cf" and c != "\u200d") for c in name):
+            raise ValueError("Invalid pet name")
+        return name
+
+
+class NewPet(PetInput):
+    name: Name
+    species: Species
+    schema_version: Literal[1]
+    config: dict
+
+
+class PetChanges(PetInput):
+    revision: Revision
+    name: Name | None = None
+    is_public: bool | None = None
+    config: dict | None = None
+    schema_version: Literal[1] | None = None
+
+
+class Like(PetInput):
+    liked: bool
+
+
+def usage(db, user_id):
+    total, public = db.query(func.count(Pet.id), func.count(Pet.id).filter(Pet.is_public.is_(True))).filter(
+        Pet.user_id == user_id
+    ).one()
+    return {"total": total, "public": public, "limit": settings.PET_LIMIT,
+            "public_limit": min(settings.PET_LIMIT, settings.PET_PUBLIC_LIMIT)}
+
+
+def lock_owner(db, user_id):
+    # Serialize quotas on a stable row, including two simultaneous first creations.
+    owner = db.query(User).filter(User.id == user_id, User.deletion_frozen_at.is_(None)).with_for_update().populate_existing().first()
+    if not owner:
+        raise HTTPException(403, "account_unavailable")
+    return owner
+
+
+def owned(db, user_id, pet_id, revision):
+    pet = db.query(Pet).filter_by(id=pet_id, user_id=user_id).with_for_update().populate_existing().first()
+    if not pet:
+        raise HTTPException(404, "pet_unavailable")
+    if pet.revision != revision:
+        raise HTTPException(409, "pet_changed")
+    return pet
+
+
+def describe(pet, user, viewer_id, likes, liked):
+    return {
+        "id": pet.id, "name": pet.name, "species": pet.species, "config": pet.config,
+        "schema_version": pet.schema_version, "revision": pet.revision,
+        "is_public": pet.is_public, "is_mine": pet.user_id == viewer_id,
+        "creator": user.public_username, "likes": likes, "liked": bool(liked),
+        "updated_at": pet.updated_at, "published_at": pet.published_at,
+    }
+
+
+# Aggregate the number of votes from the unique relation so unlikes and account deletion
+# cannot leave a stale counter. A list page uses a single query for all previews.
+like_count = select(func.count(PetLike.user_id)).where(PetLike.pet_id == Pet.id).correlate(Pet).scalar_subquery()
+
+
+def cards(db, viewer_id):
+    liked = select(PetLike.pet_id).where(PetLike.pet_id == Pet.id, PetLike.user_id == viewer_id).exists()
+    return db.query(Pet, User, like_count, liked).join(User, User.id == Pet.user_id).filter(
+        User.deletion_frozen_at.is_(None)
+    )
+
+
+@router.get("")
+def list_pets(
+    scope: Literal["discover", "mine", "liked"] = "discover",
+    species: Species | None = None,
+    order: Literal["recent", "popular"] = "recent",
+    q: str = Query("", max_length=64),
+    page: int = Query(1, ge=1, le=100000),
+    page_size: int = Query(12, ge=1, le=36),
+    db: Session = Depends(get_db),
+    viewer: User | None = Depends(auth.get_current_user_optional),
+):
+    uid = viewer.id if viewer else None
+    if scope != "discover" and not uid:
+        raise HTTPException(401, "login_required")
+    query = cards(db, uid)
+    if scope == "mine":
+        query = query.filter(Pet.user_id == uid)
+    else:
+        query = query.filter(Pet.is_public.is_(True))
+        if scope == "liked":
+            query = query.filter(Pet.id.in_(select(PetLike.pet_id).where(PetLike.user_id == uid)))
+    if species:
+        query = query.filter(Pet.species == species)
+    if term := q.strip():
+        query = query.filter(or_(Pet.name.icontains(term, autoescape=True),
+                                and_(User.profile_setup_completed.is_(True), User.username.icontains(term, autoescape=True))))
+    total = query.with_entities(func.count(Pet.id)).scalar()
+    if order == "popular":
+        query = query.order_by(like_count.desc())
+    date = Pet.updated_at if scope == "mine" else Pet.published_at
+    page = min(page, max(1, (total + page_size - 1) // page_size))
+    rows = query.order_by(date.desc(), Pet.id.desc()).offset((page - 1) * page_size).limit(page_size)
+    return {"items": [describe(p, u, uid, count, liked) for p, u, count, liked in rows],
+            "total": total, "page": page, "page_size": page_size,
+            "usage": usage(db, uid) if scope == "mine" else None}
+
+
+@router.get("/{pet_id}")
+def get_pet(pet_id: str, db: Session = Depends(get_db), viewer: User | None = Depends(auth.get_current_user_optional)):
+    uid = viewer.id if viewer else None
+    row = cards(db, uid).filter(Pet.id == pet_id, or_(Pet.is_public.is_(True), Pet.user_id == uid)).first()
+    if not row:
+        raise HTTPException(404, "pet_unavailable")
+    pet, user, count, liked = row
+    return describe(pet, user, uid, count, liked)
+
+
+@router.post("", status_code=201)
+def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    validate_config(data.species, data.config)
+    owner = lock_owner(db, user.id)
+    if usage(db, owner.id)["total"] >= settings.PET_LIMIT:
+        raise HTTPException(409, "pet_limit")
+    pet = Pet(user_id=owner.id, name=data.name, species=data.species, config=data.config)
+    db.add(pet)
+    db.flush()
+    result = describe(pet, owner, owner.id, 0, False)
+    db.commit()
+    return result
+
+
+@router.patch("/{pet_id}")
+def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    if (data.config is None) != (data.schema_version is None) or all(
+        v is None for v in (data.name, data.config, data.is_public)
+    ):
+        raise HTTPException(422, "invalid_pet")
+    owner = lock_owner(db, user.id)
+    pet = owned(db, owner.id, pet_id, data.revision)
+    if data.config is not None:
+        validate_config(pet.species, data.config)
+        pet.config = data.config
+    if data.name is not None:
+        pet.name = data.name
+    now = datetime.now(timezone.utc)
+    if data.is_public is not None and data.is_public != pet.is_public:
+        if data.is_public:
+            if usage(db, owner.id)["public"] >= settings.PET_PUBLIC_LIMIT:
+                raise HTTPException(409, "pet_public_limit")
+            # Hiding and republishing should not bump the design back to the top.
+            pet.published_at = pet.published_at or now
+        pet.is_public = data.is_public
+    pet.updated_at = now
+    pet.revision += 1
+    count = db.query(PetLike).filter_by(pet_id=pet.id).count()
+    result = describe(pet, owner, owner.id, count, False)
+    db.commit()
+    return result
+
+
+@router.delete("/{pet_id}", status_code=204)
+def delete_pet(pet_id: str, revision: Revision, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    pet = owned(db, user.id, pet_id, revision)
+    db.query(PetLike).filter_by(pet_id=pet.id).delete(synchronize_session=False)
+    db.delete(pet)
+    db.commit()
+
+
+@router.put("/{pet_id}/like")
+def set_like(pet_id: str, data: Like, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    # Lock the same pet as unpublish/delete. PUT is safe to repeat on a lost response.
+    pet = db.query(Pet).join(User, User.id == Pet.user_id).filter(
+        Pet.id == pet_id, Pet.is_public.is_(True), User.deletion_frozen_at.is_(None)
+    ).with_for_update(of=Pet).first()
+    if not pet:
+        raise HTTPException(404, "pet_unavailable")
+    if pet.user_id == user.id:
+        raise HTTPException(403, "own_pet")
+    vote = db.get(PetLike, (pet.id, user.id))
+    if data.liked and vote is None:
+        db.add(PetLike(pet_id=pet.id, user_id=user.id))
+    elif not data.liked and vote is not None:
+        db.delete(vote)
+    db.flush()
+    count = db.query(PetLike).filter_by(pet_id=pet.id).count()
+    db.commit()
+    return {"liked": data.liked, "likes": count}

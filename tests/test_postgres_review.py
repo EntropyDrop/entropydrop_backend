@@ -601,3 +601,45 @@ def test_user_likes_unique_and_legacy_subscription_cleanup_migration(postgres):
 
     migrate(url, "downgrade", "0ea1bc4689df")
     migrate(url, "upgrade", "head")
+
+
+def test_pet_quota_and_revision_races(postgres, monkeypatch):
+    from config import settings
+    from routers import pets
+    engine, _ = postgres
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add(models.User(id="owner", email="pet@example.test"))
+        db.commit()
+    monkeypatch.setattr(settings, "PET_LIMIT", 2)
+    monkeypatch.setattr(settings, "PET_PUBLIC_LIMIT", 1)
+    config = dict(preset="siamese", ears="pointed", body="sleek", tail="high", muzzle="regular",
+                  coat="#dfbf74", accent="#fffafa", pattern="point", eyes="#372507", accessory="bell",
+                  accessoryColor="#de2c17", legScale=100, bodyScale=105)
+
+    def race(count, attempt):
+        barrier = threading.Barrier(count)
+        def run(i):
+            with Session(engine) as db:
+                user = db.get(models.User, "owner")
+                barrier.wait(timeout=10)
+                try:
+                    return attempt(i, db, user)
+                except HTTPException as error:
+                    return error.detail
+        with ThreadPoolExecutor(count) as pool:
+            return list(pool.map(run, range(count)))
+
+    created = race(5, lambda i, db, owner: pets.create_pet(
+        pets.NewPet(name=f"cat {i}", species="cat", schema_version=1, config=config), db, owner))
+    assert created.count("pet_limit") == 3
+    ids = [record["id"] for record in created if isinstance(record, dict)]
+    published = race(2, lambda i, db, owner: pets.update_pet(
+        ids[i], pets.PetChanges(revision=1, is_public=True), db, owner))
+    assert published.count("pet_public_limit") == 1
+    winner = next(record["id"] for record in published if isinstance(record, dict))
+    edits = race(2, lambda i, db, owner: pets.update_pet(
+        winner, pets.PetChanges(revision=2, name=f"edit {i}"), db, owner))
+    assert edits.count("pet_changed") == 1
+    with Session(engine) as db:
+        assert db.query(models.Pet).filter_by(is_public=True).one().revision == 3

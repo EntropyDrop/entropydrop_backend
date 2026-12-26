@@ -224,6 +224,33 @@ class GenerationLog(Base):
         return None if self.withdrawal or self.is_deleted else get_s3_url(self.image_to_skin_edited_result, self.is_public)
 
 
+class Pet(Base):
+    """An editable workshop design. Ownership and visibility never come from the config."""
+    __tablename__ = "pets"
+    __table_args__ = (
+        CheckConstraint("species IN ('dog', 'cat')", name="ck_pet_species"),
+        Index("ix_pet_owner_updated", "user_id", "updated_at", "id"),
+        Index("ix_pet_discovery", "is_public", "published_at", "id"),
+    )
+    id = Column(String(16), primary_key=True, default=generate_base58_id)
+    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    name = Column(String(32), nullable=False)
+    species = Column(String(3), nullable=False)
+    config = Column(JSON, nullable=False)
+    schema_version = Column(Integer, nullable=False, default=1)
+    revision = Column(Integer, nullable=False, default=1)
+    is_public = Column(Boolean, nullable=False, default=False)
+    published_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
+
+
+class PetLike(Base):
+    __tablename__ = "pet_likes"
+    pet_id = Column(String(16), ForeignKey("pets.id", ondelete="CASCADE"), primary_key=True)
+    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+
+
 class Collection(Base):
     """Collection model (directory)"""
     __tablename__ = "collections"

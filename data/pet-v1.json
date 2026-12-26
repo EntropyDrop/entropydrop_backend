@@ -1,0 +1,310 @@
+{
+  "dog": {
+    "options": {
+      "preset": [
+        "corgi",
+        "bulldog",
+        "dalmatian",
+        "shepherd",
+        "shiba",
+        "husky",
+        "pug",
+        "retriever",
+        "poodle",
+        "sighthound",
+        "dachshund",
+        "bloodhound",
+        "labrador",
+        "borderCollie",
+        "beagle",
+        "samoyed",
+        "pomeranian",
+        "frenchie",
+        "chihuahua",
+        "bichon",
+        "schnauzer",
+        "rottweiler",
+        "aussie",
+        "jackRussell"
+      ],
+      "ears": [
+        "upright",
+        "small-upright",
+        "folded",
+        "floppy",
+        "long-floppy",
+        "semi",
+        "bat"
+      ],
+      "body": [
+        "compact",
+        "long",
+        "balanced",
+        "stocky",
+        "slim",
+        "low-slung",
+        "toy"
+      ],
+      "tail": [
+        "stub",
+        "curl",
+        "button-curl",
+        "bushy",
+        "long",
+        "pom",
+        "otter",
+        "plume",
+        "whip"
+      ],
+      "head": [
+        "narrow",
+        "standard",
+        "wide"
+      ],
+      "muzzle": [
+        "flat",
+        "short",
+        "regular",
+        "long"
+      ],
+      "fur": [
+        "smooth",
+        "feathered",
+        "plush",
+        "curly",
+        "wire"
+      ],
+      "pattern": [
+        "bicolor",
+        "shiba",
+        "husky",
+        "mask",
+        "saddle",
+        "spots",
+        "solid",
+        "points",
+        "tricolor",
+        "merle",
+        "brindle",
+        "patches"
+      ],
+      "eyeMode": [
+        "same",
+        "split"
+      ],
+      "accessory": [
+        "none",
+        "collar",
+        "bandana"
+      ]
+    },
+    "colors": [
+      "coat",
+      "accent",
+      "trim",
+      "eyes",
+      "leftEye",
+      "nose",
+      "accessoryColor"
+    ],
+    "grids": {
+      "flat": {
+        "face": [
+          6,
+          5
+        ],
+        "bib": [
+          6,
+          4
+        ],
+        "shoeR": [
+          2,
+          3
+        ],
+        "shoeL": [
+          2,
+          3
+        ],
+        "snout": [
+          4,
+          1
+        ],
+        "lips": [
+          4,
+          2
+        ]
+      },
+      "short": {
+        "face": [
+          6,
+          5
+        ],
+        "bib": [
+          6,
+          4
+        ],
+        "shoeR": [
+          2,
+          3
+        ],
+        "shoeL": [
+          2,
+          3
+        ],
+        "snout": [
+          3,
+          2
+        ],
+        "lips": [
+          3,
+          2
+        ]
+      },
+      "regular": {
+        "face": [
+          6,
+          5
+        ],
+        "bib": [
+          6,
+          4
+        ],
+        "shoeR": [
+          2,
+          3
+        ],
+        "shoeL": [
+          2,
+          3
+        ],
+        "snout": [
+          3,
+          3
+        ],
+        "lips": [
+          3,
+          2
+        ]
+      },
+      "long": {
+        "face": [
+          6,
+          5
+        ],
+        "bib": [
+          6,
+          4
+        ],
+        "shoeR": [
+          2,
+          3
+        ],
+        "shoeL": [
+          2,
+          3
+        ],
+        "snout": [
+          3,
+          4
+        ],
+        "lips": [
+          3,
+          2
+        ]
+      }
+    },
+    "marks": [
+      "brows",
+      "blaze",
+      "cheeks",
+      "muzzleFur",
+      "chest",
+      "ankles",
+      "paws",
+      "earFur",
+      "patchL",
+      "patchR",
+      "back",
+      "earL",
+      "earR",
+      "innerEar",
+      "chin",
+      "bridge",
+      "flecks",
+      "lightFur",
+      "darkFur",
+      "tag",
+      "paint1",
+      "paint2",
+      "paint3",
+      "paint4"
+    ],
+    "pixels": ".1234CATBFMQHKPLRJGSWD"
+  },
+  "cat": {
+    "options": {
+      "preset": [
+        "orange-tabby",
+        "calico",
+        "tuxedo",
+        "siamese",
+        "ragdoll",
+        "british",
+        "scottish",
+        "american",
+        "bengal",
+        "maine",
+        "munchkin",
+        "white-odd"
+      ],
+      "ears": [
+        "pointed",
+        "big-pointed",
+        "tufted",
+        "folded",
+        "curled"
+      ],
+      "body": [
+        "sleek",
+        "oriental",
+        "fluffy",
+        "chubby",
+        "munchkin"
+      ],
+      "tail": [
+        "high",
+        "fluffy",
+        "curved",
+        "bob",
+        "curled-up"
+      ],
+      "muzzle": [
+        "flat",
+        "regular",
+        "wedge"
+      ],
+      "pattern": [
+        "tabby",
+        "calico",
+        "tuxedo",
+        "point",
+        "ragdoll",
+        "spotted",
+        "tortie",
+        "solid"
+      ],
+      "accessory": [
+        "none",
+        "bell",
+        "bowtie",
+        "bandana"
+      ]
+    },
+    "colors": [
+      "coat",
+      "accent",
+      "eyes",
+      "accessoryColor"
+    ]
+  }
+}
