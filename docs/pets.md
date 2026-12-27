@@ -4,33 +4,44 @@ The account API owns visibility, editing permissions, likes and quotas. The web 
 
 ## Storage
 
-- `pets` has one row per saved pet. It holds the stable ID, owner, name, immutable species, schema version, editable JSON, edit revision, visibility and timestamps. No photo, image URL, binary mesh, client HTML or unknown configuration keys are accepted. Generated previews are rendered locally. The asset service is not needed.
-- Every account save appears immediately in discovery and has a stable publication date. Guests can read the design and the creator's confirmed display name. Frozen owners are omitted. Only the owner may rename, edit or delete a pet. The workshop explains publication before saving and keeps unfinished drafts on the device.
-- `PET_LIMIT=30` covers cats and dogs together. Copies count as new pets. Creation locks the user row before counting, even for the first pet. An account at capacity can still edit and delete. Deleting a pet frees one slot and removes its likes.
+- `pets` stores the editable design, owner, revision, visibility, provenance and license snapshot. The design accepts only the versioned fields below. Photos, image URLs, binary meshes and HTML have no place in the design payload. Previews render locally.
+- **My Pets** includes the owner's private and public designs. **Discover** shows public pets from other accounts. Guests see all public pets. Only confirmed display names appear. Frozen accounts are omitted. Only the owner may open private designs.
+- Every save resulting in a private design requires active Pro membership, including manual and photo designs, copies, remixes, visibility switches, renames and edits. The API checks the current plan under the owner lock. Returning 403 `pet_private_pro_required` preserves the design, revision and primary selection. Expiration leaves private records hidden. Owners may still view, delete or explicitly publish them. This does not change the original license or restrict generation itself.
+- `PET_LIMIT=30` covers cats and dogs, public and private, together. Copies count as new pets. Creation locks the user row before counting, even for the first pet. The slot limit does not block updates or deletions. Private updates still require Pro. Deleting a pet frees one slot and removes its likes.
 - `pet_likes` has one primary key per pet and viewer. Likes do not consume save slots.
 
 ## Space companion
 
-The optional **Follow me in Space** checkbox lives under **Manage**. A partial unique index on `pets.user_id` for `is_primary` and an owner row lock protect concurrent switches. Selection leaves the design revision, publication date and quota unchanged. Deleting the selected record clears the choice. No other pet is selected automatically.
+Only an owner's public pet can be their primary profile and Space companion. A partial unique index on `pets.user_id` for `is_primary` and an owner row lock protect concurrent switches. Selection leaves the design revision, publication date and quota unchanged. Deleting or making the selected record private clears the choice in the same transaction. Publishing it again leaves that choice empty.
 
 The signed-in Space client reads the current design on entry and on window focus. Only the owner sees the companion. Session data stays out of public results and multiplayer messages. Neither the Space world database nor replicated entities receive the pet. Validate the returned owner against the active player before rendering.
 
 ## API
 
-Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations use the ordinary account bearer token. Clients cannot set identities, attach photos or submit `is_public` on creation or update. Unsupported fields return 422.
+Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations use the account bearer token. The server assigns ownership, source type and licenses. Unsupported fields return 422.
 
 | Method and path | Contract |
 | --- | --- |
 | GET /api/pets | `scope=discover\|mine\|liked`, optional `species=dog\|cat`, `order=recent\|popular`, `q`, `page`, `page_size` (12 by default, at most 36). Only mine includes unfiltered `usage` (`total` and `limit`) and the selected companion summary. Other viewers never see the selection. Recent sorts by first publication for public works and edit time for the owner. |
-| GET /api/pets/primary | Authentication required. Returns `owner_id` and a minimal `pet` with id, name, species, config, schema_version and revision, or null. |
-| PUT /api/pets/{id}/primary | Owner only. Send `primary` (boolean) and the current revision. Returns `is_primary` and the selected `primary` summary or null. A stale deselect can only affect its target. |
+| GET /api/pets/primary | Authentication required. Returns `owner_id` and a minimal `pet` with id, name, species, config, schema_version, revision and `is_public: true`, or null. |
+| PUT /api/pets/{id}/primary | Owner only. Send `primary` (boolean) and the current revision. Selecting a private pet returns 403 `private_pet`. Returns `is_primary` and the selected `primary` summary or null. A stale deselect can only affect its target. |
 | GET /api/pets/{id} | Returns one visible design. Never cache across accounts. |
-| POST /api/pets | Send name, species, schema_version 1 and the complete config. Creates a public record at revision 1 with a publication timestamp. |
-| PATCH /api/pets/{id} | Send revision and a name, a config with schema_version, or both. Changes are immediately public. The first publication timestamp is stable. |
+| POST /api/pets | Send `name`, `species`, `schema_version: 1`, the complete `config` and an explicit boolean `is_public`. See below for source fields. Creates a design at revision 1. |
+| PATCH /api/pets/{id} | Send `revision` and one or more of `name` (alias `title`), `is_public`, or `config` together with `schema_version`. A private draft has no `published_at` until its first publication. Later edits and republishing preserve that date. |
 | DELETE /api/pets/{id}?revision=N | Permanently removes the pet and likes. Returns 204. |
 | PUT /api/pets/{id}/like | Send a boolean liked state. Repeated requests are idempotent. Only another user's public pet can be liked. |
 
-On 409, inspect detail. For `pet_changed`, reopen the latest revision or save a public copy. For `pet_limit`, delete an existing pet before creating another. The client must not retry stale updates by silently taking the latest revision.
+On 409, inspect detail. For `pet_changed`, reopen the latest revision or save a new copy with its source ID. For `pet_limit`, delete an existing pet before creating another. The client must not retry stale updates by silently taking the latest revision.
+
+### Sources, publication and re-editing
+
+List items, details and save responses include `source_type`, `parent_id` and the same `license` object as skins. Its fields are `code`, `public_license`, `version`, `granted_at` and `commercial_licensee_user_id`. The creator's rights are fixed when a record is created. Editing it in place preserves its provenance and rights.
+
+- New manual designs default to `original-work`. Manual designs and re-edits have `source_type: "human-edited"`. The server determines the license automatically.
+- For a new copy, supply `parent_id` of a pet of the same species. Owners inherit their source's rights and may copy their own private work. Reusing another creator's work requires a public source with a CC BY-NC 4.0 grant. Copies inherit that grant even if the original creator holds a commercial license. A missing or inaccessible source returns 404 `pet_unavailable`, a public source without a grant returns 403 `pet_remix_forbidden`, and a species mismatch returns 422 `invalid_pet`.
+- For a photo result, supply `photo_job_id` instead of `parent_id`. The server checks the job against the owner and species, takes the job license and records `source_type: "image-to-pet"`. The job ID stays private. Combining the two IDs returns 422.
+- Explicit `is_public: true` confirms the public CC BY-NC 4.0 grant. Existing clients omitting visibility on POST retain public visibility without granting reuse. An edit omitting visibility preserves the existing grant. For a legacy public work without a grant, the owner can explicitly confirm publication to allow re-edits.
+- Setting `is_public: false` removes the current public grant and hides the pet from discovery and liked lists. The pet retains its likes and other users' previous copies keep their license snapshots. The API reports `parent_id: null` whenever the source has been deleted or is inaccessible to the viewer.
 
 ### Cat face controls in schema version 1
 
@@ -38,16 +49,76 @@ Each of these cat fields is optional. The API preserves omitted fields, so earli
 
 | Field | Accepted values |
 | --- | --- |
+| `face` | `classic`, `ragdoll` |
 | `head` | `narrow`, `standard`, `wide` |
 | `cheeks` | `auto`, `slim`, `round`, `full` |
 | `nose` | `auto` or a six-digit hexadecimal color such as `#e4959c` |
+
+The workshop renders saved cats without `face` using `classic`, including earlier Ragdolls. The new Ragdoll preset sets `face` to `ragdoll`. Face shape is independent of head width and coat pattern.
 
 Cat `eyes` still accepts `odd` or a six-digit hexadecimal color. Dog designs still require `head` and a hexadecimal `nose` color.
 
 ## Migration and maintenance
 
-Upgrade through Alembic `13e82c5a70bf` (pet tables), then `a731ef3d509c` (primary pet selection) before enabling the API and web clients. Existing owners start without a primary pet. The public-only save policy uses the existing columns. Pair the account service with the workshop that explains public saves. Do not serve the previous private-save prompt against the new API. Leave both tables intact to preserve user designs. Downgrading `a731ef3d509c` removes the selection. Downgrading `13e82c5a70bf` drops both tables.
+Alembic `b926d31ce7a4` follows `13e82c5a70bf` (pet tables) and `a731ef3d509c` (primary selection). It preserves existing designs and visibility, clears any private primary selection and labels legacy designs `human-edited` with `unknown` rights and no public grant. Downgrading this migration loses provenance and license snapshots. Downgrading `a731ef3d509c` removes selections and downgrading `13e82c5a70bf` drops both tables.
 
 The allowlist in `data/pet-v1.json` is generated by `node scripts/export-pet-schema.mjs` in the frontend. Review a diff before adopting an additive change. Incompatible changes require a new version and a reader or migration for existing records.
 
 Run `python -m pytest tests/test_pets.py` for the API checks. Set `PET_FRONTEND_TEST_DIR` to a local frontend checkout with installed site dependencies and Chrome to run `python -m pytest tests/test_pet_browser.py`. The latter creates an isolated service and two ephemeral test users. Run `test_pet_quota_and_revision_races` from `tests/test_postgres_review.py` with a disposable PostgreSQL instance for real row locking.
+
+## From Photo in development
+
+Upgrade the development account database through `ac6e03c29b57` (removes the source
+declaration and preserves existing license snapshots). Use the Vite development
+server and a development account API. The generation endpoints are disabled outside
+`ENVIRONMENT=development` and when production validation is enabled. No production
+worker, cloud bucket, or world database is involved.
+
+1. On the GPU host, use an isolated Python environment under `~/llms/pet-photo-dev/.venv`.
+   Copy only `pet_photo_worker.py`, `pet_inference/` and `data/pet-v1.json` into
+   `~/llms/pet-photo-dev/`. The worker needs Pillow, RQ and redis-py. Install the
+   matching backend versions, or use the development worker's local offline copy.
+   No account service settings or database credentials are needed.
+2. Check available GPU memory and start the local model with
+   `systemctl --user start qwen4-35b`. Wait for `curl -fsS http://127.0.0.1:8796/health`.
+3. On the API Mac, run `bash scripts/dev_pet_photo.sh <ssh-destination>` after reboot
+   or logout. This starts local Redis on loopback port 16379 with persistence disabled,
+   verifies the SSH reverse tunnel reaches that exact instance, and starts the dedicated
+   worker on the GPU host. It does not start the model or enable boot services.
+   Check the worker with `journalctl --user -u pet-photo-dev` on the GPU host.
+4. When all jobs have finished, stop the GPU worker with
+   `systemctl --user stop pet-photo-dev`. Remove the temporary Mac services with
+   `launchctl remove local.entropydrop.pet-photo-tunnel` and
+   `launchctl remove local.entropydrop.pet-photo-redis`. Stop the model separately
+   only if no other client needs it.
+
+The signed-in workshop submits a multipart POST to `/api/pets/photo-jobs` with a
+client-generated UUID `request_id` and `file`. The whole HTTP body
+must fit in 512 KiB. The browser accepts JPEG, PNG and WebP up to 20 MiB and sends
+a JPEG at most 800 pixels on its longest side. The API re-decodes it, discards
+metadata and places a temporary thumbnail in the dedicated Redis instance.
+The RQ payload contains a receipt ID. The worker consumes the thumbnail with GETDEL.
+Unclaimed thumbnails expire in 15 minutes. No image is saved to PostgreSQL or S3.
+
+The server records the license on submission, `cc-by-nc-4.0` for Free and
+`entropydrop-commercial-1.0` for Pro. Later plan changes and retries keep that license.
+Each account may have one outstanding pet job, or two with Pro. RQ reads
+`high_queue_image_to_pet` before `queue_image_to_pet`. Waiting jobs can gain
+priority on a plan upgrade. The owner polls GET `/api/pets/photo-jobs/{request_id}`.
+The response includes `status`, `queue_position` (number ahead), a license snapshot,
+and a single `result` with `species` and `config` on completion. Requests with the
+same account and UUID share one job and one five-credit debit. The API checks
+available credits after Space holds. Failed jobs are refunded exactly once.
+A development lifespan task reconciles unfinished receipts even after the tab closes.
+Saving is a separate action and uses the returned receipt `id` as `photo_job_id`.
+
+GET `/api/pets/photo-jobs` returns the signed-in account's 12 most recent completed
+designs in `items`, sorted by `created_at` and then `id`, both descending. Each entry
+contains the receipt `id`, UTC `created_at`, `license.code`, `result.species` and
+`result.config`. The private, uncached history skips refunded or invalid results.
+Opening a previous result neither contacts the generation queue nor costs credits.
+
+For an opt-in live test set `PET_TEST_CAT` and `PET_TEST_DOG` to absolute paths to
+approved development photos, then run `python scripts/check_pet_photo.py`. This uses
+the real worker with temporary Free and Pro accounts and an isolated SQLite database. It checks public consent on Free, private saving on Pro and a failed generation refund.
+For offline checks run `python -m pytest tests/test_pet_photo.py pet_inference/test_inference.py`.

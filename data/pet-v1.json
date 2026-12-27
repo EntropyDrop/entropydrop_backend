@@ -257,6 +257,10 @@
         "munchkin",
         "white-odd"
       ],
+      "face": [
+        "classic",
+        "ragdoll"
+      ],
       "head": [
         "narrow",
         "standard",

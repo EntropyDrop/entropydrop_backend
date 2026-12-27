@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     DB_POOL_RECYCLE: int = 1800
 
     PET_LIMIT: int = Field(30, ge=1)
+    PET_PHOTO_REDIS_URL: str = "redis://127.0.0.1:16379/0"
 
     # Per-instance API resource monitoring. Each API task publishes a short
     # heartbeat to Redis so the admin monitor can aggregate all replicas.

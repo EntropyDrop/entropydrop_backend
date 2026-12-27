@@ -646,3 +646,56 @@ def test_pet_quota_and_revision_races(postgres, monkeypatch):
     with Session(engine) as db:
         assert db.query(models.Pet).filter_by(is_public=True).count() == 2
         assert db.get(models.Pet, winner).revision == 2
+
+
+def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch):
+    from io import BytesIO
+    from unittest.mock import Mock
+    from fastapi import UploadFile
+    from PIL import Image
+    import pet_photo as photo
+
+    engine, _ = postgres
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add(models.User(id="tester", email="photo@example.test", credits=5))
+        db.commit()
+    buffer = BytesIO()
+    Image.new("RGB", (100, 100), "gray").save(buffer, format="PNG")
+    request_id = uuid4()
+    enqueue = Mock()
+    monkeypatch.setattr(photo, "_enqueue", enqueue)
+    monkeypatch.setattr(photo, "connection", Mock())
+    monkeypatch.setattr(photo, "_queue", Mock())
+    monkeypatch.setattr(photo.Worker, "all", Mock(return_value=[object()]))
+    monkeypatch.setattr(photo.connection, "eval", Mock(return_value=0))
+
+    def parallel(operation):
+        barrier = threading.Barrier(5)
+
+        def run(_):
+            with Session(engine) as db:
+                user = db.get(models.User, "tester")
+                barrier.wait(timeout=10)
+                return operation(db, user)
+
+        with ThreadPoolExecutor(5) as pool:
+            return list(pool.map(run, range(5)))
+
+    receipts = parallel(lambda db, user: photo.create_photo_job(
+        request_id, UploadFile(BytesIO(buffer.getvalue())), db, user))
+    assert len({item["id"] for item in receipts}) == 1
+    assert all(item["license"]["code"] == "cc-by-nc-4.0" for item in receipts)
+    enqueue.assert_called_once()
+    with Session(engine) as db:
+        assert db.get(models.User, "tester").credits == 0
+        assert db.query(models.PetPhotoJob).count() == 1
+
+    task = Mock()
+    task.get_status.return_value = "failed"
+    monkeypatch.setattr(photo.Job, "fetch", Mock(return_value=task))
+    results = parallel(lambda db, user: photo.photo_job_status(request_id, db, user))
+    assert all(item["credits_refunded"] and item["status"] == "failed" for item in results)
+    with Session(engine) as db:
+        assert db.get(models.User, "tester").credits == 5
+        assert sorted(row.amount for row in db.query(models.CreditLog)) == [-5, 5]

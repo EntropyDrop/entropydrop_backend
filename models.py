@@ -229,6 +229,12 @@ class Pet(Base):
     __tablename__ = "pets"
     __table_args__ = (
         CheckConstraint("species IN ('dog', 'cat')", name="ck_pet_species"),
+        CheckConstraint("NOT is_primary OR is_public", name="ck_pet_public_primary"),
+        CheckConstraint(
+            "(source_type = 'human-edited' AND photo_job_id IS NULL) OR "
+            "(source_type = 'image-to-pet' AND photo_job_id IS NOT NULL AND parent_id IS NULL)",
+            name="ck_pet_source",
+        ),
         Index("uq_pet_primary_owner", "user_id", unique=True,
               postgresql_where=text("is_primary"), sqlite_where=text("is_primary")),
         Index("ix_pet_owner_updated", "user_id", "updated_at", "id"),
@@ -243,7 +249,17 @@ class Pet(Base):
     is_primary = Column(Boolean, nullable=False, default=False, server_default=false())
     revision = Column(Integer, nullable=False, default=1)
     is_public = Column(Boolean, nullable=False, default=True)
-    published_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(timezone.utc))
+    # A private draft has no publication date until its first publication.
+    published_at = Column(DateTime(timezone=True), nullable=True)
+    # Source records can be deleted independently. Keep the original license
+    # snapshot and never expose a photo job identifier in a public listing.
+    source_type = Column(String(16), nullable=False, default="human-edited", server_default="human-edited")
+    parent_id = Column(String(16), nullable=True)
+    photo_job_id = Column(String(64), nullable=True)
+    license = Column(String(64), nullable=False, default="unknown", server_default="unknown")
+    public_license = Column(String(64), nullable=True)
+    license_version = Column(Integer, nullable=False, default=1, server_default="1")
+    license_granted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
 
@@ -603,3 +619,24 @@ class CreditLog(Base):
 
 # Account-owned reservations remain local; world ORM models live in entropydrop_space.
 from space.account_models import SpaceCreditAuthorization, SpaceCreditReservation
+
+
+class PetPhotoJob(Base):
+    """An account-private generation receipt. Image bytes only live on the short-lived queue."""
+    __tablename__ = "pet_photo_jobs"
+    __table_args__ = (
+        UniqueConstraint("user_id", "request_id", name="uq_pet_photo_request"),
+        Index("ix_pet_photo_active", "status", "created_at"),
+    )
+    id = Column(String(16), primary_key=True, default=generate_base58_id)
+    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    request_id = Column(String(36), nullable=False)
+    license = Column(String(64), nullable=False)
+    pro_priority = Column(Boolean, nullable=False)
+    status = Column(String(16), nullable=False)
+    credits_charged = Column(Integer, nullable=False)
+    credits_refunded = Column(Boolean, nullable=False, default=False)
+    result = Column(JSON(none_as_null=True))
+    error = Column(String(40))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
+    finished_at = Column(DateTime(timezone=True))

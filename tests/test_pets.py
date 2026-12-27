@@ -1,8 +1,18 @@
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import runpy
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from fastapi import HTTPException
+from sqlalchemy import create_engine
 import auth
+import licenses
 from main import app
 from models import User, Pet, PetLike
 
@@ -17,6 +27,19 @@ DOG = dict(CAT, preset="corgi", ears="upright", body="long", tail="stub", head="
 
 def payload(name="蜜柑", species="cat"):
     return {"name": name, "species": species, "config": deepcopy(CAT if species == "cat" else DOG), "schema_version": 1}
+
+
+def set_plan(db, user, plan):
+    # An expired pass still has a paid tier until the next subscription sync.
+    now = datetime.now(timezone.utc)
+    user.pro_level = "free" if plan == "free" else "pro-plus"
+    user.pro_expires_at = {"free": None, "active": now + timedelta(days=1), "expired": now - timedelta(days=1)}[plan]
+    db.commit()
+
+
+def assert_private_pro_required(response):
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "pet_private_pro_required"
 
 
 @pytest.fixture
@@ -43,12 +66,36 @@ def test_guest_access(client, db):
     assert client.post("/api/pets", json=payload()).status_code == 401
 
 
+def test_legacy_migration_preserves_visibility_without_granting_reuse():
+    versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+    migration = runpy.run_path(str(versions / "b926d31ce7a4_pet_rights.py"))
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+        db.exec_driver_sql("CREATE TABLE pets (id TEXT PRIMARY KEY, is_public BOOLEAN, is_primary BOOLEAN)")
+        db.exec_driver_sql("INSERT INTO pets VALUES ('public', true, true), ('private', false, true)")
+        migration["upgrade"]()
+        result = db.exec_driver_sql(
+            "SELECT id, is_public, is_primary, source_type, license, public_license, license_granted_at "
+            "FROM pets ORDER BY id"
+        ).all()
+        assert result == [
+            ("private", False, False, "human-edited", "unknown", None, None),
+            ("public", True, True, "human-edited", "unknown", None, None),
+        ]
+        migration["downgrade"]()
+        assert db.exec_driver_sql("SELECT * FROM pets ORDER BY id").all() == [
+            ("private", False, False), ("public", True, True),
+        ]
+    engine.dispose()
+
+
 def test_public_creation_like_and_deletion(client, db, login):
     create = client.post("/api/pets", json=payload("  蜜柑  "))
     assert create.status_code == 201, create.text
     item = create.json()
     path = "/api/pets/" + item["id"]
     assert item["name"] == "蜜柑" and item["is_public"] and item["config"] == CAT
+    assert item["license"]["code"] == licenses.LICENSE_ORIGINAL and "source_rights" not in item
     assert item["published_at"] and item["revision"] == 1
     published = client.get(path).json()["published_at"]
     mine = client.get("/api/pets?scope=mine")
@@ -74,7 +121,8 @@ def test_public_creation_like_and_deletion(client, db, login):
     assert client.get("/api/pets?scope=liked").json()["items"][0]["liked"]
     login("A")
     client.post("/api/pets", json=payload("Dot", "dog"))
-    assert client.get("/api/pets?page_size=1&order=popular").json()["items"][0]["likes"] == 1
+    assert client.get("/api/pets?page_size=1&order=popular").json()["total"] == 0
+    assert client.get("/api/pets?scope=mine&page_size=1&order=popular").json()["items"][0]["likes"] == 1
     edited = client.patch(path, json={"revision": 1, "config": dict(CAT, bodyScale=115),
                                       "name": "Renamed", "schema_version": 1}).json()
     assert edited["name"] == "Renamed" and edited["config"]["bodyScale"] == 115
@@ -93,22 +141,219 @@ def test_public_creation_like_and_deletion(client, db, login):
     assert client.get("/api/pets?scope=liked").json()["total"] == 0
 
 
-def test_visibility_is_read_only(client, login):
+@pytest.mark.parametrize("plan", ["free", "expired"])
+def test_private_writes_require_active_pro_and_preserve_primary_and_likes(client, db, login, plan):
+    set_plan(db, db.get(User, "A"), plan)
+    item = client.post("/api/pets", json={**payload(), "is_public": True}).json()
+    path = "/api/pets/" + item["id"]
+    assert client.put(path + "/primary", json={"revision": 1, "primary": True}).json()["is_primary"]
+    login("B")
+    assert client.put(path + "/like", json={"liked": True}).json()["likes"] == 1
+    source = client.post("/api/pets", json={**payload("Remix"), "is_public": True}).json()
+    login("A")
+    before = client.get(path).json()
+    assert before["likes"] == 1 and before["is_primary"]
+    for origin in ({}, {"parent_id": item["id"]}, {"parent_id": source["id"]}):
+        assert_private_pro_required(client.post("/api/pets", json={**payload(), **origin, "is_public": False}))
+    assert client.get("/api/pets?scope=mine").json()["usage"]["total"] == 1
+    assert_private_pro_required(client.patch(path, json={"revision": 1, "is_public": False, "name": "Hidden"}))
+    assert client.get(path).json() == before
+    assert client.get("/api/pets/primary").json()["pet"]["id"] == item["id"]
+    login("B")
+    liked = client.get("/api/pets?scope=liked").json()["items"]
+    assert len(liked) == 1 and liked[0]["id"] == item["id"] and liked[0]["liked"]
+    login("A")
+    remix = client.post("/api/pets", json={**payload(), "parent_id": source["id"], "is_public": True})
+    assert remix.status_code == 201 and remix.json()["parent_id"] == source["id"]
+
+
+def test_private_writes_use_current_owner_even_if_auth_still_reports_pro(client, login):
+    item = client.post("/api/pets", json=payload()).json()
+    app.dependency_overrides[auth.get_current_user] = lambda: SimpleNamespace(id="A", is_pro_active=True)
+    assert_private_pro_required(client.post("/api/pets", json={**payload(), "is_public": False}))
+    path = "/api/pets/" + item["id"]
+    assert_private_pro_required(client.patch(path, json={"revision": 1, "is_public": False}))
+    assert client.get(path).json() == item
+
+
+@pytest.mark.parametrize("plan", ["free", "expired"])
+def test_existing_private_pets_can_be_read_published_or_deleted_after_pro(client, db, login, plan):
+    owner = db.get(User, "A")
+    set_plan(db, owner, "active")
+    item = client.post("/api/pets", json={**payload(), "is_public": False}).json()
+    copy = {**payload("Copy"), "is_public": False, "parent_id": item["id"]}
+    duplicate = client.post("/api/pets", json=copy).json()
+    assert not duplicate["is_public"] and duplicate["license"]["code"] == licenses.LICENSE_ORIGINAL
+    set_plan(db, owner, plan)
+    path = "/api/pets/" + item["id"]
+    assert client.get(path).json() == item
+    assert client.get("/api/pets?scope=mine").json()["total"] == 2
+    assert_private_pro_required(client.post("/api/pets", json=copy))
+    config = {"config": dict(CAT, cheeks="full"), "schema_version": 1}
+    for edit in ({"name": "Kit"}, {"title": "Kit"}, config, {"is_public": False}):
+        assert_private_pro_required(client.patch(path, json={"revision": 1, **edit}))
+    assert client.get(path).json() == item
+    assert client.delete("/api/pets/" + duplicate["id"] + "?revision=1").status_code == 204
+    published = client.patch(path, json={**config, "revision": 1, "name": "Kit", "is_public": True}).json()
+    assert published["is_public"] and published["revision"] == 2 and published["published_at"]
+    assert published["name"] == "Kit" and published["config"] == config["config"]
+    assert published["license"] == {**item["license"], "public_license": licenses.LICENSE_CC_BY_NC_4}
+
+
+def test_private_edits_first_publication_and_primary_withdrawal(client, db, login):
+    set_plan(db, db.get(User, "A"), "active")
+    item = client.post("/api/pets", json={**payload(), "is_public": False}).json()
+    path = "/api/pets/" + item["id"]
+    assert not item["is_public"] and item["published_at"] is None
+    assert item["source_type"] == "human-edited" and item["parent_id"] is None
+    assert item["license"]["code"] == "original-work" and item["license"]["public_license"] is None
+    assert item["license"]["granted_at"] and item["license"]["version"] == licenses.LICENSE_VERSION
+    assert client.get("/api/pets?scope=mine").json()["items"][0]["id"] == item["id"]
+    assert client.put(path + "/primary", json={"revision": 1, "primary": True}).status_code == 403
+    for key in (None, "B"):
+        login(key)
+        assert client.get(path).status_code == 404
+        assert client.get("/api/pets").json()["total"] == 0
+    assert client.put(path + "/like", json={"liked": True}).status_code == 404
+    assert client.patch(path, json={"revision": 1, "is_public": True}).status_code == 404
+    login("A")
+    edit = client.patch(path, json={"revision": 1, "title": "Kit", "config": dict(CAT, cheeks="full"),
+                                   "schema_version": 1}).json()
+    assert edit["name"] == "Kit" and not edit["is_public"] and edit["config"]["cheeks"] == "full"
+    assert client.patch(path, json={"revision": 1, "is_public": True}).status_code == 409
+    public = client.patch(path, json={"revision": 2, "is_public": True}).json()
+    assert public["is_public"] and public["published_at"]
+    assert public["license"] == {**item["license"], "public_license": "cc-by-nc-4.0"}
+    assert client.put(path + "/primary", json={"revision": 3, "primary": True}).json()["is_primary"]
+    assert client.get("/api/pets/primary").json()["pet"]["is_public"]
+    login("B")
+    assert client.put(path + "/like", json={"liked": True}).json()["liked"]
+    assert client.get("/api/pets?scope=liked").json()["total"] == 1
+    login("A")
+    hidden = client.patch(path, json={"revision": 3, "is_public": False}).json()
+    assert hidden["license"] == item["license"] and not hidden["is_primary"]
+    assert not db.get(Pet, item["id"]).is_primary
+    assert client.get("/api/pets/primary").json()["pet"] is None
+    assert client.get("/api/pets?scope=mine").json()["primary"] is None
+    login("B")
+    assert client.get("/api/pets?scope=liked").json()["total"] == 0
+    assert client.get(path).status_code == 404
+    login("A")
+    republished = client.patch(path, json={"revision": 4, "name": "Sun", "is_public": True}).json()
+    assert not republished["is_primary"] and republished["published_at"] == public["published_at"]
+    assert republished["license"] == public["license"]
+    assert client.get("/api/pets").json()["total"] == 0
+    login(None)
+    assert client.get("/api/pets").json()["total"] == 1
+
+
+def test_public_edit_requires_grant_and_preserves_snapshot_when_hidden_or_deleted(client, db, login):
+    source = client.post("/api/pets", json=payload()).json()
+    path = "/api/pets/" + source["id"]
+    # Older clients made work visible without asking for a reuse grant.
+    assert source["is_public"] and source["license"]["public_license"] is None
+    copy = {**payload(), "is_public": True, "parent_id": source["id"]}
+    login("B")
+    assert client.post("/api/pets", json=copy).status_code == 403
+    login("A")
+    client.patch(path, json={"revision": 1, "is_public": True}).raise_for_status()
+    login("B")
+    wrong_species = {**payload(species="dog"), "parent_id": source["id"]}
+    assert client.post("/api/pets", json=wrong_species).status_code == 422
+    derived = client.post("/api/pets", json=copy).json()
+    child_path = "/api/pets/" + derived["id"]
+    assert derived["parent_id"] == source["id"] and derived["source_type"] == "human-edited"
+    assert derived["license"]["code"] == derived["license"]["public_license"] == "cc-by-nc-4.0"
+    assert client.get("/api/pets").json()["items"][0]["id"] == source["id"]
+    assert client.get("/api/pets").json()["total"] == 1
+    login("A")
+    set_plan(db, db.get(User, "A"), "active")
+    assert client.patch(path, json={"revision": 2, "is_public": False}).status_code == 200
+    assert client.get(child_path).json()["parent_id"] == source["id"]
+    login("B")
+    assert client.post("/api/pets", json=copy).status_code == 404
+    assert client.get(child_path).json()["parent_id"] is None
+    assert client.get("/api/pets?scope=mine").json()["items"][0]["parent_id"] is None
+    assert client.patch(child_path, json={"revision": 1, "name": "Cloud"}).json()["parent_id"] is None
+    assert db.get(Pet, derived["id"]).parent_id == source["id"]
+    login("A")
+    assert client.delete(path + "?revision=3").status_code == 204
+    assert client.get(child_path).json()["license"] == derived["license"]
+    assert client.get("/api/pets").json()["items"][0]["parent_id"] is None
+
+
+def test_copy_of_own_private_design_preserves_legacy_license_and_hides_private_link(client, db, login):
+    set_plan(db, db.get(User, "A"), "active")
+    source = client.post("/api/pets", json={**payload(), "is_public": False}).json()
+    # Older saves can carry a source license no longer selectable in the workshop.
+    db.get(Pet, source["id"]).license = licenses.LICENSE_SOURCE
+    db.commit()
+    copy = {**payload(), "is_public": True, "parent_id": source["id"]}
+    assert client.post("/api/pets", json={**copy, "source_rights": "original"}).status_code == 422
+    result = client.post("/api/pets", json=copy).json()
+    assert result["license"]["code"] == licenses.LICENSE_SOURCE and result["parent_id"] == source["id"]
+    assert result["license"]["public_license"] == licenses.LICENSE_CC_BY_NC_4
+    login("B")
+    assert source["id"] not in client.get("/api/pets").text
+    assert client.get("/api/pets/" + result["id"]).json()["parent_id"] is None
+    remix = client.post("/api/pets", json={**copy, "parent_id": result["id"]}).json()
+    assert remix["license"]["code"] == licenses.LICENSE_CC_BY_NC_4
+    db.get(User, "A").deletion_frozen_at = datetime.now(timezone.utc)
+    db.commit()
+    assert client.post("/api/pets", json={**copy, "parent_id": result["id"]}).status_code == 404
+
+
+def test_photo_rights_are_resolved_by_job_and_cannot_be_rewritten(client, db, login, monkeypatch):
+    set_plan(db, db.get(User, "A"), "active")
+    lookup = Mock(return_value=licenses.LICENSE_COMMERCIAL)
+    monkeypatch.setitem(sys.modules, "pet_photo", SimpleNamespace(photo_license_for_save=lookup))
+    data = {**payload(), "photo_job_id": "private-job", "is_public": False}
+    assert client.post("/api/pets", json={**data, "parent_id": "another"}).status_code == 422
+    assert client.post("/api/pets", json={**data, "source_rights": "external"}).status_code == 422
+    lookup.assert_not_called()
+    photo = client.post("/api/pets", json=data).json()
+    lookup.assert_called_once_with(db, db.get(User, "A"), "private-job", "cat")
+    assert photo["license"]["code"] == licenses.LICENSE_COMMERCIAL
+    assert photo["license"]["commercial_licensee_user_id"] == "A"
+    assert photo["source_type"] == "image-to-pet" and "photo_job_id" not in photo
+    path = "/api/pets/" + photo["id"]
+    changed = client.patch(path, json={"revision": 1, "is_public": True,
+                                      "config": dict(CAT, head="wide"), "schema_version": 1}).json()
+    assert changed["source_type"] == photo["source_type"]
+    assert changed["license"] == {**photo["license"], "public_license": "cc-by-nc-4.0"}
+    original_edit = client.post("/api/pets", json={**payload(), "parent_id": photo["id"]}).json()
+    assert original_edit["license"]["code"] == licenses.LICENSE_COMMERCIAL
+    assert original_edit["source_type"] == "human-edited"
+    login("B")
+    assert "private-job" not in client.get("/api/pets").text
+    other_edit = client.post("/api/pets", json={**payload(), "parent_id": photo["id"]}).json()
+    assert other_edit["license"]["code"] == "cc-by-nc-4.0"
+    assert other_edit["license"]["commercial_licensee_user_id"] is None
+    lookup.side_effect = HTTPException(404, "photo_unavailable")
+    assert client.post("/api/pets", json={**data, "is_public": True}).status_code == 404
+    assert db.query(Pet).count() == 3
+
+
+def test_invalid_visibility_and_provenance_are_rejected(client, login):
     item = client.post("/api/pets", json=payload()).json()
     path = "/api/pets/" + item["id"]
-    for value in [False, True, None]:
-        assert client.post("/api/pets", json={**payload(), "is_public": value}).status_code == 422
-        assert client.patch(path, json={"revision": 1, "is_public": value, "name": "Hidden"}).status_code == 422
-    login(None)
-    assert client.get(path).json()["name"] == item["name"]
-    assert client.get("/api/pets").json()["total"] == 1
+    invalid = [{"is_public": value} for value in (None, 0, "true")]
+    invalid.extend([{"license": "original-work"}, {"public_license": "cc-by-nc-4.0"},
+                    {"source_type": "image-to-pet"}, {"photo_job_id": ""}, {"parent_id": ""}])
+    invalid.extend({"source_rights": value} for value in ("original", "external", None))
+    for fields in invalid:
+        assert client.post("/api/pets", json={**payload(), **fields}).status_code == 422
+    for fields in invalid + [{"photo_job_id": "x"}, {"parent_id": "x"}]:
+        assert client.patch(path, json={"revision": 1, "name": "New", **fields}).status_code == 422
+    assert client.get(path).json()["revision"] == 1
 
 
 def test_v1_cat_face_fields_round_trip_independently(client, login):
     for face in [
         {}, {"head": "narrow"}, {"cheeks": "slim"}, {"nose": "auto"},
+        {"preset": "ragdoll", "pattern": "ragdoll"}, {"face": "classic"}, {"face": "ragdoll"},
         {"head": "standard", "cheeks": "auto", "nose": "#AB01fe"},
-        {"head": "wide", "cheeks": "round", "nose": "auto"},
+        {"face": "ragdoll", "head": "wide", "cheeks": "round", "nose": "auto"},
     ]:
         config = {**CAT, **face}
         saved = client.post("/api/pets", json={**payload(), "config": config})
@@ -119,8 +364,8 @@ def test_v1_cat_face_fields_round_trip_independently(client, login):
 
     # A client can add controls to a legacy save, then switch back to automatic colors.
     path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]
-    for revision, nose in enumerate(["#123456", "auto"], start=1):
-        config = dict(CAT, head="wide", cheeks="full", nose=nose)
+    for revision, (face, nose) in enumerate([("ragdoll", "#123456"), ("classic", "auto")], start=1):
+        config = dict(CAT, face=face, head="wide", cheeks="full", nose=nose)
         updated = client.patch(path, json={"revision": revision, "schema_version": 1, "config": config})
         assert updated.status_code == 200, updated.text
         assert client.get(path).json()["config"] == config
@@ -129,6 +374,7 @@ def test_v1_cat_face_fields_round_trip_independently(client, login):
 def test_rejects_invalid_cat_face_fields_and_keeps_dog_rules(client, login):
     path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]
     for key, values in {
+        "face": ["wide", "Ragdoll", None, []],
         "head": ["auto", "round", None, 1],
         "cheeks": ["narrow", "FULL", None, []],
         "nose": ["odd", "#abc", "112233", "#aabbccff", "#zz0000", "#123456\n", None, {}],
@@ -143,16 +389,18 @@ def test_rejects_invalid_cat_face_fields_and_keeps_dog_rules(client, login):
     assert rejected.status_code == 422
     unchanged = client.get(path).json()
     assert unchanged["revision"] == 1 and unchanged["config"] == CAT
-    for config in [dict(DOG, nose="auto"), dict(DOG, cheeks="slim"), dict(DOG, eyes="odd"),
+    for config in [dict(DOG, face="ragdoll"), dict(DOG, nose="auto"), dict(DOG, cheeks="slim"), dict(DOG, eyes="odd"),
                    {k: v for k, v in DOG.items() if k != "head"}, {k: v for k, v in DOG.items() if k != "nose"}]:
         result = client.post("/api/pets", json={**payload(species="dog"), "config": config})
         assert result.status_code == 422
 
 
-def test_thirty_shared_slots_per_account(client, login):
+def test_thirty_shared_slots_per_account(client, db, login):
+    set_plan(db, db.get(User, "A"), "active")
     for i in range(30):
-        result = client.post("/api/pets", json=payload(str(i), "cat" if i % 2 else "dog"))
-        assert result.status_code == 201 and result.json()["is_public"]
+        data = payload(str(i), "cat" if i % 2 else "dog")
+        result = client.post("/api/pets", json={**data, "is_public": i != 1})
+        assert result.status_code == 201 and result.json()["is_public"] == (i != 1)
     mine = client.get("/api/pets?scope=mine&species=dog").json()
     assert mine["total"] == 15 and mine["usage"] == {"total": 30, "limit": 30}
     first = "/api/pets/" + mine["items"][0]["id"]
@@ -161,13 +409,15 @@ def test_thirty_shared_slots_per_account(client, login):
     assert rejected.status_code == 409 and rejected.json()["detail"] == "pet_limit"
     assert client.patch(first, json={"revision": 1, "name": "Updated"}).status_code == 200
     login(None)
-    assert len(client.get("/api/pets?page_size=36").json()["items"]) == 30
+    assert len(client.get("/api/pets?page_size=36").json()["items"]) == 29
     login("B")
     assert client.post("/api/pets", json=payload()).status_code == 201
     login("A")
     assert client.delete(first + "?revision=2").status_code == 204
     assert client.post("/api/pets", json=payload()).status_code == 201
-    assert client.get("/api/pets").json()["total"] == 31
+    assert client.get("/api/pets").json()["total"] == 1
+    login(None)
+    assert client.get("/api/pets").json()["total"] == 30
 
 
 def test_creator_identity_and_frozen_account(client, db, login):
@@ -210,7 +460,7 @@ def test_owner_only_space_choice_on_public_pet(client, login):
     response = client.get(endpoint)
     assert "no-store" in response.headers["cache-control"]
     assert response.json()["pet"]["config"] == CAT
-    assert client.get("/api/pets").json()["total"] == 2
+    assert client.get("/api/pets").json()["total"] == 0
     assert client.get("/api/pets?scope=mine&species=dog").json()["primary"]["id"] == cat["id"]
     assert client.get(path).json()["revision"] == 1
     assert client.patch(path, json={"name": "Star", "revision": 1}).json()["is_primary"]

@@ -1,5 +1,5 @@
 """Optional cross-repo check. The runner binds only to loopback and uses a disposable database."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import secrets
@@ -31,11 +31,17 @@ def test_pet_library_browser(tmp_path, monkeypatch):
     Base.metadata.create_all(engine)
     monkeypatch.setattr(settings, "JWT_SECRET_KEY", secrets.token_urlsafe(48))
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
+    now = datetime.now(timezone.utc)
+    pro_until = now + timedelta(days=1)
     tokens = {}
     with db_factory() as db:
         for name in ("Mint", "Maple"):
-            db.add(User(id=name, username=name, email=f"{name}@example.invalid",
-                        last_login_date=datetime.now(timezone.utc).date(), terms_agreed=True))
+            pro = name == "Mint"
+            user = User(id=name, username=name, email=f"{name}@example.invalid",
+                        last_login_date=now.date(), terms_agreed=True,
+                        pro_level="pro-plus" if pro else "free", pro_expires_at=pro_until if pro else None)
+            assert user.is_pro_active is pro
+            db.add(user)
             tokens[f"PET_TEST_{name.upper()}"] = auth.create_access_token({"sub": name})
         db.commit()
 
@@ -56,7 +62,8 @@ def test_pet_library_browser(tmp_path, monkeypatch):
                 time.sleep(.05)
             assert server.started
             subprocess.run(["node", "scripts/check-pet-library.mjs"], cwd=frontend,
-                           env={**os.environ, **tokens, "VITE_API_BASE_URL": f"http://127.0.0.1:{port}"},
+                           env={**os.environ, **tokens, "PET_TEST_MINT_PRO_UNTIL": pro_until.isoformat(),
+                                "VITE_API_BASE_URL": f"http://127.0.0.1:{port}"},
                            check=True, timeout=240)
         finally:
             server.should_exit = True

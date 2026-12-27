@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from database import engine
 import models
+import pet_photo
 from routers import (
     address,
     figure_admin,
@@ -89,10 +90,14 @@ async def lifespan(app: FastAPI):
             max(60, settings.BACKEND_METRICS_HISTORY_BUCKET_SECONDS),
         )
     )
+    photo_task = asyncio.create_task(pet_photo.reconcile_loop()) if pet_photo.enabled() else None
     app.state.backend_instance_monitor_task = task
     try:
         yield
     finally:
+        if photo_task:
+            photo_task.cancel()
+            await asyncio.gather(photo_task, return_exceptions=True)
         task.cancel()
         try:
             await task
@@ -315,6 +320,7 @@ core_routers = [
     auth.router,
     generate.router,
     collections.router,
+    *([pet_photo.router] if pet_photo.enabled() else []),
     pets.router,
     address.router,
     order.router,

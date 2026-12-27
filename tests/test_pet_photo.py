@@ -1,0 +1,391 @@
+"""Exercise the photo API with a real test database and no live queue or model."""
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+from PIL import Image, PngImagePlugin
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from fastapi import FastAPI
+from redis.exceptions import RedisError
+from rq.exceptions import NoSuchJobError
+from sqlalchemy import create_engine, inspect
+
+import licenses
+from models import CreditLog, Pet, PetPhotoJob, SpaceCreditAuthorization, SpaceCreditReservation, User
+from pet_inference.appearance import fit
+import pet_photo as photo
+from test_pets import CAT, DOG, assert_private_pro_required, login, payload, set_plan
+
+
+URL = "/api/pets/photo-jobs"
+
+
+def image(size=(120, 90)):
+    stream = BytesIO()
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("Comment", "private camera location")
+    Image.new("RGB", size, "orange").save(stream, "PNG", pnginfo=metadata)
+    return stream.getvalue()
+
+
+def submit(client, request_id=None, content=None):
+    return client.post(URL, data={"request_id": str(request_id or uuid4())},
+                       files={"file": ("private-pet.png", image() if content is None else content, "image/png")})
+
+
+def status(client, job):
+    return client.get(URL + "/" + job["request_id"])
+
+
+@pytest.fixture
+def queue(db, login, monkeypatch):
+    owner = db.get(User, "A")
+    owner.credits = db.get(User, "B").credits = 20
+    db.commit()
+    redis = Mock()
+    redis.eval.return_value = 3
+    workers = Mock(return_value=[object()])
+    task = SimpleNamespace(get_status=Mock(return_value="queued"), return_value=Mock())
+    fetch = Mock(return_value=task)
+    normal, high = Mock(), Mock()
+    monkeypatch.setattr(photo, "connection", redis)
+    monkeypatch.setattr(photo, "Worker", SimpleNamespace(all=workers))
+    monkeypatch.setattr(photo, "Job", SimpleNamespace(fetch=fetch))
+    monkeypatch.setattr(photo, "_queue", lambda priority: high if priority else normal)
+    return SimpleNamespace(owner=owner, redis=redis, workers=workers, fetch=fetch, task=task,
+                           normal=normal, high=high)
+
+
+def test_development_only(monkeypatch):
+    monkeypatch.delenv("ENV_FILE", raising=False)
+    monkeypatch.setattr(photo.settings, "STRICT_CONFIG_VALIDATION", False)
+    for environment in ("production", "staging", "development"):
+        monkeypatch.setattr(photo.settings, "ENVIRONMENT", environment)
+        assert photo.enabled() is (environment == "development")
+    monkeypatch.setattr(photo.settings, "STRICT_CONFIG_VALIDATION", True)
+    assert not photo.enabled()
+
+
+def test_photo_request_only_declares_a_request_id_and_file():
+    api = FastAPI()
+    api.include_router(photo.router)
+    schema = api.openapi()
+    content = schema["paths"][URL]["post"]["requestBody"]["content"]
+    name = content["multipart/form-data"]["schema"]["$ref"].split("/")[-1]
+    form = schema["components"]["schemas"][name]
+    assert set(form["properties"]) == set(form["required"]) == {"request_id", "file"}
+
+
+def test_drop_source_rights_preserves_legacy_photo_receipts_and_rebuilds_on_downgrade():
+    versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+    original = runpy.run_path(str(versions / "d71c829afb04_pet_photo_jobs.py"))
+    migration = runpy.run_path(str(versions / "ac6e03c29b57_drop_pet_source_rights.py"))
+    rows = [
+        ("free", licenses.LICENSE_CC_BY_NC_4, "original"),
+        ("pro", licenses.LICENSE_COMMERCIAL, "original"),
+        ("source", licenses.LICENSE_SOURCE, "external"),
+    ]
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+        db.exec_driver_sql("CREATE TABLE users (id TEXT PRIMARY KEY)")
+        db.exec_driver_sql("INSERT INTO users VALUES ('owner')")
+        original["upgrade"]()
+        db.exec_driver_sql(
+            "INSERT INTO pet_photo_jobs (id, license, source_rights, request_id, user_id, pro_priority, "
+            "status, credits_charged, credits_refunded, created_at, result) "
+            "VALUES (?, ?, ?, ?, 'owner', false, 'completed', 5, false, CURRENT_TIMESTAMP, ?)",
+            [(*row, str(uuid4()), '{"species":"cat"}') for row in rows],
+        )
+        snapshot = ("SELECT id, user_id, request_id, license, status, credits_charged, result "
+                    "FROM pet_photo_jobs ORDER BY id")
+        before = db.exec_driver_sql(snapshot).all()
+        migration["upgrade"]()
+        assert "source_rights" not in {c["name"] for c in inspect(db).get_columns("pet_photo_jobs")}
+        assert db.exec_driver_sql(snapshot).all() == before
+        migration["downgrade"]()
+        columns = {c["name"]: c for c in inspect(db).get_columns("pet_photo_jobs")}
+        assert not columns["source_rights"]["nullable"]
+        assert db.exec_driver_sql("SELECT id, license, source_rights FROM pet_photo_jobs ORDER BY id").all() == rows
+        assert db.exec_driver_sql(snapshot).all() == before
+    engine.dispose()
+
+
+def test_retry_charges_once_and_queues_only_a_sanitized_thumbnail(client, db, queue):
+    response = submit(client, content=image((1600, 1200)))
+    assert response.status_code == 202 and "no-store" in response.headers["cache-control"]
+    job = response.json()
+    assert job["status"] == "pending" and job["queue_position"] == 3
+    assert job["credits_charged"] == 5 and job["license"]["code"] == licenses.LICENSE_CC_BY_NC_4
+    repeated = submit(client, job["request_id"])
+    assert repeated.json() == job
+    assert queue.owner.credits == 15 and db.query(PetPhotoJob).count() == 1
+    assert db.query(CreditLog).one().amount == -5
+    queue.redis.pipeline.assert_called_once_with(transaction=True)
+    pipe = queue.redis.pipeline.return_value
+    assert [call[0] for call in pipe.method_calls] == ["multi", "set", "execute"]
+    key, blob = pipe.set.call_args.args
+    assert key == photo.INPUT_PREFIX + job["id"] and pipe.set.call_args.kwargs["ex"] == photo.WAIT_SECONDS
+    with Image.open(BytesIO(blob)) as cleaned:
+        assert cleaned.size == (800, 600) and cleaned.format == "PNG" and not cleaned.info
+    queue.normal.enqueue_call.assert_called_once()
+    call = queue.normal.enqueue_call.call_args
+    assert call.kwargs["args"] == (job["id"],) and call.kwargs["pipeline"] is pipe
+    assert call.kwargs["ttl"] == photo.WAIT_SECONDS
+    pipe.execute.assert_called_once()
+    assert "private-pet" not in response.text and "private camera location" not in response.text
+    blocked = submit(client)
+    assert blocked.status_code == 429 and blocked.json()["detail"] == "pet_queue_full"
+    assert queue.owner.credits == 15
+
+
+def test_job_requests_are_private_and_idempotency_is_per_account(client, db, queue, login):
+    job = submit(client).json()
+    login(None)
+    assert status(client, job).status_code == submit(client).status_code == 401
+    login("B")
+    assert status(client, job).status_code == 404
+    queue.fetch.assert_not_called()
+    second = submit(client, job["request_id"]).json()
+    assert second["id"] != job["id"] and status(client, job).json() == second
+    assert db.query(PetPhotoJob).count() == 2 and db.get(User, "B").credits == 15
+
+
+def test_ragdoll_photo_keeps_generated_face_in_history_after_editing(client, queue):
+    job = submit(client).json()
+    result = fit(Image.new("RGB", (120, 90)), {"species": "cat", "preset": "ragdoll", "coat": "#f6f5f2"})
+    assert result["config"]["face"] == "ragdoll"
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = result
+    assert status(client, job).json()["result"] == result
+
+    edited = dict(result["config"], face="classic")
+    saved = client.post("/api/pets", json={**payload(), "photo_job_id": job["id"], "config": edited})
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["config"] == edited
+    assert client.get(URL).json()["items"][0]["result"] == result
+
+
+def test_photo_history_is_private_and_read_only(client, db, queue, login):
+    login(None)
+    assert client.get(URL).status_code == 401
+    login("A")
+    assert client.get(URL).json() == {"items": []}
+    result = {"species": "cat", "config": CAT}
+    for key, owner, state in [("cat", "A", "completed"), ("dog", "B", "completed"),
+                              ("queued", "A", "pending"), ("running", "A", "processing"),
+                              ("failed", "A", "failed"), ("refunded", "A", "completed")]:
+        db.add(PetPhotoJob(id=key, request_id=str(uuid4()), user_id=owner, status=state,
+                           license=licenses.LICENSE_SOURCE, credits_charged=5, pro_priority=False,
+                           credits_refunded=key == "refunded",
+                           result={"species": "dog", "config": DOG} if key == "dog"
+                           else {**result, "worker_metadata": "private"}))
+    db.commit()
+    response = client.get(URL)
+    assert response.status_code == 200 and "private, no-store" == response.headers["cache-control"]
+    [item] = response.json()["items"]
+    assert datetime.fromisoformat(item["created_at"]).tzinfo == timezone.utc
+    assert item == {"id": "cat", "created_at": item["created_at"],
+                    "license": {"code": licenses.LICENSE_SOURCE}, "result": result}
+    login("B")
+    assert [entry["id"] for entry in client.get(URL).json()["items"]] == ["dog"]
+    assert not queue.redis.mock_calls and not queue.high.mock_calls and not queue.normal.mock_calls
+    queue.workers.assert_not_called()
+    queue.fetch.assert_not_called()
+    assert queue.owner.credits == db.get(User, "B").credits == 20
+    assert not db.query(CreditLog).count() and not db.query(Pet).count()
+    assert db.query(PetPhotoJob).count() == 6
+
+
+def test_photo_history_returns_latest_twelve_valid_results_in_stable_order(client, db, login):
+    now = datetime.now(timezone.utc)
+    result = {"species": "cat", "config": CAT}
+    broken = [None, {}, {"species": "fish", "config": CAT}, {"species": "dog", "config": CAT},
+              {"species": "cat", "config": dict(CAT, rawPhoto="private")}]
+    for i, design in enumerate([result] * 14 + broken):
+        db.add(PetPhotoJob(id=f"job{i:02}", request_id=str(uuid4()), user_id="A", status="completed",
+                           created_at=now - timedelta(minutes=1 + i // 2) if i < 14 else now,
+                           license=licenses.LICENSE_CC_BY_NC_4, credits_charged=5, pro_priority=False,
+                           result=design))
+    db.commit()
+    rows = client.get(URL).json()["items"]
+    assert [row["id"] for row in rows] == [
+        "job01", "job00", "job03", "job02", "job05", "job04",
+        "job07", "job06", "job09", "job08", "job11", "job10",
+    ]
+    assert all(row["result"] == result for row in rows)
+
+
+@pytest.mark.parametrize("plan,code", [("free", licenses.LICENSE_CC_BY_NC_4), ("active", licenses.LICENSE_COMMERCIAL)])
+def test_obsolete_multipart_field_cannot_override_photo_license(client, db, queue, plan, code):
+    set_plan(db, queue.owner, plan)
+    response = client.post(URL, data={"request_id": str(uuid4()), "source_rights": "external"},
+                           files={"file": ("pet.png", image(), "image/png")})
+    assert response.status_code == 202
+    assert response.json()["license"]["code"] == db.query(PetPhotoJob).one().license == code
+    assert "source_rights" not in response.json()
+
+
+def test_legacy_job_keeps_its_source_license_on_retry_and_save(client, db, queue):
+    set_plan(db, queue.owner, "active")
+    request_id = str(uuid4())
+    job = PetPhotoJob(user_id=queue.owner.id, request_id=request_id, license=licenses.LICENSE_SOURCE,
+                      status="completed", result={"species": "cat", "config": CAT}, credits_charged=5,
+                      pro_priority=False)
+    db.add(job)
+    db.commit()
+    receipt = submit(client, request_id).json()
+    assert receipt["id"] == job.id and receipt["license"]["code"] == licenses.LICENSE_SOURCE
+    assert receipt == status(client, receipt).json()
+    assert queue.owner.credits == 20 and not db.query(CreditLog).count()
+    queue.workers.assert_not_called()
+    save = {**payload(), "is_public": True, "photo_job_id": job.id}
+    assert client.post("/api/pets", json={**save, "source_rights": "original"}).status_code == 422
+    saved = client.post("/api/pets", json=save).json()
+    assert saved["source_type"] == "image-to-pet" and saved["license"]["code"] == licenses.LICENSE_SOURCE
+    assert saved["license"]["public_license"] == licenses.LICENSE_CC_BY_NC_4
+    assert saved["license"]["commercial_licensee_user_id"] is None
+
+
+def test_validation_and_insufficient_balance_do_not_dispatch(client, db, queue):
+    for invalid in (b"not a photo", image((63, 90))):
+        response = submit(client, content=invalid)
+        assert response.status_code == 422 and response.json()["detail"] == "invalid_image"
+    assert submit(client, request_id="bad").status_code == 422
+    assert submit(client, content=b"x" * (512 * 1024)).status_code == 413
+    queue.owner.credits = 4
+    db.commit()
+    denied = submit(client)
+    assert denied.status_code == 403 and denied.json()["detail"] == "insufficient_credits"
+    queue.workers.assert_not_called()
+    assert queue.owner.credits == 4 and not db.query(CreditLog).count() and not db.query(PetPhotoJob).count()
+
+
+def test_space_hold_protects_the_last_reserved_credit(client, db, queue):
+    queue.owner.credits = 5
+    db.add(SpaceCreditAuthorization(id="auth", user_id="A", world_id="w", entity_id="e",
+                                    request_digest=bytes(32), max_credits=1, enabled=True))
+    db.flush()
+    hold = SpaceCreditReservation(id="hold", authorization_id="auth", user_id="A", state="reserved")
+    db.add(hold)
+    db.commit()
+    assert submit(client).json()["detail"] == "insufficient_credits"
+    assert queue.owner.credits == 5 and not db.query(CreditLog).count()
+    hold.state = "released"
+    db.commit()
+    assert submit(client).status_code == 202 and queue.owner.credits == 0
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_missing_worker_or_unreachable_queue_never_charges(client, db, queue, disconnected):
+    queue.workers.return_value = []
+    if disconnected:
+        queue.workers.side_effect = RedisError()
+    response = submit(client)
+    assert response.status_code == 503 and response.json()["detail"] == "worker_unavailable"
+    queue.redis.pipeline.assert_not_called()
+    assert queue.owner.credits == 20 and not db.query(CreditLog).count() and not db.query(PetPhotoJob).count()
+
+
+@pytest.mark.parametrize("failure", ["enqueue", "failed", "canceled", "stopped", "invalid", "not_a_single_pet"])
+def test_failures_refund_once_and_cannot_authorize_saves(client, db, queue, failure):
+    if failure == "enqueue":
+        queue.redis.pipeline.return_value.execute.side_effect = RedisError()
+    job = submit(client).json()
+    if failure == "invalid":
+        queue.task.return_value.return_value = {"species": "cat", "config": dict(CAT, rawPhoto="private")}
+    elif failure == "not_a_single_pet":
+        queue.task.return_value.return_value = {"error": failure}
+    queue.task.get_status.return_value = failure if failure in ("failed", "canceled", "stopped") else "finished"
+    failed = status(client, job).json()
+    assert failed["status"] == "failed" and failed["credits_refunded"] and failed["result"] is None
+    assert failed["error"] == ("not_a_single_pet" if failure == "not_a_single_pet" else "generation_failed")
+    assert status(client, job).json() == submit(client, job["request_id"]).json() == failed
+    assert queue.owner.credits == 20
+    assert sorted((entry.action, entry.amount) for entry in db.query(CreditLog)) == [("generation", -5), ("refund", 5)]
+    queue.redis.delete.assert_called_once_with(photo.INPUT_PREFIX + job["id"])
+    save = client.post("/api/pets", json={**payload(), "photo_job_id": job["id"]})
+    assert save.status_code == 422 and save.json()["detail"] == "invalid_photo_job"
+
+
+def test_missing_job_grace_and_queue_timeout(client, db, queue):
+    job = submit(client).json()
+    queue.fetch.side_effect = NoSuchJobError()
+    assert status(client, job).json()["status"] == "pending"
+    queue.fetch.side_effect = queue.redis.eval.side_effect = RedisError()
+    assert status(client, job).json()["queue_position"] is None
+    stored = db.get(PetPhotoJob, job["id"])
+    stored.created_at -= timedelta(hours=1)
+    db.commit()
+    assert status(client, job).json()["credits_refunded"]
+    assert queue.owner.credits == 20
+
+
+def test_pro_promotion_updates_priority_without_rebilling_or_upgrading_rights(client, db, queue, monkeypatch):
+    job = submit(client).json()
+    set_plan(db, queue.owner, "active")
+    promote = Mock(return_value=1)
+    monkeypatch.setattr(photo, "promote_job", promote)
+    for _ in range(2):
+        assert status(client, job).json()["license"]["code"] == licenses.LICENSE_CC_BY_NC_4
+    promote.assert_called_once_with(queue.redis, job["id"], photo._rq_id(job["id"]), photo.QUEUE)
+    assert db.get(PetPhotoJob, job["id"]).pro_priority
+    assert queue.owner.credits == 15 and db.query(CreditLog).count() == 1
+    queue.normal.enqueue_call.assert_called_once()
+    queue.high.enqueue_call.assert_not_called()
+    assert submit(client).status_code == 202
+    queue.high.enqueue_call.assert_called_once()
+    assert submit(client).status_code == 429 and queue.owner.credits == 10
+
+
+def test_upgrade_unlocks_private_saving_without_changing_a_free_photo_license(client, db, queue):
+    job = submit(client).json()
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = {"species": "cat", "config": CAT}
+    assert status(client, job).json()["status"] == "completed"
+    save = {**payload(), "is_public": False, "photo_job_id": job["id"]}
+    assert_private_pro_required(client.post("/api/pets", json=save))
+    set_plan(db, queue.owner, "active")
+    saved = client.post("/api/pets", json=save)
+    assert saved.status_code == 201 and not saved.json()["is_public"]
+    grant = saved.json()["license"]
+    assert grant["code"] == licenses.LICENSE_CC_BY_NC_4 and grant["public_license"] is None
+    assert queue.owner.credits == 15 and db.query(CreditLog).count() == db.query(Pet).count() == 1
+
+
+def test_completed_job_binds_species_owner_and_license_even_after_plan_expiry(client, db, login, queue):
+    set_plan(db, queue.owner, "active")
+    job = submit(client).json()
+    assert job["license"]["code"] == licenses.LICENSE_COMMERCIAL
+    save = {**payload(), "is_public": False, "photo_job_id": job["id"]}
+    queue.task.get_status.return_value = "started"
+    assert status(client, job).json()["status"] == "processing"
+    assert client.post("/api/pets", json=save).status_code == 422
+    queue.task.get_status.return_value = "finished"
+    result = {"species": "cat", "config": CAT}
+    queue.task.return_value.return_value = {**result, "extra": "private worker output"}
+    response = status(client, job)
+    assert "no-store" in response.headers["cache-control"]
+    assert response.json()["status"] == "completed" and response.json()["result"] == result
+    assert submit(client, job["request_id"]).json() == response.json()
+    assert not db.query(Pet).count() and queue.owner.credits == 15
+    login("B")
+    assert status(client, job).status_code == 404
+    assert client.post("/api/pets", json={**save, "is_public": True}).status_code == 422
+    login("A")
+    assert client.post("/api/pets", json={**save, **payload(species="dog")}).status_code == 422
+    set_plan(db, queue.owner, "expired")
+    assert_private_pro_required(client.post("/api/pets", json=save))
+    assert not db.query(Pet).count()
+    assert status(client, job).json()["license"] == job["license"]
+    saved = client.post("/api/pets", json={**save, "is_public": True, "config": dict(CAT, cheeks="full")})
+    assert saved.status_code == 201 and saved.json()["is_public"] and saved.json()["source_type"] == "image-to-pet"
+    grant = saved.json()["license"]
+    assert grant["code"] == licenses.LICENSE_COMMERCIAL and grant["public_license"] == licenses.LICENSE_CC_BY_NC_4
+    assert grant["commercial_licensee_user_id"] == "A"
+    assert job["id"] not in saved.text and queue.owner.credits == 15 and db.query(CreditLog).count() == 1

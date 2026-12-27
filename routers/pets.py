@@ -1,4 +1,4 @@
-"""Cloud saves are explicit. Rendering, photo processing and export stay on the client."""
+"""Account-owned pet designs, publication, and licensed re-edits."""
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -7,11 +7,12 @@ from typing import Annotated, Literal
 import unicodedata
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 import auth
+import licenses
 from config import settings
 from database import get_db
 from models import Pet, PetLike, User
@@ -37,7 +38,7 @@ def validate_config(species: Species, config: dict):
     fields = {*schema["options"], *schema["colors"], "bodyScale", "legScale"}
     # Earlier v1 cats omit some or all face controls. Preserve their payloads
     # exactly and validate every supplied field, including explicit nulls.
-    required = fields - {"head", "cheeks", "nose"} if species == "cat" else fields
+    required = fields - {"face", "head", "cheeks", "nose"} if species == "cat" else fields
     allowed = fields | {"marks", "markingMap"} if species == "dog" else fields
     if not required <= config.keys() <= allowed:
         raise invalid
@@ -94,13 +95,17 @@ class NewPet(PetInput):
     species: Species
     schema_version: Literal[1]
     config: dict
+    is_public: bool = True
+    parent_id: Annotated[str, StringConstraints(min_length=1, max_length=16)] | None = None
+    photo_job_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
 
 
 class PetChanges(PetInput):
     revision: Revision
-    name: Name | None = None
+    name: Name | None = Field(default=None, validation_alias=AliasChoices("name", "title"))
     config: dict | None = None
     schema_version: Literal[1] | None = None
+    is_public: bool | None = None
 
 
 class PrimaryChoice(PetInput):
@@ -134,14 +139,20 @@ def owned(db, user_id, pet_id, revision):
     return pet
 
 
-def describe(pet, user, viewer_id, likes, liked):
+def utc_timestamp(value):
+    # SQLite can return stored UTC timestamps without their timezone.
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+def describe(pet, user, viewer_id, likes, liked, parent_id):
     return {
         "id": pet.id, "name": pet.name, "species": pet.species, "config": pet.config,
         "schema_version": pet.schema_version, "revision": pet.revision,
         "is_public": pet.is_public, "is_mine": pet.user_id == viewer_id,
-        "is_primary": pet.user_id == viewer_id and pet.is_primary,
+        "is_primary": pet.user_id == viewer_id and pet.is_public and pet.is_primary,
+        "source_type": pet.source_type, "parent_id": parent_id, "license": licenses.license_payload(pet),
         "creator": user.public_username, "likes": likes, "liked": bool(liked),
-        "updated_at": pet.updated_at, "published_at": pet.published_at,
+        "updated_at": utc_timestamp(pet.updated_at), "published_at": utc_timestamp(pet.published_at),
     }
 
 
@@ -152,7 +163,15 @@ like_count = select(func.count(PetLike.user_id)).where(PetLike.pet_id == Pet.id)
 
 def cards(db, viewer_id):
     liked = select(PetLike.pet_id).where(PetLike.pet_id == Pet.id, PetLike.user_id == viewer_id).exists()
-    return db.query(Pet, User, like_count, liked).join(User, User.id == Pet.user_id).filter(
+    # Retain a derivative's snapshot if the source disappears, but never
+    # expose the ID of another user's private, frozen or deleted source.
+    source = aliased(Pet)
+    creator = aliased(User)
+    parent_id = select(source.id).join(creator, creator.id == source.user_id).where(
+        source.id == Pet.parent_id, creator.deletion_frozen_at.is_(None),
+        or_(source.is_public.is_(True), source.user_id == viewer_id),
+    ).correlate(Pet).scalar_subquery()
+    return db.query(Pet, User, like_count, liked, parent_id).join(User, User.id == Pet.user_id).filter(
         User.deletion_frozen_at.is_(None)
     )
 
@@ -178,6 +197,8 @@ def list_pets(
         query = query.filter(Pet.is_public.is_(True))
         if scope == "liked":
             query = query.filter(Pet.id.in_(select(PetLike.pet_id).where(PetLike.user_id == uid)))
+        elif uid:
+            query = query.filter(Pet.user_id != uid)
     if species:
         query = query.filter(Pet.species == species)
     if term := q.strip():
@@ -189,7 +210,7 @@ def list_pets(
     date = Pet.updated_at if scope == "mine" else Pet.published_at
     page = min(page, max(1, (total + page_size - 1) // page_size))
     rows = query.order_by(date.desc(), Pet.id.desc()).offset((page - 1) * page_size).limit(page_size)
-    return {"items": [describe(p, u, uid, count, liked) for p, u, count, liked in rows],
+    return {"items": [describe(p, u, uid, count, liked, parent) for p, u, count, liked, parent in rows],
             "total": total, "page": page, "page_size": page_size,
             "primary": primary_summary(db, uid) if scope == "mine" else None,
             "usage": usage(db, uid) if scope == "mine" else None}
@@ -197,18 +218,18 @@ def list_pets(
 
 def primary_summary(db, uid):
     # Independent of species filters and pagination in My Pets.
-    row = db.query(Pet.id, Pet.name).filter_by(user_id=uid, is_primary=True).first()
+    row = db.query(Pet.id, Pet.name).filter_by(user_id=uid, is_primary=True, is_public=True).first()
     return {"id": row.id, "name": row.name} if row else None
 
 
 @router.get("/primary")
 def get_primary(db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
     pet = db.query(Pet).join(User, User.id == Pet.user_id).filter(
-        Pet.user_id == user.id, Pet.is_primary.is_(True), User.deletion_frozen_at.is_(None)
+        Pet.user_id == user.id, Pet.is_primary.is_(True), Pet.is_public.is_(True), User.deletion_frozen_at.is_(None)
     ).one_or_none()
     return {"owner_id": user.id, "pet": None if not pet else {
         "id": pet.id, "name": pet.name, "species": pet.species, "schema_version": pet.schema_version,
-        "config": pet.config, "revision": pet.revision,
+        "config": pet.config, "revision": pet.revision, "is_public": pet.is_public,
     }}
 
 
@@ -217,6 +238,8 @@ def set_primary(pet_id: str, data: PrimaryChoice, db: Session = Depends(get_db),
                 user: User = Depends(auth.get_current_user)):
     owner = lock_owner(db, user.id)
     pet = owned(db, owner.id, pet_id, data.revision)
+    if data.primary and not pet.is_public:
+        raise HTTPException(403, "private_pet")
     # Clear the old selection first within the same transaction. A delayed
     # deselect for a different pet cannot clear the owner's current choice.
     if data.primary and not pet.is_primary:
@@ -234,40 +257,91 @@ def get_pet(pet_id: str, db: Session = Depends(get_db), viewer: User | None = De
     row = cards(db, uid).filter(Pet.id == pet_id, or_(Pet.is_public.is_(True), Pet.user_id == uid)).first()
     if not row:
         raise HTTPException(404, "pet_unavailable")
-    pet, user, count, liked = row
-    return describe(pet, user, uid, count, liked)
+    pet, user, count, liked, parent = row
+    return describe(pet, user, uid, count, liked, parent)
+
+
+def require_save_access(owner: User, is_public: bool):
+    # Check the refreshed owner under lock. Expiry never publishes an existing pet.
+    if not is_public and not owner.is_pro_active:
+        raise HTTPException(403, "pet_private_pro_required")
+
+
+def creation_license(db, owner, data):
+    if data.photo_job_id is not None:
+        from pet_photo import photo_license_for_save
+        return photo_license_for_save(db, owner, data.photo_job_id, data.species)
+    if data.parent_id is not None:
+        # Taking the same lock as PATCH serializes a remix with withdrawal.
+        parent = db.query(Pet).join(User, User.id == Pet.user_id).filter(
+            Pet.id == data.parent_id, User.deletion_frozen_at.is_(None),
+            or_(Pet.is_public.is_(True), Pet.user_id == owner.id),
+        ).with_for_update(of=Pet).populate_existing().first()
+        if not parent:
+            raise HTTPException(404, "pet_unavailable")
+        if parent.user_id != owner.id and parent.public_license != licenses.LICENSE_CC_BY_NC_4:
+            raise HTTPException(403, "pet_remix_forbidden")
+        if parent.species != data.species:
+            raise HTTPException(422, "invalid_pet")
+        return licenses.source_license(owner, parent)
+    return licenses.LICENSE_ORIGINAL
 
 
 @router.post("", status_code=201)
 def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    if data.photo_job_id is not None and data.parent_id is not None:
+        raise HTTPException(422, "invalid_pet")
     validate_config(data.species, data.config)
     owner = lock_owner(db, user.id)
+    require_save_access(owner, data.is_public)
     if usage(db, owner.id)["total"] >= settings.PET_LIMIT:
         raise HTTPException(409, "pet_limit")
-    pet = Pet(user_id=owner.id, name=data.name, species=data.species, config=data.config)
+    code = creation_license(db, owner, data)
+    now = datetime.now(timezone.utc)
+    # Older clients saved publicly without asking about reuse. Only an
+    # explicit publication records the separate public license.
+    publish = data.is_public and "is_public" in data.model_fields_set
+    pet = Pet(
+        user_id=owner.id, name=data.name, species=data.species, config=data.config,
+        is_public=data.is_public, published_at=now if data.is_public else None,
+        source_type="image-to-pet" if data.photo_job_id else "human-edited",
+        parent_id=data.parent_id, photo_job_id=data.photo_job_id,
+        license=code, public_license=licenses.public_license_for(code, publish, consent=publish),
+        license_version=licenses.LICENSE_VERSION, license_granted_at=now,
+    )
     db.add(pet)
     db.flush()
-    result = describe(pet, owner, owner.id, 0, False)
+    result = describe(pet, owner, owner.id, 0, False, data.parent_id)
     db.commit()
     return result
 
 
 @router.patch("/{pet_id}")
 def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
-    if (data.config is None) != (data.schema_version is None) or (data.config is None and data.name is None):
+    if ((data.config is None) != (data.schema_version is None)
+            or (data.config is None and data.name is None and data.is_public is None)
+            or ("is_public" in data.model_fields_set and data.is_public is None)):
         raise HTTPException(422, "invalid_pet")
     owner = lock_owner(db, user.id)
     pet = owned(db, owner.id, pet_id, data.revision)
+    require_save_access(owner, pet.is_public if data.is_public is None else data.is_public)
     if data.config is not None:
         validate_config(pet.species, data.config)
         pet.config = data.config
     if data.name is not None:
         pet.name = data.name
-    # Saving edits never moves a design to the front of the discovery feed.
     pet.updated_at = datetime.now(timezone.utc)
+    if data.is_public is not None:
+        pet.is_public = data.is_public
+        pet.public_license = licenses.public_license_for(pet.license, pet.is_public, consent=pet.is_public)
+        if not pet.is_public:
+            pet.is_primary = False
+        elif pet.published_at is None:
+            # Re-publishing cannot move a design to the front of discovery.
+            pet.published_at = pet.updated_at
     pet.revision += 1
-    count = db.query(PetLike).filter_by(pet_id=pet.id).count()
-    result = describe(pet, owner, owner.id, count, False)
+    db.flush()
+    result = get_pet(pet.id, db, owner)
     db.commit()
     return result
 
