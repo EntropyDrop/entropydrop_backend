@@ -6,7 +6,7 @@ The account API owns visibility, editing permissions, likes and quotas. The web 
 
 - `pets` stores the editable design, owner, revision, visibility, provenance and license snapshot. The design accepts only the versioned fields below. Photos, image URLs, binary meshes and HTML have no place in the design payload. Previews render locally.
 - **My Pets** includes the owner's private and public designs. **Discover** shows all public pets, including the signed-in viewer's own designs. Only confirmed display names appear. Frozen accounts are omitted. Only the owner may open private designs.
-- Every save resulting in a private design requires active Pro membership, including manual and photo designs, copies, remixes, visibility switches, renames and edits. The API checks the current plan under the owner lock. Returning 403 `pet_private_pro_required` preserves the design, revision and primary selection. Expiration leaves private records hidden. Owners may still view, delete or explicitly publish them. This does not change the original license or restrict generation itself.
+- Every save resulting in a private design requires active Pro membership, including manual and photo designs, copies, remixes, visibility switches, renames and edits. The API checks the current plan under the owner lock. Returning 403 `pet_private_pro_required` preserves the design, revision and primary selection. Expiration leaves private records hidden. Owners may still view, delete or explicitly publish them. The original license stays in effect. Free accounts can generate pets with the public save preference.
 - `PET_LIMIT=30` covers cats and dogs, public and private, together. Copies count as new pets. Creation locks the user row before counting, even for the first pet. The slot limit does not block updates or deletions. Private updates still require Pro. Deleting a pet frees one slot and removes its likes.
 - `pet_likes` has one primary key per pet and viewer. Likes do not consume save slots.
 
@@ -30,6 +30,8 @@ Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations 
 | PATCH /api/pets/{id} | Send `revision` and one or more of `name` (alias `title`), `is_public`, or `config` together with `schema_version`. A private draft has no `published_at` until its first publication. Later edits and republishing preserve that date. |
 | DELETE /api/pets/{id}?revision=N | Permanently removes the pet and likes. Returns 204. |
 | PUT /api/pets/{id}/like | Send a boolean liked state. Repeated requests are idempotent. Only another user's public pet can be liked. |
+
+For a creator's public page, use `GET /api/pets?owner_id={userId}` with the case-sensitive site ID provided in each pet's `creator_id`. The default `discover` scope accepts this filter. It limits results and counts to that creator's public pets, even when the creator is signed in. The response includes `owner` with `id` and the confirmed `username` (or null), including on empty pages. A missing or frozen account returns 404 `pet_unavailable`. Combining the filter with `mine` or `liked` returns 422.
 
 On 409, inspect detail. For `pet_changed`, reopen the latest revision or save a new copy with its source ID. For `pet_limit`, delete an existing pet before creating another. The client must not retry stale updates by silently taking the latest revision.
 
@@ -68,8 +70,9 @@ Run `python -m pytest tests/test_pets.py` for the API checks. Set `PET_FRONTEND_
 
 ## From Photo in development
 
-Upgrade the development account database through `ac6e03c29b57` (removes the source
-declaration and preserves existing license snapshots). Use the Vite development
+Upgrade the development account database through `7b45e6765391`. This adds a nullable
+save preference to photo receipts. Existing rows keep their license snapshots
+and have no recorded preference. A downgrade drops that preference. Use the Vite development
 server and a development account API. The generation endpoints are disabled outside
 `ENVIRONMENT=development` and when production validation is enabled. No production
 worker, cloud bucket, or world database is involved.
@@ -93,12 +96,24 @@ worker, cloud bucket, or world database is involved.
    only if no other client needs it.
 
 The signed-in workshop submits a multipart POST to `/api/pets/photo-jobs` with a
-client-generated UUID `request_id` and `file`. The whole HTTP body
-must fit in 512 KiB. The browser accepts JPEG, PNG and WebP up to 20 MiB and sends
-a JPEG at most 800 pixels on its longest side. The API re-decodes it, discards
-metadata and places a temporary thumbnail in the dedicated Redis instance.
+client-generated UUID `request_id`, `file` and an optional boolean `is_public`. The whole HTTP body
+must fit in 512 KiB. As in skin generation, the browser fits a JPEG, PNG or WebP
+on a white 768 × 768 canvas, preserving the aspect ratio and centering the photo.
+It sends a JPEG of at most 480 KiB. The API accepts only single-frame JPEG, PNG
+or WebP images of exactly 768 × 768 pixels. Invalid images return 422
+`invalid_image` before any charge or queue operation. The API strips metadata
+and places a temporary PNG in the dedicated Redis instance.
 The RQ payload contains a receipt ID. The worker consumes the thumbnail with GETDEL.
 Unclaimed thumbnails expire in 15 minutes. No image is saved to PostgreSQL or S3.
+
+The `is_public` field sets the initial choice for a later save. A new request with
+`false` requires active Pro membership. The API returns 403 `pet_private_pro_required`
+before charging or queuing an ineligible request. The submission response, status
+and history return the original choice, or `null` if omitted. Retrying a UUID keeps
+the first choice even if the owner changes plans. Photos, results and receipts
+remain visible only to their owner. Generation never publishes a pet. The owner
+can change the choice when saving, subject to the usual membership and publication
+checks on `POST /api/pets`.
 
 The server records the license on submission, `cc-by-nc-4.0` for Free and
 `entropydrop-commercial-1.0` for Pro. Later plan changes and retries keep that license.
@@ -112,13 +127,21 @@ available credits after Space holds. Failed jobs are refunded exactly once.
 A development lifespan task reconciles unfinished receipts even after the tab closes.
 Saving is a separate action and uses the returned receipt `id` as `photo_job_id`.
 
+Authenticated `GET /api/pets/photo-jobs/queue-status` returns an uncached snapshot of the pet queue.
+`queued_count` counts jobs waiting ahead of a new submission (only priority jobs for active Pro,
+both queues for everyone else). It excludes running jobs. `estimated_minutes` estimates time
+through completion, rounded up from average worker time per finished job (including failures)
+times the number ahead plus the new job, divided by the number of live workers.
+It is `null` when no jobs are waiting or timing data is unavailable. An unavailable queue
+or missing worker returns 503.
+
 GET `/api/pets/photo-jobs` returns the signed-in account's 12 most recent completed
 designs in `items`, sorted by `created_at` and then `id`, both descending. Each entry
-contains the receipt `id`, UTC `created_at`, `license.code`, `result.species` and
+contains the receipt `id`, UTC `created_at`, `is_public`, `license.code`, `result.species` and
 `result.config`. The private, uncached history skips refunded or invalid results.
 Opening a previous result neither contacts the generation queue nor costs credits.
 
 For an opt-in live test set `PET_TEST_CAT` and `PET_TEST_DOG` to absolute paths to
 approved development photos, then run `python scripts/check_pet_photo.py`. This uses
-the real worker with temporary Free and Pro accounts and an isolated SQLite database. It checks public consent on Free, private saving on Pro and a failed generation refund.
+the real worker with temporary Free and Pro accounts and an isolated SQLite database. It checks public saving without a separate license checkbox on Free, private saving on Pro and a failed generation refund.
 For offline checks run `python -m pytest tests/test_pet_photo.py pet_inference/test_inference.py`.

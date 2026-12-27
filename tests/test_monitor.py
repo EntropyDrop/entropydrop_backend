@@ -43,7 +43,8 @@ def test_monitor_stats_includes_seven_day_active_users(client, db):
     queue.failed_job_registry.count = 0
     queue.scheduled_job_registry.count = 0
 
-    with patch("routers.monitor.Queue", return_value=queue), \
+    with patch("pet_photo.enabled", return_value=False), \
+         patch("routers.monitor.Queue", return_value=queue), \
          patch("routers.monitor.Worker.all", return_value=[]):
         response = client.get("/skin/api/monitor/stats")
 

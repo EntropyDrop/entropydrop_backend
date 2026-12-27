@@ -134,9 +134,16 @@ Character selections resolve to an owned, public, active asset. Forum covers and
 inline images must use the configured public HTTPS CDN or bucket and the
 `forum/temp/` or `forum/active/` prefix.
 
+## Generation monitoring
+
+Admins open `/monitor` to see queue and worker counts and generation volumes by UTC day and hour.
+When photo generation is enabled, `GET /api/monitor/stats` includes the dedicated pet queues and a separate `gen_pet` count alongside the existing skin counts. If pet Redis is unreachable, `pet_queue_available` is false and the live counts cover only skins. Database history remains available.
+
+`GET /api/monitor/unfinished` lists queued, running and failed tasks together. Use `kind=skin` or `kind=pet` to filter before pagination. The response includes both counts. Pet receipts are read-only and expose masked account details, status, timing, error and credit information. Photos and designs stay private. Individual and bulk generation cleanup only affects skins.
+
 ## Model credit pricing
 
-In `/skin/monitor`, every model has **Free** and **Pro** prices plus independent
+In `/monitor`, every model has **Free** and **Pro** prices plus independent
 **Pro only** and **Maintenance** switches. When Pro only is enabled, generation
 shows only the Pro option, regardless of the Free price. Otherwise it shows one
 entry when prices match and two entries with the same model name when they differ.

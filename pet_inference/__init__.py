@@ -13,14 +13,17 @@ from .appearance import PROMPT, fit
 __all__ = ["infer_pet"]
 
 
-def _thumbnail(data: bytes) -> Image.Image:
+def _thumbnail(data: bytes, *, required_size: tuple[int, int] | None = None) -> Image.Image:
     if not isinstance(data, bytes) or not 0 < len(data) <= 20 * 1024 * 1024:
         raise ValueError("invalid_image")
     try:
         with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
+            if required_size is not None and image.size != required_size:
+                raise ValueError("invalid_image")
             if image.width * image.height > 25_000_000 or getattr(image, "n_frames", 1) != 1:
                 raise ValueError("invalid_image")
-            image.thumbnail((800, 800))
+            if required_size is None:
+                image.thumbnail((800, 800))
             ImageOps.exif_transpose(image, in_place=True)
             # Do not reveal RGB values hidden by transparent pixels.
             if image.has_transparency_data:

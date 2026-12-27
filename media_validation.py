@@ -1,4 +1,4 @@
-"""Shared image contracts for generated skins, collections and forum images."""
+"""Shared image contracts for generation, skins, collections and forum images."""
 from io import BytesIO
 import re
 from urllib.parse import urlsplit
@@ -10,17 +10,18 @@ from config import settings
 from s3_utils import get_cdn_url
 
 IMAGE_TYPES = {"PNG": ("image/png", "png"), "JPEG": ("image/jpeg", "jpg"), "WEBP": ("image/webp", "webp")}
+GENERATION_IMAGE_SIZE = (768, 768)
 FORUM_KEY = re.compile(r"forum/(?:temp|active)/[a-zA-Z0-9]+\.(?:png|jpe?g|webp|gif)")
 
 
 def validate_image(data: bytes, *, skin: bool) -> tuple[str, str]:
     """Check headers and decode every pixel before publishing the original bytes."""
     formats = ("PNG",) if skin else tuple(IMAGE_TYPES)
-    size = 64 if skin else 768
+    size = (64, 64) if skin else GENERATION_IMAGE_SIZE
     try:
         with Image.open(BytesIO(data), formats=formats) as image:
-            if image.size != (size, size):
-                detail = "Invalid dimensions (Must be 64x64)" if skin else "File size must be 768x768"
+            if image.size != size:
+                detail = "Invalid dimensions (Must be 64x64)" if skin else f"File size must be {size[0]}x{size[1]}"
                 raise HTTPException(400, detail)
             detected = image.format
             image.verify()

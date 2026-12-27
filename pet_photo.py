@@ -3,6 +3,8 @@ import asyncio
 from datetime import datetime, timezone
 from io import BytesIO
 import logging
+import math
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -21,11 +23,12 @@ from database import get_db, SessionLocal
 from generation_priority import promote_job
 from ids import generate_base58_id
 from licenses import generated_license
+from media_validation import GENERATION_IMAGE_SIZE
 from models import CreditLog, PetPhotoJob, User
 from pet_inference import _thumbnail
 from pet_photo_worker import HIGH_QUEUE, INPUT_PREFIX, QUEUE
 from routers.generate import QUEUE_POSITION_SCRIPT
-from routers.pets import lock_owner, private_response, utc_timestamp, validate_config
+from routers.pets import lock_owner, private_response, require_save_access, utc_timestamp, validate_config
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/pets/photo-jobs", tags=["pets"], dependencies=[Depends(private_response)])
@@ -174,17 +177,16 @@ def _describe(job):
     return {"id": job.id, "request_id": job.request_id, "status": job.status,
             "queue_position": ahead, "credits_charged": job.credits_charged,
             "credits_refunded": job.credits_refunded, "license": {"code": job.license},
-            "result": job.result, "error": job.error}
+            "is_public": job.is_public, "result": job.result, "error": job.error}
 
 
 @router.post("", status_code=202)
 def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
-                     db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+                     db: Session = Depends(get_db), user: User = Depends(auth.get_current_user),
+                     is_public: Annotated[bool | None, Form(description="Preferred visibility when saving the pet")] = None):
     # Validate/decode before taking the balance lock. Never enqueue original metadata.
     try:
-        photo = _thumbnail(file.file.read(512 * 1024))
-        if min(photo.size) < 64:
-            raise ValueError
+        photo = _thumbnail(file.file.read(512 * 1024), required_size=GENERATION_IMAGE_SIZE)
         buffer = BytesIO()
         photo.save(buffer, format="PNG")
     except ValueError:
@@ -194,6 +196,8 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
     prior = db.query(PetPhotoJob).filter_by(user_id=owner.id, request_id=str(request_id)).first()
     if prior:
         return _describe(prior)
+    if is_public is not None:
+        require_save_access(owner, is_public)
     active = db.query(PetPhotoJob).filter(PetPhotoJob.status.in_(ACTIVE))
     if active.filter_by(user_id=owner.id).count() >= (2 if owner.is_pro_active else 1):
         raise HTTPException(429, "pet_queue_full")
@@ -207,7 +211,8 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
 
     job_id = generate_base58_id()
     job = PetPhotoJob(id=job_id, user_id=owner.id, request_id=str(request_id), status="pending",
-                      credits_charged=COST, pro_priority=owner.is_pro_active, license=generated_license(owner))
+                      credits_charged=COST, pro_priority=owner.is_pro_active, license=generated_license(owner),
+                      is_public=is_public)
     owner.credits -= COST
     db.add(job)
     db.add(CreditLog(user_id=owner.id, amount=-COST, action="generation",
@@ -227,7 +232,8 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
 @router.get("")
 def recent_photo_jobs(db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
     # Read completed snapshots only. A history visit never contacts RQ or changes a receipt.
-    jobs = db.query(PetPhotoJob.id, PetPhotoJob.created_at, PetPhotoJob.license, PetPhotoJob.result).filter(
+    jobs = db.query(PetPhotoJob.id, PetPhotoJob.created_at, PetPhotoJob.license,
+                    PetPhotoJob.is_public, PetPhotoJob.result).filter(
         PetPhotoJob.user_id == user.id, PetPhotoJob.status == "completed",
         PetPhotoJob.credits_refunded.is_(False), PetPhotoJob.result.is_not(None),
     ).order_by(PetPhotoJob.created_at.desc(), PetPhotoJob.id.desc())
@@ -237,10 +243,59 @@ def recent_photo_jobs(db: Session = Depends(get_db), user: User = Depends(auth.g
         if design is None:
             continue
         items.append({"id": job.id, "created_at": utc_timestamp(job.created_at).astimezone(timezone.utc),
-                      "license": {"code": job.license}, "result": design})
+                      "license": {"code": job.license}, "is_public": job.is_public, "result": design})
         if len(items) == HISTORY_LIMIT:
             break
     return {"items": items}
+
+
+def _estimated_minutes(workers: list[str], online: int, ahead: int) -> int | None:
+    # Use the same counters as RQ's Worker.refresh(), without loading individual jobs.
+    try:
+        pipe = connection.pipeline(transaction=False)
+        for key in workers:
+            pipe.hmget(key, "total_working_time", "successful_job_count", "failed_job_count")
+        samples = pipe.execute()
+    except RedisError:
+        return None
+    seconds = 0.0
+    jobs = 0
+    for elapsed, succeeded, failed in samples:
+        try:
+            duration = float(elapsed or 0)
+            completed = int(succeeded or 0) + int(failed or 0)
+        except (TypeError, ValueError):
+            continue
+        if duration > 0 and math.isfinite(duration) and completed > 0:
+            seconds += duration
+            jobs += completed
+    if not jobs:
+        return None
+    minutes = (seconds / jobs) * (ahead + 1) / (online * 60)
+    return math.ceil(minutes) if math.isfinite(minutes) else None
+
+
+@router.get("/queue-status")
+def photo_queue_status(user: User = Depends(auth.get_current_user)) -> dict[str, int | None]:
+    priority = user.is_pro_active
+    try:
+        # Worker.all() can prune stale registry entries. Keep this check read-only.
+        workers = Worker.all_keys(queue=_queue(priority))
+        if workers:
+            # Take one snapshot so a concurrent priority promotion can't count a job twice.
+            pipe = connection.pipeline(transaction=True)
+            pipe.exists(*workers)
+            pipe.llen(_queue(True).key)
+            if not priority:
+                pipe.llen(_queue(False).key)
+            online, *lengths = pipe.execute()
+            if online:
+                ahead = sum(lengths)
+                estimate = _estimated_minutes(workers, online, ahead) if ahead else None
+                return {"queued_count": ahead, "estimated_minutes": estimate}
+    except RedisError:
+        pass
+    raise HTTPException(503, "worker_unavailable", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/{request_id}")

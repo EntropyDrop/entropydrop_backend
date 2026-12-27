@@ -151,7 +151,7 @@ def describe(pet, user, viewer_id, likes, liked, parent_id):
         "is_public": pet.is_public, "is_mine": pet.user_id == viewer_id,
         "is_primary": pet.user_id == viewer_id and pet.is_public and pet.is_primary,
         "source_type": pet.source_type, "parent_id": parent_id, "license": licenses.license_payload(pet),
-        "creator": user.public_username, "likes": likes, "liked": bool(liked),
+        "creator_id": user.id, "creator": user.public_username, "likes": likes, "liked": bool(liked),
         "updated_at": utc_timestamp(pet.updated_at), "published_at": utc_timestamp(pet.published_at),
     }
 
@@ -179,6 +179,7 @@ def cards(db, viewer_id):
 @router.get("")
 def list_pets(
     scope: Literal["discover", "mine", "liked"] = "discover",
+    owner_id: str | None = Query(None, min_length=1, max_length=16, pattern=r"^[A-Za-z0-9_-]+$"),
     species: Species | None = None,
     order: Literal["recent", "popular"] = "recent",
     q: str = Query("", max_length=64),
@@ -188,13 +189,22 @@ def list_pets(
     viewer: User | None = Depends(auth.get_current_user_optional),
 ):
     uid = viewer.id if viewer else None
+    if owner_id is not None and scope != "discover":
+        raise HTTPException(422, "invalid_pet_scope")
     if scope != "discover" and not uid:
         raise HTTPException(401, "login_required")
     query = cards(db, uid)
+    owner = None
     if scope == "mine":
         query = query.filter(Pet.user_id == uid)
     else:
         query = query.filter(Pet.is_public.is_(True))
+        if owner_id is not None:
+            # The heading must also identify a public profile with zero matching pets.
+            owner = db.query(User).filter(User.id == owner_id, User.deletion_frozen_at.is_(None)).first()
+            if owner is None:
+                raise HTTPException(404, "pet_unavailable")
+            query = query.filter(Pet.user_id == owner_id)
         if scope == "liked":
             query = query.filter(Pet.id.in_(select(PetLike.pet_id).where(PetLike.user_id == uid)))
     if species:
@@ -208,10 +218,13 @@ def list_pets(
     date = Pet.updated_at if scope == "mine" else Pet.published_at
     page = min(page, max(1, (total + page_size - 1) // page_size))
     rows = query.order_by(date.desc(), Pet.id.desc()).offset((page - 1) * page_size).limit(page_size)
-    return {"items": [describe(p, u, uid, count, liked, parent) for p, u, count, liked, parent in rows],
-            "total": total, "page": page, "page_size": page_size,
-            "primary": primary_summary(db, uid) if scope == "mine" else None,
-            "usage": usage(db, uid) if scope == "mine" else None}
+    result = {"items": [describe(p, u, uid, count, liked, parent) for p, u, count, liked, parent in rows],
+              "total": total, "page": page, "page_size": page_size,
+              "primary": primary_summary(db, uid) if scope == "mine" else None,
+              "usage": usage(db, uid) if scope == "mine" else None}
+    if owner is not None:
+        result["owner"] = {"id": owner.id, "username": owner.public_username}
+    return result
 
 
 def primary_summary(db, uid):

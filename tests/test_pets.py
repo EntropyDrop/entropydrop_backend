@@ -430,6 +430,48 @@ def test_thirty_shared_slots_per_account(client, db, login):
     assert client.get("/api/pets").json()["total"] == 30
 
 
+def test_public_pet_profile_filters_before_paging_for_all_viewers(client, db, login):
+    profile = "/api/pets?owner_id=A"
+    set_plan(db, db.get(User, "A"), "active")
+    hidden = client.post("/api/pets", json={**payload("Hidden"), "is_public": False}).json()
+    empty = client.get(profile).json()
+    assert empty["owner"] == {"id": "A", "username": "Alice"}
+    assert empty["total"] == 0 and empty["items"] == []
+
+    cat = client.post("/api/pets", json=payload("Mango")).json()
+    dog = client.post("/api/pets", json=payload("Dot", "dog")).json()
+    path = "/api/pets/" + cat["id"]
+    assert client.put(path + "/primary", json={"primary": True, "revision": 1}).status_code == 200
+    login("B")
+    client.post("/api/pets", json=payload("Mango"))
+    assert client.put(path + "/like", json={"liked": True}).status_code == 200
+    assert client.get(path).json()["creator_id"] == "A"
+    for viewer in [None, "B", "A"]:
+        login(viewer)
+        response = client.get(profile + "&scope=discover&order=popular&page_size=1")
+        assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+        assert hidden["id"] not in response.text and "secret" not in response.text
+        data = response.json()
+        assert data["owner"] == empty["owner"] and data["total"] == 2
+        assert data["usage"] is None and data["primary"] is None
+        first, = data["items"]
+        assert first["id"] == cat["id"] and first["creator_id"] == "A"
+        assert first["liked"] == (viewer == "B") and first["is_primary"] == (viewer == "A")
+        second = client.get(profile + "&order=popular&page_size=1&page=2").json()
+        assert [item["id"] for item in second["items"]] == [dog["id"]]
+        assert client.get(profile + "&q=mango&species=cat").json()["total"] == 1
+        assert client.get(profile + "&q=hidden").json()["total"] == 0
+    assert client.get("/api/pets?scope=mine").json()["total"] == 3
+
+
+def test_public_pet_profile_rejects_invalid_owners_and_scopes(client, login):
+    for query in ["owner_id=", "owner_id=" + "a" * 17, "owner_id=B&scope=mine", "owner_id=B&scope=liked"]:
+        assert client.get("/api/pets?" + query).status_code == 422
+    # IDs are case sensitive. A missing user must never return the discovery feed.
+    response = client.get("/api/pets?owner_id=a")
+    assert response.status_code == 404 and response.json()["detail"] == "pet_unavailable"
+
+
 def test_creator_identity_and_frozen_account(client, db, login):
     path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]
     owner = db.get(User, "A")
@@ -438,9 +480,11 @@ def test_creator_identity_and_frozen_account(client, db, login):
     login("B")
     assert client.get("/api/pets?q=Alice").json()["total"] == 0
     assert client.get(path).json()["creator"] is None
+    assert client.get("/api/pets?owner_id=A").json()["owner"] == {"id": "A", "username": None}
     owner.deletion_frozen_at = datetime.now(timezone.utc)
     db.commit()
     assert client.get(path).status_code == 404 and client.get("/api/pets").json()["total"] == 0
+    assert client.get("/api/pets?owner_id=A").status_code == 404
 
 
 def test_rejects_non_design_content(client, db, login):

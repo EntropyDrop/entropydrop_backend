@@ -2,10 +2,15 @@ from credit_balance import lock_balance
 from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, field_validator
 from redis import Redis
+from redis.exceptions import RedisError
 from rq import Worker, Queue
+from rq.exceptions import NoSuchJobError
+from rq.serializers import JSONSerializer
+import pet_photo
 from config import settings
 import json
 import math
+from collections import Counter, defaultdict
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime, timezone, timedelta
 from auth import get_current_admin
@@ -13,7 +18,7 @@ from models import (
     User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback,
     Collection, ShippingAddress, OrderItem, ForumPost, ForumComment,
     ForumPostLike, ForumNotification, CreditLog, AuthSession, SpaceApiKey,
-    SpaceAgentAuthorization, DigitalCheckout,
+    SpaceAgentAuthorization, DigitalCheckout, PetPhotoJob,
 )
 from account_deletion import (
     ensure_deletable_target,
@@ -23,7 +28,7 @@ from account_deletion import (
     raise_if_deletion_blocked,
 )
 from sqlalchemy.orm import Session
-from sqlalchemy import case, func
+from sqlalchemy import case, func, literal, select
 from database import get_db
 from digital_review import ReviewDecision, resolve_checkout
 from rate_limit import limiter, get_authenticated_or_remote_address
@@ -75,94 +80,132 @@ async def get_backend_instances(
         stale_after_seconds=max(1, settings.BACKEND_METRICS_STALE_AFTER_SECONDS),
     )
 
-@router.get("/stats")
-@limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
-async def get_monitor_stats(
-    request: Request,
-    admin: User = Depends(get_current_admin),
-    db: Session = Depends(get_db)
-):
-    # 1. Get queue stats
-    queues_to_check = [
-        'queue_text_to_image', 'high_queue_text_to_image',
-        'queue_image_edit', 'high_queue_image_edit',
-        'queue_image_to_skin', 'high_queue_image_to_skin'
-    ]
-    
+
+def _queue_snapshot(connection, queues_to_check, now, *, pet=False):
+    options = {"connection": connection}
+    if pet:
+        options["serializer"] = JSONSerializer
+
+    def registry_count(registry):
+        # Leave recovery of abandoned photo jobs to the dedicated worker.
+        return registry.get_job_count(cleanup=False) if pet else registry.count
+
     queue_stats = {}
     for q_name in queues_to_check:
-        q = Queue(q_name, connection=redis_conn)
+        q = Queue(q_name, **options)
         queue_stats[q_name] = {
             "count": q.count,
-            "started_count": q.started_job_registry.count,
-            "deferred_count": q.deferred_job_registry.count,
-            "finished_count": q.finished_job_registry.count,
-            "failed_count": q.failed_job_registry.count,
-            "scheduled_count": q.scheduled_job_registry.count,
+            "started_count": registry_count(q.started_job_registry),
+            "deferred_count": registry_count(q.deferred_job_registry),
+            "finished_count": registry_count(q.finished_job_registry),
+            "failed_count": registry_count(q.failed_job_registry),
+            "scheduled_count": registry_count(q.scheduled_job_registry),
         }
-    
-    # 2. Get worker info
-    all_workers = Worker.all(connection=redis_conn)
-    worker_info = []
-    
-    # Get all workers and mark them as active/inactive
-    now = datetime.now(timezone.utc)
-    
-    busy_per_queue = {q: 0 for q in queues_to_check}
-    processed_busy_workers = 0
-    active_workers_count = 0
-    idle_workers_count = 0
-    
-    for w in all_workers:
-        # Check activity
-        is_active = False
-        if w.last_heartbeat:
-            hb = w.last_heartbeat
-            if hb.tzinfo is None:
-                hb = hb.replace(tzinfo=timezone.utc)
-            if abs((now - hb).total_seconds()) < 600: # Increase to 10 minutes for safety
-                is_active = True
 
-        # Basic worker info
+    worker_info = []
+    busy_per_queue = {q: 0 for q in queues_to_check}
+    for w in Worker.all(**options):
+        queues = w.queue_names()
+        if pet and set(queues).isdisjoint(queues_to_check):
+            continue
+        heartbeat = utc(w.last_heartbeat)
+        is_active = heartbeat is not None and abs((now - heartbeat).total_seconds()) < 600
+        state = w.get_state()
         info = {
             "name": w.name,
-            "queues": w.queue_names(),
-            "state": w.state,
+            "queues": queues,
+            "state": state,
             "is_active": is_active,
             "current_job_id": w.get_current_job_id(),
             "last_heartbeat": w.last_heartbeat.isoformat() if w.last_heartbeat else None,
             "birth_date": w.birth_date.isoformat() if w.birth_date else None,
         }
-        
-        # Only count in summary if truly active
-        if is_active:
-            active_workers_count += 1
-            if w.state == 'idle':
-                idle_workers_count += 1
-            
-            # If it's busy, try to get more job info
-            if w.state == 'busy':
-                processed_busy_workers += 1
+
+        if is_active and state == 'busy':
+            try:
                 job = w.get_current_job()
-                if job:
-                    # Track busy count per queue for more accurate "started_count"
-                    if job.origin in busy_per_queue:
-                        busy_per_queue[job.origin] += 1
-                    
-                    info["current_job"] = {
-                        "id": job.id,
-                        "enqueued_at": job.enqueued_at.isoformat() if job.enqueued_at else None,
-                        "description": job.description,
-                    }
-        
+            except NoSuchJobError:
+                job = None  # Finished between the worker and job lookups.
+            if job:
+                if job.origin in busy_per_queue:
+                    busy_per_queue[job.origin] += 1
+                info["current_job"] = {
+                    "id": job.id,
+                    "enqueued_at": job.enqueued_at.isoformat() if job.enqueued_at else None,
+                    "description": "image_to_pet" if pet else job.description,
+                }
+
         worker_info.append(info)
 
-    # 3. Finalize queue stats with worker-reported busy counts
     for q_name in queues_to_check:
         # If worker reports more busy jobs than the registry, use worker count
         queue_stats[q_name]["started_count"] = max(queue_stats[q_name]["started_count"], busy_per_queue[q_name])
-    
-    # 5. Get Historical Stats (last 7 days)
+    return queue_stats, worker_info
+
+
+def _generation_history(db: Session, now: datetime, include_pets: bool):
+    """Count submissions once per UTC hour for both monitor charts."""
+    start = (now - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=7)
+
+    def by_hour(created_at, *counts):
+        # SQLite stores UTC datetimes as ISO strings, Postgres stores timestamptz.
+        if db.get_bind().dialect.name == "sqlite":
+            hour = func.substr(created_at, 1, 13)
+        else:
+            hour = func.to_char(func.timezone("UTC", created_at), "YYYY-MM-DD HH24")
+        return db.query(hour, *counts).filter(created_at >= start, created_at < end).group_by(hour)
+
+    hourly = defaultdict(Counter)
+    for hour, regular, pro in by_hour(
+        GenerationLog.created_at,
+        func.count().filter(GenerationLog.is_pro.is_(False)),
+        func.count().filter(GenerationLog.is_pro.is_(True)),
+    ):
+        hourly[hour].update(gen_regular=regular, gen_pro=pro)
+    if include_pets:
+        for hour, pets in by_hour(PetPhotoJob.created_at, func.count()):
+            hourly[hour]["gen_pet"] = pets
+
+    daily = defaultdict(Counter)
+    for hour, counts in hourly.items():
+        daily[hour[:10]].update(counts)
+    return daily, hourly
+
+
+@router.get("/stats")
+@limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
+def get_monitor_stats(
+    request: Request,
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db)
+):
+    now = datetime.now(timezone.utc)
+    queue_stats, worker_info = _queue_snapshot(redis_conn, [
+        'queue_text_to_image', 'high_queue_text_to_image',
+        'queue_image_edit', 'high_queue_image_edit',
+        'queue_image_to_skin', 'high_queue_image_to_skin'
+    ], now)
+    pet_queue_available = None
+    if pet_photo.enabled():
+        try:
+            pet_queues, pet_workers = _queue_snapshot(
+                pet_photo.connection, [pet_photo.QUEUE, pet_photo.HIGH_QUEUE], now, pet=True
+            )
+        except RedisError:
+            pet_queue_available = False
+        else:
+            pet_queue_available = True
+            queue_stats.update(pet_queues)
+            worker_info.extend(pet_workers)
+
+    active_workers = [w for w in worker_info if w["is_active"]]
+    active_workers_count = len(active_workers)
+    idle_workers_count = sum(w["state"] == "idle" for w in active_workers)
+    processed_busy_workers = sum(w["state"] == "busy" for w in active_workers)
+
+    # Keep database history available even when the dedicated Redis is offline.
+    daily, hourly = _generation_history(db, now, include_pets=pet_queue_available is not None)
     history = []
     for i in range(6, -1, -1):
         day_date = now - timedelta(days=i)
@@ -181,21 +224,6 @@ async def get_monitor_stats(
                 Order.status == 'paid',
                 Order.paid_at <= day_end,
                 Order.paid_at >= (day_end - timedelta(days=31))
-            ).scalar()
-
-        # Generation counts for this day
-        gen_reg = db.query(func.count(GenerationLog.id))\
-            .filter(
-                GenerationLog.created_at >= day_start,
-                GenerationLog.created_at <= day_end,
-                GenerationLog.is_pro == False
-            ).scalar()
-            
-        gen_pro = db.query(func.count(GenerationLog.id))\
-            .filter(
-                GenerationLog.created_at >= day_start,
-                GenerationLog.created_at <= day_end,
-                GenerationLog.is_pro == True
             ).scalar()
 
         # Count distinct active users from User.last_login_date plus any legacy daily_login CreditLog rows.
@@ -218,40 +246,27 @@ async def get_monitor_stats(
         }
         active_users = len(daily_log_ids | last_login_ids)
 
+        counts = daily[day_start.date().isoformat()]
         history.append({
             "date": day_start.strftime("%m-%d"),
             "total_users": total_users_day,
             "total_pro": total_pro_day,
             "active_users": active_users,
-            "gen_regular": gen_reg,
-            "gen_pro": gen_pro
+            "gen_regular": counts["gen_regular"],
+            "gen_pro": counts["gen_pro"],
+            "gen_pet": counts["gen_pet"],
         })
 
     # 6. Get 24h Hourly Stats
     history_24h = []
     for i in range(23, -1, -1):
         hour_date = now - timedelta(hours=i)
-        hour_start = hour_date.replace(minute=0, second=0, microsecond=0)
-        hour_end = hour_date.replace(minute=59, second=59, microsecond=999999)
-        
-        gen_reg = db.query(func.count(GenerationLog.id))\
-            .filter(
-                GenerationLog.created_at >= hour_start,
-                GenerationLog.created_at <= hour_end,
-                GenerationLog.is_pro == False
-            ).scalar()
-            
-        gen_pro = db.query(func.count(GenerationLog.id))\
-            .filter(
-                GenerationLog.created_at >= hour_start,
-                GenerationLog.created_at <= hour_end,
-                GenerationLog.is_pro == True
-            ).scalar()
-
+        counts = hourly[hour_date.strftime("%Y-%m-%d %H")]
         history_24h.append({
-            "time": hour_start.strftime("%H:00"),
-            "gen_regular": gen_reg,
-            "gen_pro": gen_pro
+            "time": hour_date.strftime("%H:00"),
+            "gen_regular": counts["gen_regular"],
+            "gen_pro": counts["gen_pro"],
+            "gen_pet": counts["gen_pet"],
         })
 
     # 7. Get Current User Stats (for the summary)
@@ -261,6 +276,7 @@ async def get_monitor_stats(
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "queue_stats": queue_stats,
+        "pet_queue_available": pet_queue_available,
         "workers": worker_info,
         "summary": {
             "total_workers": active_workers_count,
@@ -404,35 +420,9 @@ async def get_model_feedback_stats(
     }
 
 
-import math
-
-@router.get("/unfinished")
-@limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
-async def get_unfinished_logs(
-    request: Request,
-    page: int = 1,
-    page_size: int = 10,
-    admin: User = Depends(get_current_admin),
-    db: Session = Depends(get_db)
-):
-    if page < 1:
-        page = 1
-    if page_size < 1:
-        page_size = 10
-    elif page_size > 100:
-        page_size = 100
-
-    offset = (page - 1) * page_size
-    unfinished_statuses = ["pending", "processing", "pending_skin", "processing_skin", "failed"]
-
-    # Total count query
-    total_count = db.query(GenerationLog).filter(
-        GenerationLog.status.in_(unfinished_statuses),
-        GenerationLog.is_deleted == False
-    ).count()
-
-    # Query logs with joined User info
-    results = db.query(
+def _unfinished_tasks():
+    tasks = select(
+        literal("skin").label("kind"),
         GenerationLog.id,
         GenerationLog.prompt,
         GenerationLog.mode,
@@ -443,15 +433,58 @@ async def get_unfinished_logs(
         GenerationLog.created_at,
         GenerationLog.user_id,
         GenerationLog.provider_submission_state,
-        User.email,
-        User.username
-    ).outerjoin(
-        User, GenerationLog.user_id == User.id
-    ).filter(
-        GenerationLog.status.in_(unfinished_statuses),
-        GenerationLog.is_deleted == False
-    ).order_by(
-        GenerationLog.created_at.desc()
+        GenerationLog.credits_charged,
+        GenerationLog.credits_refunded,
+        literal(None, type_=PetPhotoJob.finished_at.type).label("finished_at"),
+    ).where(
+        GenerationLog.status.in_(("pending", "processing", "pending_skin", "processing_skin", "failed")),
+        GenerationLog.is_deleted.is_(False),
+    )
+    if pet_photo.enabled():
+        # Restrict private receipts to operational fields. Never load results or request IDs.
+        tasks = tasks.union_all(select(
+            literal("pet"),
+            PetPhotoJob.id,
+            literal(None),
+            literal("image_to_pet"),
+            PetPhotoJob.status,
+            PetPhotoJob.error,
+            literal(None),
+            literal(None),
+            PetPhotoJob.created_at,
+            PetPhotoJob.user_id,
+            literal(None),
+            PetPhotoJob.credits_charged,
+            PetPhotoJob.credits_refunded,
+            PetPhotoJob.finished_at,
+        ).where(PetPhotoJob.status.in_((*pet_photo.ACTIVE, "failed"))))
+    return tasks.subquery()
+
+
+@router.get("/unfinished")
+@limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
+def get_unfinished_logs(
+    request: Request,
+    page: int = 1,
+    page_size: int = 10,
+    kind: Literal["all", "skin", "pet"] = "all",
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db)
+):
+    page_size = min(100, page_size) if page_size > 0 else 10
+    tasks = _unfinished_tasks()
+    counts = {"skin": 0, "pet": 0}
+    counts.update(db.query(tasks.c.kind, func.count()).group_by(tasks.c.kind).all())
+    total_count = sum(counts.values()) if kind == "all" else counts[kind]
+    total_pages = max(1, math.ceil(total_count / page_size))
+    page = min(max(1, page), total_pages)
+    offset = (page - 1) * page_size
+
+    query = db.query(tasks, User.email, User.username).outerjoin(User, tasks.c.user_id == User.id)
+    if kind != "all":
+        query = query.filter(tasks.c.kind == kind)
+    results = query.order_by(
+        tasks.c.created_at.desc(), tasks.c.kind, tasks.c.id.desc()
     ).offset(offset).limit(page_size).all()
 
     items = []
@@ -488,23 +521,26 @@ async def get_unfinished_logs(
 
         items.append({
             "id": r.id,
+            "kind": r.kind,
             "prompt": r.prompt,
             "mode": r.mode,
             "status": r.status,
             "error_msg": r.error_msg,
             "model_version": r.model_version,
             "aux_model_version": r.aux_model_version,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "created_at": utc(r.created_at).isoformat() if r.created_at else None,
+            "finished_at": utc(r.finished_at).isoformat() if r.finished_at else None,
+            "credits_charged": r.credits_charged,
+            "credits_refunded": r.credits_refunded,
             "user_id": masked_user_id,
             "user_email": masked_email,
             "user_username": masked_username,
             "provider_submission_state": r.provider_submission_state,
         })
 
-    total_pages = math.ceil(total_count / page_size) if total_count > 0 else 1
-
     return {
         "items": items,
+        "counts": counts,
         "total_count": total_count,
         "page": page,
         "page_size": page_size,
