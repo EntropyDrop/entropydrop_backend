@@ -35,15 +35,20 @@ def validate_config(species: Species, config: dict):
     invalid = HTTPException(422, "invalid_pet")
     schema = SCHEMA[species]
     fields = {*schema["options"], *schema["colors"], "bodyScale", "legScale"}
-    optional = {"marks", "markingMap"} if species == "dog" else set()
-    if not fields <= config.keys() <= fields | optional:
+    # Earlier v1 cats omit some or all face controls. Preserve their payloads
+    # exactly and validate every supplied field, including explicit nulls.
+    required = fields - {"head", "cheeks", "nose"} if species == "cat" else fields
+    allowed = fields | {"marks", "markingMap"} if species == "dog" else fields
+    if not required <= config.keys() <= allowed:
         raise invalid
     for key, values in schema["options"].items():
-        if config[key] not in values:
+        if key in config and config[key] not in values:
             raise invalid
     for key in schema["colors"]:
+        if key not in config:
+            continue
         value = config[key]
-        if species == "cat" and key == "eyes" and value == "odd":
+        if species == "cat" and (key, value) in (("eyes", "odd"), ("nose", "auto")):
             continue
         if not isinstance(value, str) or not COLOR.fullmatch(value):
             raise invalid

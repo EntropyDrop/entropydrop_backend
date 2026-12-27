@@ -257,6 +257,22 @@
         "munchkin",
         "white-odd"
       ],
+      "head": [
+        "narrow",
+        "standard",
+        "wide"
+      ],
+      "cheeks": [
+        "auto",
+        "slim",
+        "round",
+        "full"
+      ],
+      "muzzle": [
+        "flat",
+        "regular",
+        "wedge"
+      ],
       "ears": [
         "pointed",
         "big-pointed",
@@ -277,11 +293,6 @@
         "curved",
         "bob",
         "curled-up"
-      ],
-      "muzzle": [
-        "flat",
-        "regular",
-        "wedge"
       ],
       "pattern": [
         "tabby",
@@ -304,6 +315,7 @@
       "coat",
       "accent",
       "eyes",
+      "nose",
       "accessoryColor"
     ]
   }

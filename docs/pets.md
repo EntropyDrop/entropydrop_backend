@@ -32,6 +32,18 @@ Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations 
 
 On 409, inspect detail. For `pet_changed`, reopen the latest revision or save a public copy. For `pet_limit`, delete an existing pet before creating another. The client must not retry stale updates by silently taking the latest revision.
 
+### Cat face controls in schema version 1
+
+Each of these cat fields is optional. The API preserves omitted fields, so earlier designs can still be saved and loaded without a migration. A supplied field must have a valid string value. Explicit nulls return 422.
+
+| Field | Accepted values |
+| --- | --- |
+| `head` | `narrow`, `standard`, `wide` |
+| `cheeks` | `auto`, `slim`, `round`, `full` |
+| `nose` | `auto` or a six-digit hexadecimal color such as `#e4959c` |
+
+Cat `eyes` still accepts `odd` or a six-digit hexadecimal color. Dog designs still require `head` and a hexadecimal `nose` color.
+
 ## Migration and maintenance
 
 Upgrade through Alembic `13e82c5a70bf` (pet tables), then `a731ef3d509c` (primary pet selection) before enabling the API and web clients. Existing owners start without a primary pet. The public-only save policy uses the existing columns. Pair the account service with the workshop that explains public saves. Do not serve the previous private-save prompt against the new API. Leave both tables intact to preserve user designs. Downgrading `a731ef3d509c` removes the selection. Downgrading `13e82c5a70bf` drops both tables.

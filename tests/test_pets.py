@@ -104,6 +104,51 @@ def test_visibility_is_read_only(client, login):
     assert client.get("/api/pets").json()["total"] == 1
 
 
+def test_v1_cat_face_fields_round_trip_independently(client, login):
+    for face in [
+        {}, {"head": "narrow"}, {"cheeks": "slim"}, {"nose": "auto"},
+        {"head": "standard", "cheeks": "auto", "nose": "#AB01fe"},
+        {"head": "wide", "cheeks": "round", "nose": "auto"},
+    ]:
+        config = {**CAT, **face}
+        saved = client.post("/api/pets", json={**payload(), "config": config})
+        assert saved.status_code == 201, saved.text
+        assert saved.json()["schema_version"] == 1
+        path = "/api/pets/" + saved.json()["id"]
+        assert client.get(path).json()["config"] == config
+
+    # A client can add controls to a legacy save, then switch back to automatic colors.
+    path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]
+    for revision, nose in enumerate(["#123456", "auto"], start=1):
+        config = dict(CAT, head="wide", cheeks="full", nose=nose)
+        updated = client.patch(path, json={"revision": revision, "schema_version": 1, "config": config})
+        assert updated.status_code == 200, updated.text
+        assert client.get(path).json()["config"] == config
+
+
+def test_rejects_invalid_cat_face_fields_and_keeps_dog_rules(client, login):
+    path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]
+    for key, values in {
+        "head": ["auto", "round", None, 1],
+        "cheeks": ["narrow", "FULL", None, []],
+        "nose": ["odd", "#abc", "112233", "#aabbccff", "#zz0000", "#123456\n", None, {}],
+        "eyes": ["auto"],
+        "coat": ["auto"],
+    }.items():
+        for value in values:
+            config = {**CAT, key: value}
+            result = client.post("/api/pets", json={**payload(), "config": config})
+            assert result.status_code == 422 and result.json()["detail"] == "invalid_pet", (key, value)
+    rejected = client.patch(path, json={"revision": 1, "schema_version": 1, "config": dict(CAT, nose=None)})
+    assert rejected.status_code == 422
+    unchanged = client.get(path).json()
+    assert unchanged["revision"] == 1 and unchanged["config"] == CAT
+    for config in [dict(DOG, nose="auto"), dict(DOG, cheeks="slim"), dict(DOG, eyes="odd"),
+                   {k: v for k, v in DOG.items() if k != "head"}, {k: v for k, v in DOG.items() if k != "nose"}]:
+        result = client.post("/api/pets", json={**payload(species="dog"), "config": config})
+        assert result.status_code == 422
+
+
 def test_thirty_shared_slots_per_account(client, login):
     for i in range(30):
         result = client.post("/api/pets", json=payload(str(i), "cat" if i % 2 else "dog"))
