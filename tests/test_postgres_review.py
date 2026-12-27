@@ -661,7 +661,7 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch):
         db.add(models.User(id="tester", email="photo@example.test", credits=5))
         db.commit()
     buffer = BytesIO()
-    Image.new("RGB", (100, 100), "gray").save(buffer, format="PNG")
+    Image.new("RGB", photo.GENERATION_IMAGE_SIZE, "gray").save(buffer, format="PNG")
     request_id = uuid4()
     enqueue = Mock()
     monkeypatch.setattr(photo, "_enqueue", enqueue)

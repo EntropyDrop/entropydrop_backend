@@ -189,6 +189,7 @@ def get_monitor_stats(
     pet_queue_available = None
     if pet_photo.enabled():
         try:
+            pet_photo.require_memory_only()
             pet_queues, pet_workers = _queue_snapshot(
                 pet_photo.connection, [pet_photo.QUEUE, pet_photo.HIGH_QUEUE], now, pet=True
             )

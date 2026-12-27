@@ -8,10 +8,11 @@ import uuid
 
 from redis import Redis
 
-from config import settings
+from config import pet_photo_development, settings
 from routers import generate, order, ledger
 import digital_checkout
 import generation_priority
+import pet_photo
 import subscription_billing
 
 logger = logging.getLogger(__name__)
@@ -131,6 +132,8 @@ async def run_background_tasks() -> None:
         ("pending-recovery-job", generate.start_pending_recovery_job),
         ("ledger-sync-job", ledger.start_ledger_sync_job),
     ]
+    if pet_photo.enabled() and not pet_photo_development():
+        task_specs.append(("pet-photo-reconciliation", pet_photo.reconcile_loop))
     tasks = [
         asyncio.create_task(_run_supervised_task(name, factory), name=name)
         for name, factory in task_specs

@@ -1,4 +1,4 @@
-"""Development-only image-to-pet queue, accounting, and private results."""
+"""Opt-in image-to-pet queue, accounting, and private results."""
 import asyncio
 from datetime import datetime, timezone
 from io import BytesIO
@@ -9,7 +9,9 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from redis import Redis
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
+from redis.retry import Retry
 from rq import Queue, Worker
 from rq.exceptions import NoSuchJobError
 from rq.job import Job
@@ -17,7 +19,7 @@ from rq.serializers import JSONSerializer
 from sqlalchemy.orm import Session
 
 import auth
-from config import _production_validation_enabled, settings
+from config import pet_photo_development, pet_photo_enabled as enabled, settings
 from credit_balance import available_balance
 from database import get_db, SessionLocal
 from generation_priority import promote_job
@@ -32,7 +34,6 @@ from routers.pets import lock_owner, private_response, require_save_access, utc_
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/pets/photo-jobs", tags=["pets"], dependencies=[Depends(private_response)])
-connection = Redis.from_url(settings.PET_PHOTO_REDIS_URL, socket_connect_timeout=2, socket_timeout=3)
 COST = 5
 WAIT_SECONDS = 900
 RUN_SECONDS = 75
@@ -40,8 +41,23 @@ ACTIVE = ("pending", "processing")
 HISTORY_LIMIT = 12
 
 
-def enabled():
-    return settings.ENVIRONMENT.lower() == "development" and not _production_validation_enabled()
+def _connect():
+    if not enabled():
+        return None
+    url = settings.PET_PHOTO_REDIS_URL
+    if not url and pet_photo_development():
+        url = "redis://127.0.0.1:16379/0"
+    # Build a lazy pool. Do not retry an ambiguous enqueue or block startup on Redis recovery.
+    return Redis.from_url(url, socket_connect_timeout=2, socket_timeout=3, retry=Retry(NoBackoff(), 0))
+
+
+connection = _connect()
+
+
+def require_memory_only():
+    # Recheck before each new charge. A restart can change persistence after the API has started.
+    if not pet_photo_development() and connection.config_get("save", "appendonly") != {"save": "", "appendonly": "no"}:
+        raise RedisError("Pet photo Redis must disable RDB and AOF")
 
 
 def photo_license_for_save(db, user, job_id, species):
@@ -157,7 +173,7 @@ def _sweep():
 
 
 async def reconcile_loop():
-    # Local uvicorn runs without the production payment/background service.
+    # Run in the singleton background service, or in local uvicorn during development.
     while True:
         try:
             await asyncio.to_thread(_sweep)
@@ -204,7 +220,8 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
     if available_balance(db, owner) < COST:
         raise HTTPException(403, "insufficient_credits")
     try:
-        if not Worker.all(queue=_queue(False), serializer=JSONSerializer):
+        require_memory_only()
+        if not Worker.all(queue=_queue(owner.is_pro_active), serializer=JSONSerializer):
             raise HTTPException(503, "worker_unavailable")
     except RedisError:
         raise HTTPException(503, "worker_unavailable") from None
@@ -279,6 +296,7 @@ def _estimated_minutes(workers: list[str], online: int, ahead: int) -> int | Non
 def photo_queue_status(user: User = Depends(auth.get_current_user)) -> dict[str, int | None]:
     priority = user.is_pro_active
     try:
+        require_memory_only()
         # Worker.all() can prune stale registry entries. Keep this check read-only.
         workers = Worker.all_keys(queue=_queue(priority))
         if workers:

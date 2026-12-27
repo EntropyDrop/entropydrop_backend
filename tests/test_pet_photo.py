@@ -8,6 +8,7 @@ from unittest.mock import Mock, call
 from uuid import uuid4
 
 from PIL import Image, PngImagePlugin
+from pydantic import ValidationError
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -16,6 +17,7 @@ from redis.exceptions import RedisError
 from rq.exceptions import NoSuchJobError
 from sqlalchemy import create_engine, inspect
 
+import config
 import licenses
 from models import CreditLog, Pet, PetPhotoJob, SpaceCreditAuthorization, SpaceCreditReservation, User
 from pet_inference.appearance import fit
@@ -65,14 +67,124 @@ def queue(db, login, monkeypatch):
                            normal=normal, high=high)
 
 
-def test_development_only(monkeypatch):
+def test_feature_switch_defaults_to_local_development(monkeypatch):
     monkeypatch.delenv("ENV_FILE", raising=False)
+    monkeypatch.setattr(photo.settings, "PET_PHOTO_ENABLED", None)
     monkeypatch.setattr(photo.settings, "STRICT_CONFIG_VALIDATION", False)
-    for environment in ("production", "staging", "development"):
+    for environment in ("production", "prod", "staging", "development"):
         monkeypatch.setattr(photo.settings, "ENVIRONMENT", environment)
         assert photo.enabled() is (environment == "development")
+    monkeypatch.setenv("ENV_FILE", ".env.prod")
+    assert not photo.enabled()
+    monkeypatch.delenv("ENV_FILE")
     monkeypatch.setattr(photo.settings, "STRICT_CONFIG_VALIDATION", True)
     assert not photo.enabled()
+    monkeypatch.setattr(photo.settings, "PET_PHOTO_ENABLED", True)
+    assert photo.enabled()
+    monkeypatch.setattr(photo.settings, "STRICT_CONFIG_VALIDATION", False)
+    monkeypatch.setattr(photo.settings, "PET_PHOTO_ENABLED", False)
+    assert not photo.enabled()
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("AWS_EXECUTION_ENV", "AWS_ECS_FARGATE"),
+    ("ECS_CONTAINER_METADATA_URI_V4", "http://metadata.invalid/task"),
+])
+def test_ecs_does_not_inherit_local_photo_defaults(monkeypatch, key, value):
+    monkeypatch.delenv("ENV_FILE", raising=False)
+    monkeypatch.setenv(key, value)
+    monkeypatch.setattr(config.settings, "ENVIRONMENT", "development")
+    monkeypatch.setattr(config.settings, "STRICT_CONFIG_VALIDATION", False)
+    monkeypatch.setattr(config.settings, "PET_PHOTO_ENABLED", None)
+    assert not photo.enabled() and not config.pet_photo_development()
+    monkeypatch.setattr(config.settings, "PET_PHOTO_ENABLED", True)
+    monkeypatch.setattr(config.settings, "PET_PHOTO_REDIS_URL", "redis://127.0.0.1:16379/0")
+    with pytest.raises(RuntimeError, match="PET_PHOTO_REDIS_URL"):
+        config.validate_runtime_settings()
+    monkeypatch.setattr(config.settings, "PET_PHOTO_REDIS_URL", "redis://photos.invalid:6381/0")
+    config.validate_runtime_settings()
+    assert photo.enabled() and not config.pet_photo_development()
+
+
+def test_explicit_feature_switch(monkeypatch):
+    for value in ("true", "false"):
+        monkeypatch.setenv("PET_PHOTO_ENABLED", value)
+        assert config.Settings(_env_file=None).PET_PHOTO_ENABLED is (value == "true")
+    monkeypatch.setenv("PET_PHOTO_ENABLED", "yes")
+    with pytest.raises(ValidationError, match="PET_PHOTO_ENABLED"):
+        config.Settings(_env_file=None)
+
+
+@pytest.fixture
+def production(monkeypatch):
+    for key, value in {
+        "ENVIRONMENT": "production", "STRICT_CONFIG_VALIDATION": True,
+        "SPACE_STANDALONE": False, "AUTH_SESSION_COOKIE_SECURE": True,
+        "DATABASE_URL": "postgresql://example.invalid/test",
+        "GOOGLE_CLIENT_ID": "test", "AWS_CDN_DOMAIN": "", "SPACE_ACCOUNT_SERVICE_TOKEN": "",
+        "REDIS_URL": "redis://main.invalid:6379/0",
+        "PET_PHOTO_ENABLED": True, "PET_PHOTO_REDIS_URL": "redis://main.invalid:6381/0",
+    }.items():
+        monkeypatch.setattr(config.settings, key, value)
+
+
+@pytest.mark.parametrize("url", [
+    "", "redis://127.0.0.1:16379/0", "redis://localhost/1", "redis://[::1]:16379/0",
+    "redis://0.0.0.0/0", "redis://MAIN.invalid/1", "rediss://user:secret@main.invalid.:6379/2",
+    "redis://main.invalid:bad/1", "redis://main.invalid?db=1", "unix:///tmp/not-allowed",
+])
+def test_reject_development_and_shared_redis(production, monkeypatch, url):
+    monkeypatch.setattr(config.settings, "PET_PHOTO_REDIS_URL", url)
+    with pytest.raises(RuntimeError, match="PET_PHOTO_REDIS_URL") as exc:
+        config.validate_runtime_settings()
+    assert "secret" not in str(exc.value)
+
+
+def test_production_gate_keeps_existing_validation_and_avoids_disabled_redis(production, monkeypatch):
+    config.validate_runtime_settings()
+    factory = Mock()
+    monkeypatch.setattr(photo.Redis, "from_url", factory)
+    assert photo._connect() is factory.return_value
+    assert factory.call_args.args == (config.settings.PET_PHOTO_REDIS_URL,)
+    monkeypatch.setattr(config.settings, "PET_PHOTO_ENABLED", False)
+    monkeypatch.setattr(config.settings, "PET_PHOTO_REDIS_URL", "")
+    config.validate_runtime_settings()
+    assert not photo.enabled() and photo._connect() is None
+    factory.assert_called_once()
+    monkeypatch.setattr(config.settings, "AUTH_SESSION_COOKIE_SECURE", False)
+    with pytest.raises(RuntimeError, match="AUTH_SESSION_COOKIE_SECURE"):
+        config.validate_runtime_settings()
+
+
+@pytest.mark.parametrize("flag", [None, False, True])
+def test_production_route_registration(production, monkeypatch, flag):
+    monkeypatch.setattr(config.settings, "PET_PHOTO_ENABLED", flag)
+    monkeypatch.setattr(config.settings, "AUTO_CREATE_TABLES", False)
+    app = runpy.run_path(str(Path(__file__).resolve().parents[1] / "main.py"))["app"]
+    paths = set(app.openapi()["paths"])
+    for prefix in ("", "/skin"):
+        assert prefix + "/api/pets" in paths
+        assert (prefix + URL in paths) is bool(flag)
+        assert (prefix + URL + "/queue-status" in paths) is bool(flag)
+
+
+@pytest.mark.parametrize("value", [
+    {"save": "3600 1", "appendonly": "no"}, {"save": "", "appendonly": "yes"},
+    {"save": ""}, RedisError("server restarting"),
+])
+def test_unsafe_or_unavailable_redis_rejects_upload_before_charge_and_recovers(
+        production, client, db, queue, value):
+    queue.redis.config_get.side_effect = [value, value, {"save": "", "appendonly": "no"}]
+    request_id = uuid4()
+    assert client.get(URL + "/queue-status").status_code == 503
+    assert submit(client, request_id).status_code == 503
+    assert queue.owner.credits == 20 and not db.query(PetPhotoJob).count() and not db.query(CreditLog).count()
+    queue.redis.pipeline.assert_not_called()
+    assert submit(client, request_id).status_code == 202
+    assert queue.owner.credits == 15
+    assert client.get(URL).status_code == 200
+    assert submit(client, request_id).status_code == 202
+    assert queue.redis.config_get.call_args_list == [call("save", "appendonly")] * 3
 
 
 def test_photo_request_requires_id_and_file_with_optional_visibility():

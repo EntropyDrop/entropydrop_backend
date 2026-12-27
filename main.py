@@ -29,7 +29,7 @@ from routers import (
     space_agent_auth,
     webhooks,
 )
-from config import _production_validation_enabled, allowed_web_origins, settings
+from config import _production_validation_enabled, allowed_web_origins, pet_photo_development, settings
 from instance_monitor import run_backend_instance_heartbeat
 
 from slowapi.errors import RateLimitExceeded
@@ -90,7 +90,10 @@ async def lifespan(app: FastAPI):
             max(60, settings.BACKEND_METRICS_HISTORY_BUCKET_SECONDS),
         )
     )
-    photo_task = asyncio.create_task(pet_photo.reconcile_loop()) if pet_photo.enabled() else None
+    # Outside local development only the background singleton sweeps pending receipts.
+    photo_task = None
+    if pet_photo.enabled() and pet_photo_development():
+        photo_task = asyncio.create_task(pet_photo.reconcile_loop())
     app.state.backend_instance_monitor_task = task
     try:
         yield

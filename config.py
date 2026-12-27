@@ -1,7 +1,9 @@
 import os
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from ipaddress import ip_address
+from urllib.parse import unquote, urlsplit
 
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -23,7 +25,15 @@ class Settings(BaseSettings):
     DB_POOL_RECYCLE: int = 1800
 
     PET_LIMIT: int = Field(30, ge=1)
-    PET_PHOTO_REDIS_URL: str = "redis://127.0.0.1:16379/0"
+    PET_PHOTO_ENABLED: bool | None = None
+    PET_PHOTO_REDIS_URL: str = ""
+
+    @field_validator("PET_PHOTO_ENABLED", mode="before")
+    @classmethod
+    def explicit_photo_switch(cls, value):
+        if value is not None and not isinstance(value, bool) and value not in ("true", "false"):
+            raise ValueError("PET_PHOTO_ENABLED must be true or false")
+        return value
 
     # Per-instance API resource monitoring. Each API task publishes a short
     # heartbeat to Redis so the admin monitor can aggregate all replicas.
@@ -152,6 +162,49 @@ def _production_validation_enabled() -> bool:
     )
 
 
+def pet_photo_development() -> bool:
+    # Older ECS task definitions omit ENVIRONMENT. Never run the local sweep
+    # on each replica or fall back to the developer tunnel on a managed task.
+    if os.getenv("ECS_CONTAINER_METADATA_URI_V4") or os.getenv("AWS_EXECUTION_ENV", "").startswith("AWS_ECS_"):
+        return False
+    return settings.ENVIRONMENT.strip().lower() == "development" and not _production_validation_enabled()
+
+
+def pet_photo_enabled() -> bool:
+    if settings.SPACE_STANDALONE:
+        return False
+    if settings.PET_PHOTO_ENABLED is None:
+        return pet_photo_development()
+    return settings.PET_PHOTO_ENABLED
+
+
+def _validate_photo_redis() -> None:
+    # Different Redis databases still share persistence, so compare endpoints without credentials or DB numbers.
+    def endpoint(url):
+        return unquote(url.hostname or "").lower().rstrip("."), url.port if url.port is not None else 6379
+
+    try:
+        photo = urlsplit(settings.PET_PHOTO_REDIS_URL)
+        host, port = endpoint(photo)
+        primary = endpoint(urlsplit(settings.REDIS_URL))
+    except ValueError:
+        raise RuntimeError("Invalid PET_PHOTO_REDIS_URL") from None
+    if (photo.scheme not in {"redis", "rediss"} or not host or not port or photo.query or photo.fragment
+            or (photo.path not in ("", "/") and not photo.path[1:].isdecimal())):
+        raise RuntimeError("PET_PHOTO_REDIS_URL must specify a dedicated Redis instance")
+    if (host, port) == primary:
+        raise RuntimeError("PET_PHOTO_REDIS_URL must use a different Redis instance from REDIS_URL")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        local = host == "localhost" or host.endswith(".localhost")
+    else:
+        address = getattr(address, "ipv4_mapped", None) or address
+        local = address.is_loopback or address.is_unspecified
+    if local:
+        raise RuntimeError("PET_PHOTO_REDIS_URL cannot use a loopback or unspecified address outside development")
+
+
 def allowed_web_origins() -> list[str]:
     configured = [
         value.strip()
@@ -174,6 +227,8 @@ def allowed_web_origins() -> list[str]:
 
 
 def validate_runtime_settings() -> None:
+    if pet_photo_enabled() and not pet_photo_development():
+        _validate_photo_redis()
     if not _production_validation_enabled():
         return
 

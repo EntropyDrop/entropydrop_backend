@@ -5,7 +5,38 @@ from unittest.mock import AsyncMock
 import pytest
 
 import background_service
+import main
+import pet_photo
 import skin_withdrawal
+
+
+@pytest.mark.parametrize("environment,flag,api_sweeps,background_sweeps", [
+    ("production", None, False, False),
+    ("production", True, False, True),
+    ("development", None, True, False),
+    ("development", False, False, False),
+])
+def test_photo_reconciliation_runs_in_one_service(
+        monkeypatch, environment, flag, api_sweeps, background_sweeps):
+    monkeypatch.delenv("ENV_FILE", raising=False)
+    monkeypatch.setattr(main.settings, "ENVIRONMENT", environment)
+    monkeypatch.setattr(main.settings, "STRICT_CONFIG_VALIDATION", False)
+    monkeypatch.setattr(main.settings, "PET_PHOTO_ENABLED", flag)
+    monkeypatch.setattr(main, "run_backend_instance_heartbeat", AsyncMock())
+    monkeypatch.setattr(pet_photo, "reconcile_loop", AsyncMock())
+    monkeypatch.setattr(background_service.order, "repair_unhandled_orders", AsyncMock())
+    supervised = AsyncMock()
+    monkeypatch.setattr(background_service, "_run_supervised_task", supervised)
+
+    async def run():
+        async with main.lifespan(main.app):
+            await asyncio.sleep(0)
+        assert pet_photo.reconcile_loop.await_count == int(api_sweeps)
+        await background_service.run_background_tasks()
+        jobs = [call.args[1] for call in supervised.await_args_list]
+        assert jobs.count(pet_photo.reconcile_loop) == int(background_sweeps)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("space_url", ["", "http://space:8000"])
