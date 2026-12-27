@@ -23,7 +23,6 @@ class Settings(BaseSettings):
     DB_POOL_RECYCLE: int = 1800
 
     PET_LIMIT: int = Field(30, ge=1)
-    PET_PUBLIC_LIMIT: int = Field(10, ge=0)
 
     # Per-instance API resource monitoring. Each API task publishes a short
     # heartbeat to Redis so the admin monitor can aggregate all replicas.

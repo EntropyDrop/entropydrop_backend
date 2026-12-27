@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 
 import pytest
 import auth
-from config import settings
 from main import app
 from models import User, Pet, PetLike
 
@@ -21,9 +20,7 @@ def payload(name="蜜柑", species="cat"):
 
 
 @pytest.fixture
-def login(db, monkeypatch):
-    monkeypatch.setattr(settings, "PET_LIMIT", 30)
-    monkeypatch.setattr(settings, "PET_PUBLIC_LIMIT", 10)
+def login(db):
     for key, name in [("A", "Alice"), ("B", "Bobby")]:
         db.add(User(id=key, email=key + "@example.invalid", username=name, google_name="secret", terms_agreed=True))
     db.commit()
@@ -46,27 +43,25 @@ def test_guest_access(client, db):
     assert client.post("/api/pets", json=payload()).status_code == 401
 
 
-def test_private_public_like_and_deletion(client, db, login):
+def test_public_creation_like_and_deletion(client, db, login):
     create = client.post("/api/pets", json=payload("  蜜柑  "))
     assert create.status_code == 201, create.text
     item = create.json()
     path = "/api/pets/" + item["id"]
-    assert item["name"] == "蜜柑" and not item["is_public"] and item["config"] == CAT
-    assert client.get("/api/pets").json()["total"] == 0
+    assert item["name"] == "蜜柑" and item["is_public"] and item["config"] == CAT
+    assert item["published_at"] and item["revision"] == 1
+    published = client.get(path).json()["published_at"]
     mine = client.get("/api/pets?scope=mine")
     assert "no-store" in mine.headers["cache-control"]
-    assert mine.json()["usage"] == {"limit": 30, "public_limit": 10, "total": 1, "public": 0}
+    assert mine.json()["usage"] == {"limit": 30, "total": 1}
+    assert client.put(path + "/like", json={"liked": True}).status_code == 403
     for user in [None, "B"]:
         login(user)
-        assert client.get(path).status_code == 404
+        assert client.get(path).json()["config"] == CAT
+        assert client.get("/api/pets").json()["total"] == 1
     assert client.patch(path, json={"name": "stolen", "revision": 1}).status_code == 404
     assert client.delete(path + "?revision=1").status_code == 404
-    assert client.put(path + "/like", json={"liked": True}).status_code == 404
     assert client.get("/api/pets?scope=mine").json()["total"] == 0
-    login("A")
-    published = client.patch(path, json={"revision": 1, "is_public": True}).json()
-    assert published["revision"] == 2
-    assert client.put(path + "/like", json={"liked": True}).status_code == 403
     login(None)
     data = client.get("/skin/api/pets?species=cat&q=alice")
     assert data.json()["items"][0]["creator"] == "Alice" and "secret" not in data.text and "@" not in data.text
@@ -78,53 +73,74 @@ def test_private_public_like_and_deletion(client, db, login):
         assert client.put(path + "/like", json={"liked": value}).json() == {"liked": value, "likes": int(value)}
     assert client.get("/api/pets?scope=liked").json()["items"][0]["liked"]
     login("A")
-    assert client.patch(path, json={"revision": 1, "name": "outdated"}).status_code == 409
-    assert client.delete(path + "?revision=1").status_code == 409
-    second = client.post("/api/pets", json=payload("Dot", "dog")).json()
-    client.patch("/api/pets/" + second["id"], json={"revision": 1, "is_public": True})
-    assert client.get("/api/pets?page_size=1").json()["items"][0]["name"] == "Dot"
+    client.post("/api/pets", json=payload("Dot", "dog"))
     assert client.get("/api/pets?page_size=1&order=popular").json()["items"][0]["likes"] == 1
-    edited = client.patch(path, json={"revision": 2, "config": dict(CAT, bodyScale=115),
+    edited = client.patch(path, json={"revision": 1, "config": dict(CAT, bodyScale=115),
                                       "name": "Renamed", "schema_version": 1}).json()
     assert edited["name"] == "Renamed" and edited["config"]["bodyScale"] == 115
-    assert client.patch(path, json={"revision": 3, "is_public": False}).status_code == 200
+    assert edited["published_at"] == published and edited["is_public"]
+    assert client.patch(path, json={"revision": 1, "name": "outdated"}).status_code == 409
+    assert client.delete(path + "?revision=1").status_code == 409
+    login("B")
+    assert client.get("/api/pets?scope=liked").json()["items"][0]["name"] == "Renamed"
+    assert client.get("/api/pets?page_size=1").json()["items"][0]["name"] == "Dot"
+    login("A")
+    assert client.delete(path + "?revision=2").status_code == 204
+    assert db.query(PetLike).count() == 0
+    assert db.query(Pet).count() == 1
     login("B")
     assert client.get(path).status_code == 404
     assert client.get("/api/pets?scope=liked").json()["total"] == 0
-    login("A")
-    assert client.patch(path, json={"revision": 4, "is_public": True}).status_code == 200
-    assert client.get("/api/pets").json()["items"][0]["name"] == "Dot"
-    assert client.delete(path + "?revision=5").status_code == 204
-    assert db.query(PetLike).count() == 0
-    assert db.query(Pet).count() == 1
 
 
-def test_quotas_and_identity(client, db, login, monkeypatch):
-    monkeypatch.setattr(settings, "PET_LIMIT", 2)
-    monkeypatch.setattr(settings, "PET_PUBLIC_LIMIT", 1)
-    first, second = ["/api/pets/" + client.post("/api/pets", json=payload(s, s)).json()["id"] for s in ["dog", "cat"]]
+def test_visibility_is_read_only(client, login):
+    item = client.post("/api/pets", json=payload()).json()
+    path = "/api/pets/" + item["id"]
+    for value in [False, True, None]:
+        assert client.post("/api/pets", json={**payload(), "is_public": value}).status_code == 422
+        assert client.patch(path, json={"revision": 1, "is_public": value, "name": "Hidden"}).status_code == 422
+    login(None)
+    assert client.get(path).json()["name"] == item["name"]
+    assert client.get("/api/pets").json()["total"] == 1
+
+
+def test_thirty_shared_slots_per_account(client, login):
+    for i in range(30):
+        result = client.post("/api/pets", json=payload(str(i), "cat" if i % 2 else "dog"))
+        assert result.status_code == 201 and result.json()["is_public"]
+    mine = client.get("/api/pets?scope=mine&species=dog").json()
+    assert mine["total"] == 15 and mine["usage"] == {"total": 30, "limit": 30}
+    first = "/api/pets/" + mine["items"][0]["id"]
     assert client.get(first).json()["config"] == DOG
-    assert client.post("/api/pets", json=payload()).json()["detail"] == "pet_limit"
-    assert client.patch(first, json={"revision": 1, "is_public": True}).status_code == 200
-    assert client.patch(second, json={"revision": 1, "is_public": True}).json()["detail"] == "pet_public_limit"
-    assert client.patch(first, json={"revision": 2, "is_public": False}).status_code == 200
-    assert client.patch(second, json={"revision": 1, "is_public": True}).status_code == 200
-    assert client.delete(first + "?revision=3").status_code == 204
+    rejected = client.post("/api/pets", json=payload())
+    assert rejected.status_code == 409 and rejected.json()["detail"] == "pet_limit"
+    assert client.patch(first, json={"revision": 1, "name": "Updated"}).status_code == 200
+    login(None)
+    assert len(client.get("/api/pets?page_size=36").json()["items"]) == 30
+    login("B")
     assert client.post("/api/pets", json=payload()).status_code == 201
+    login("A")
+    assert client.delete(first + "?revision=2").status_code == 204
+    assert client.post("/api/pets", json=payload()).status_code == 201
+    assert client.get("/api/pets").json()["total"] == 31
+
+
+def test_creator_identity_and_frozen_account(client, db, login):
+    path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]
     owner = db.get(User, "A")
     owner.profile_setup_completed = False
     db.commit()
     login("B")
     assert client.get("/api/pets?q=Alice").json()["total"] == 0
-    assert client.get(second).json()["creator"] is None
+    assert client.get(path).json()["creator"] is None
     owner.deletion_frozen_at = datetime.now(timezone.utc)
     db.commit()
-    assert client.get(second).status_code == 404 and client.get("/api/pets").json()["total"] == 0
+    assert client.get(path).status_code == 404 and client.get("/api/pets").json()["total"] == 0
 
 
 def test_rejects_non_design_content(client, db, login):
     for bad in [{"name": "   "}, {"name": "x" * 33}, {"name": "x\u202ey"}, {"schema_version": 2},
-                {"user_id": "B"}, {"is_public": True}, {"config": DOG}, {"config": {"preset": "siamese"}},
+                {"user_id": "B"}, {"config": DOG}, {"config": {"preset": "siamese"}},
                 {"config": dict(CAT, rawPhoto="https://example.com")}, {"config": dict(CAT, coat="red")},
                 {"config": dict(CAT, bodyScale=500)}, {"config": dict(CAT, preset="constructor")}]:
         assert client.post("/api/pets", json={**payload(), **bad}).status_code == 422, bad
@@ -133,7 +149,7 @@ def test_rejects_non_design_content(client, db, login):
     assert db.query(Pet).count() == 0
 
 
-def test_private_space_companion(client, login):
+def test_owner_only_space_choice_on_public_pet(client, login):
     endpoint = "/api/pets/primary"
     login(None)
     assert client.get(endpoint).status_code == 401
@@ -149,15 +165,15 @@ def test_private_space_companion(client, login):
     response = client.get(endpoint)
     assert "no-store" in response.headers["cache-control"]
     assert response.json()["pet"]["config"] == CAT
-    assert client.get("/api/pets").json()["total"] == 0
+    assert client.get("/api/pets").json()["total"] == 2
     assert client.get("/api/pets?scope=mine&species=dog").json()["primary"]["id"] == cat["id"]
     assert client.get(path).json()["revision"] == 1
-    assert client.patch(path, json={"is_public": True, "revision": 1}).json()["is_primary"]
+    assert client.patch(path, json={"name": "Star", "revision": 1}).json()["is_primary"]
     login("B")
     assert select(cat, rev=2).status_code == 404
     assert client.get(endpoint).json()["pet"] is None
     assert not client.get(path).json()["is_primary"]
-    assert not client.get("/api/pets").json()["items"][0]["is_primary"]
+    assert all(not item["is_primary"] for item in client.get("/api/pets").json()["items"])
     login("A")
     assert select(cat, False).status_code == 409
     assert select(dog).json()["is_primary"]
@@ -166,7 +182,7 @@ def test_private_space_companion(client, login):
     assert not select(dog, False).json()["is_primary"]
     assert client.get(endpoint).json()["pet"] is None
     assert select(cat, rev=2).json()["is_primary"]
-    assert client.patch(path, json={"name": "Moon", "is_public": False, "revision": 2}).json()["is_primary"]
+    assert client.patch(path, json={"name": "Moon", "revision": 2}).json()["is_primary"]
     assert client.get(endpoint).json()["pet"]["name"] == "Moon"
     assert client.delete(path + "?revision=3").status_code == 204
     assert client.get(endpoint).json()["pet"] is None

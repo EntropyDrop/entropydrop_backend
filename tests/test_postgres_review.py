@@ -612,7 +612,6 @@ def test_pet_quota_and_revision_races(postgres, monkeypatch):
         db.add(models.User(id="owner", email="pet@example.test"))
         db.commit()
     monkeypatch.setattr(settings, "PET_LIMIT", 2)
-    monkeypatch.setattr(settings, "PET_PUBLIC_LIMIT", 1)
     config = dict(preset="siamese", ears="pointed", body="sleek", tail="high", muzzle="regular",
                   coat="#dfbf74", accent="#fffafa", pattern="point", eyes="#372507", accessory="bell",
                   accessoryColor="#de2c17", legScale=100, bodyScale=105)
@@ -639,12 +638,11 @@ def test_pet_quota_and_revision_races(postgres, monkeypatch):
     assert all(record["is_primary"] for record in selected)
     with Session(engine) as db:
         assert db.query(models.Pet).filter_by(user_id="owner", is_primary=True).one().id in ids
-    published = race(2, lambda i, db, owner: pets.update_pet(
-        ids[i], pets.PetChanges(revision=1, is_public=True), db, owner))
-    assert published.count("pet_public_limit") == 1
-    winner = next(record["id"] for record in published if isinstance(record, dict))
+    assert all(record["is_public"] and record["published_at"] for record in created if isinstance(record, dict))
+    winner = ids[0]
     edits = race(2, lambda i, db, owner: pets.update_pet(
-        winner, pets.PetChanges(revision=2, name=f"edit {i}"), db, owner))
+        winner, pets.PetChanges(revision=1, name=f"edit {i}"), db, owner))
     assert edits.count("pet_changed") == 1
     with Session(engine) as db:
-        assert db.query(models.Pet).filter_by(is_public=True).one().revision == 3
+        assert db.query(models.Pet).filter_by(is_public=True).count() == 2
+        assert db.get(models.Pet, winner).revision == 2

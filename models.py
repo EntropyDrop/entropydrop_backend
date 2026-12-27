@@ -242,8 +242,8 @@ class Pet(Base):
     schema_version = Column(Integer, nullable=False, default=1)
     is_primary = Column(Boolean, nullable=False, default=False, server_default=false())
     revision = Column(Integer, nullable=False, default=1)
-    is_public = Column(Boolean, nullable=False, default=False)
-    published_at = Column(DateTime(timezone=True))
+    is_public = Column(Boolean, nullable=False, default=True)
+    published_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(timezone.utc))
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
 

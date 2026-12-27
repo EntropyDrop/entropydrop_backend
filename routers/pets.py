@@ -94,7 +94,6 @@ class NewPet(PetInput):
 class PetChanges(PetInput):
     revision: Revision
     name: Name | None = None
-    is_public: bool | None = None
     config: dict | None = None
     schema_version: Literal[1] | None = None
 
@@ -109,11 +108,8 @@ class Like(PetInput):
 
 
 def usage(db, user_id):
-    total, public = db.query(func.count(Pet.id), func.count(Pet.id).filter(Pet.is_public.is_(True))).filter(
-        Pet.user_id == user_id
-    ).one()
-    return {"total": total, "public": public, "limit": settings.PET_LIMIT,
-            "public_limit": min(settings.PET_LIMIT, settings.PET_PUBLIC_LIMIT)}
+    total = db.query(func.count(Pet.id)).filter(Pet.user_id == user_id).scalar()
+    return {"total": total, "limit": settings.PET_LIMIT}
 
 
 def lock_owner(db, user_id):
@@ -253,9 +249,7 @@ def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends
 
 @router.patch("/{pet_id}")
 def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
-    if (data.config is None) != (data.schema_version is None) or all(
-        v is None for v in (data.name, data.config, data.is_public)
-    ):
+    if (data.config is None) != (data.schema_version is None) or (data.config is None and data.name is None):
         raise HTTPException(422, "invalid_pet")
     owner = lock_owner(db, user.id)
     pet = owned(db, owner.id, pet_id, data.revision)
@@ -264,15 +258,8 @@ def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), use
         pet.config = data.config
     if data.name is not None:
         pet.name = data.name
-    now = datetime.now(timezone.utc)
-    if data.is_public is not None and data.is_public != pet.is_public:
-        if data.is_public:
-            if usage(db, owner.id)["public"] >= settings.PET_PUBLIC_LIMIT:
-                raise HTTPException(409, "pet_public_limit")
-            # Hiding and republishing should not bump the design back to the top.
-            pet.published_at = pet.published_at or now
-        pet.is_public = data.is_public
-    pet.updated_at = now
+    # Saving edits never moves a design to the front of the discovery feed.
+    pet.updated_at = datetime.now(timezone.utc)
     pet.revision += 1
     count = db.query(PetLike).filter_by(pet_id=pet.id).count()
     result = describe(pet, owner, owner.id, count, False)
@@ -290,7 +277,7 @@ def delete_pet(pet_id: str, revision: Revision, db: Session = Depends(get_db), u
 
 @router.put("/{pet_id}/like")
 def set_like(pet_id: str, data: Like, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
-    # Lock the same pet as unpublish/delete. PUT is safe to repeat on a lost response.
+    # Lock the same pet as edits and deletion. PUT is safe to repeat on a lost response.
     pet = db.query(Pet).join(User, User.id == Pet.user_id).filter(
         Pet.id == pet_id, Pet.is_public.is_(True), User.deletion_frozen_at.is_(None)
     ).with_for_update(of=Pet).first()
