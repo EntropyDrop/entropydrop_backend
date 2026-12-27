@@ -5,7 +5,7 @@ The account API owns visibility, editing permissions, likes and quotas. The web 
 ## Storage
 
 - `pets` stores the editable design, owner, revision, visibility, provenance and license snapshot. The design accepts only the versioned fields below. Photos, image URLs, binary meshes and HTML have no place in the design payload. Previews render locally.
-- **My Pets** includes the owner's private and public designs. **Discover** shows public pets from other accounts. Guests see all public pets. Only confirmed display names appear. Frozen accounts are omitted. Only the owner may open private designs.
+- **My Pets** includes the owner's private and public designs. **Discover** shows all public pets, including the signed-in viewer's own designs. Only confirmed display names appear. Frozen accounts are omitted. Only the owner may open private designs.
 - Every save resulting in a private design requires active Pro membership, including manual and photo designs, copies, remixes, visibility switches, renames and edits. The API checks the current plan under the owner lock. Returning 403 `pet_private_pro_required` preserves the design, revision and primary selection. Expiration leaves private records hidden. Owners may still view, delete or explicitly publish them. This does not change the original license or restrict generation itself.
 - `PET_LIMIT=30` covers cats and dogs, public and private, together. Copies count as new pets. Creation locks the user row before counting, even for the first pet. The slot limit does not block updates or deletions. Private updates still require Pro. Deleting a pet frees one slot and removes its likes.
 - `pet_likes` has one primary key per pet and viewer. Likes do not consume save slots.

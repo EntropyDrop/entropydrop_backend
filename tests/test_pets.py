@@ -101,6 +101,9 @@ def test_public_creation_like_and_deletion(client, db, login):
     mine = client.get("/api/pets?scope=mine")
     assert "no-store" in mine.headers["cache-control"]
     assert mine.json()["usage"] == {"limit": 30, "total": 1}
+    discover = client.get("/api/pets?scope=discover").json()
+    assert discover["total"] == 1 and discover["items"][0]["id"] == item["id"]
+    assert discover["items"][0]["is_mine"] and discover["usage"] is None
     assert client.put(path + "/like", json={"liked": True}).status_code == 403
     for user in [None, "B"]:
         login(user)
@@ -121,7 +124,10 @@ def test_public_creation_like_and_deletion(client, db, login):
     assert client.get("/api/pets?scope=liked").json()["items"][0]["liked"]
     login("A")
     client.post("/api/pets", json=payload("Dot", "dog"))
-    assert client.get("/api/pets?page_size=1&order=popular").json()["total"] == 0
+    popular = client.get("/api/pets?page_size=1&order=popular").json()
+    assert popular["total"] == 2 and popular["items"][0]["id"] == item["id"]
+    assert popular["items"][0]["likes"] == 1 and not popular["items"][0]["liked"]
+    assert client.get("/api/pets?scope=liked").json()["total"] == 0
     assert client.get("/api/pets?scope=mine&page_size=1&order=popular").json()["items"][0]["likes"] == 1
     edited = client.patch(path, json={"revision": 1, "config": dict(CAT, bodyScale=115),
                                       "name": "Renamed", "schema_version": 1}).json()
@@ -209,6 +215,7 @@ def test_private_edits_first_publication_and_primary_withdrawal(client, db, logi
     assert item["license"]["code"] == "original-work" and item["license"]["public_license"] is None
     assert item["license"]["granted_at"] and item["license"]["version"] == licenses.LICENSE_VERSION
     assert client.get("/api/pets?scope=mine").json()["items"][0]["id"] == item["id"]
+    assert client.get("/api/pets?scope=discover").json()["total"] == 0
     assert client.put(path + "/primary", json={"revision": 1, "primary": True}).status_code == 403
     for key in (None, "B"):
         login(key)
@@ -242,7 +249,7 @@ def test_private_edits_first_publication_and_primary_withdrawal(client, db, logi
     republished = client.patch(path, json={"revision": 4, "name": "Sun", "is_public": True}).json()
     assert not republished["is_primary"] and republished["published_at"] == public["published_at"]
     assert republished["license"] == public["license"]
-    assert client.get("/api/pets").json()["total"] == 0
+    assert client.get("/api/pets").json()["items"][0]["id"] == item["id"]
     login(None)
     assert client.get("/api/pets").json()["total"] == 1
 
@@ -264,8 +271,9 @@ def test_public_edit_requires_grant_and_preserves_snapshot_when_hidden_or_delete
     child_path = "/api/pets/" + derived["id"]
     assert derived["parent_id"] == source["id"] and derived["source_type"] == "human-edited"
     assert derived["license"]["code"] == derived["license"]["public_license"] == "cc-by-nc-4.0"
-    assert client.get("/api/pets").json()["items"][0]["id"] == source["id"]
-    assert client.get("/api/pets").json()["total"] == 1
+    discover = client.get("/api/pets").json()
+    assert discover["total"] == 2
+    assert {pet["id"]: pet["is_mine"] for pet in discover["items"]} == {source["id"]: False, derived["id"]: True}
     login("A")
     set_plan(db, db.get(User, "A"), "active")
     assert client.patch(path, json={"revision": 2, "is_public": False}).status_code == 200
@@ -415,7 +423,9 @@ def test_thirty_shared_slots_per_account(client, db, login):
     login("A")
     assert client.delete(first + "?revision=2").status_code == 204
     assert client.post("/api/pets", json=payload()).status_code == 201
-    assert client.get("/api/pets").json()["total"] == 1
+    discover = client.get("/api/pets?page_size=36").json()
+    assert discover["total"] == 30
+    assert sum(pet["is_mine"] for pet in discover["items"]) == 29
     login(None)
     assert client.get("/api/pets").json()["total"] == 30
 
@@ -460,7 +470,9 @@ def test_owner_only_space_choice_on_public_pet(client, login):
     response = client.get(endpoint)
     assert "no-store" in response.headers["cache-control"]
     assert response.json()["pet"]["config"] == CAT
-    assert client.get("/api/pets").json()["total"] == 0
+    discover = client.get("/api/pets").json()
+    assert discover["total"] == 2 and discover["primary"] is None
+    assert [pet["id"] for pet in discover["items"] if pet["is_primary"]] == [cat["id"]]
     assert client.get("/api/pets?scope=mine&species=dog").json()["primary"]["id"] == cat["id"]
     assert client.get(path).json()["revision"] == 1
     assert client.patch(path, json={"name": "Star", "revision": 1}).json()["is_primary"]

@@ -197,8 +197,6 @@ def list_pets(
         query = query.filter(Pet.is_public.is_(True))
         if scope == "liked":
             query = query.filter(Pet.id.in_(select(PetLike.pet_id).where(PetLike.user_id == uid)))
-        elif uid:
-            query = query.filter(Pet.user_id != uid)
     if species:
         query = query.filter(Pet.species == species)
     if term := q.strip():
