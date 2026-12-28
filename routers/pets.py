@@ -262,28 +262,32 @@ def set_primary(pet_id: str, data: PrimaryChoice, db: Session = Depends(get_db),
     return result
 
 
+def visible_pet(pet_id, uid):
+    return and_(Pet.id == pet_id, or_(Pet.is_public.is_(True), Pet.user_id == uid))
+
+
 @router.get("/{pet_id}")
 def get_pet(pet_id: str, db: Session = Depends(get_db), viewer: User | None = Depends(auth.get_current_user_optional)):
     uid = viewer.id if viewer else None
-    row = cards(db, uid).filter(Pet.id == pet_id, or_(Pet.is_public.is_(True), Pet.user_id == uid)).first()
+    # The photo belongs to the saved pet. A copy can share its job ID without inheriting the image.
+    has_reference = select(PetReferenceImage.pet_id).where(PetReferenceImage.pet_id == Pet.id).exists()
+    row = cards(db, uid).add_columns(has_reference).filter(visible_pet(pet_id, uid)).first()
     if not row:
         raise HTTPException(404, "pet_unavailable")
-    pet, user, count, liked, parent = row
+    pet, user, count, liked, parent, has_photo = row
     result = describe(pet, user, uid, count, liked, parent)
-    if pet.user_id == uid and pet.photo_job_id:
-        # The public card format deliberately reveals nothing about the owner's photo.
-        if db.query(PetReferenceImage.pet_id).filter_by(pet_id=pet.id).first():
-            result["has_reference"] = True
+    if pet.source_type == "image-to-pet" and has_photo:
+        result["has_reference"] = True
     return result
 
 
 @router.get("/{pet_id}/reference", response_class=Response,
             responses={200: {"content": {"image/jpeg": {}}}})
-def get_reference(pet_id: str, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+def get_reference(pet_id: str, db: Session = Depends(get_db), viewer: User | None = Depends(auth.get_current_user_optional)):
+    uid = viewer.id if viewer else None
     row = db.query(PetReferenceImage.jpeg).join(Pet, Pet.id == PetReferenceImage.pet_id).join(
         User, Pet.user_id == User.id
-    ).filter(Pet.id == pet_id, Pet.user_id == user.id, Pet.source_type == "image-to-pet",
-             User.deletion_frozen_at.is_(None)).first()
+    ).filter(visible_pet(pet_id, uid), Pet.source_type == "image-to-pet", User.deletion_frozen_at.is_(None)).first()
     if not row:
         raise HTTPException(404, "pet_unavailable", headers={"Cache-Control": "private, no-store"})
     return Response(row.jpeg, media_type="image/jpeg", headers={

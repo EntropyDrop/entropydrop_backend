@@ -26,6 +26,7 @@ Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations 
 | GET /api/pets/primary | Authentication required. Returns `owner_id` and a minimal `pet` with id, name, species, config, schema_version, revision and `is_public: true`, or null. |
 | PUT /api/pets/{id}/primary | Owner only. Send `primary` (boolean) and the current revision. Selecting a private pet returns 403 `private_pet`. Returns `is_primary` and the selected `primary` summary or null. A stale deselect can only affect its target. |
 | GET /api/pets/{id} | Returns one visible design. Never cache across accounts. |
+| GET /api/pets/{id}/reference | Returns a processed JPEG to anyone who can view the pet. Returns 404 if missing or hidden. |
 | POST /api/pets | Send `name`, `species`, `schema_version: 1`, the complete `config` and an explicit boolean `is_public`. See below for source fields. Creates a design at revision 1. |
 | PATCH /api/pets/{id} | Send `revision` and one or more of `name` (alias `title`), `is_public`, or `config` together with `schema_version`. A private draft has no `published_at` until its first publication. Later edits and republishing preserve that date. |
 | DELETE /api/pets/{id}?revision=N | Permanently removes the pet and likes. Returns 204. |
@@ -70,11 +71,13 @@ Run `python -m pytest tests/test_pets.py` for the API checks. Set `PET_FRONTEND_
 
 ## Photo generation
 
-Upgrade the account database through `7e20c67bd05e` before updating the background
-service, then the API and website. This adds a separate `pet_reference_images`
-table keyed by pet ID. Existing jobs keep their original saving and visibility
-choices. There are no original photos to recover from older receipts. On rollback
-drain pending jobs and leave the table in place. Downgrade deletes stored photos.
+Migration `7e20c67bd05e` stores processed photos in `pet_reference_images`
+keyed by pet ID. Reference visibility follows the pet at read time for every
+stored photo, including those saved before this change. No additional migration
+or backfill is needed. Receipts created without retention contain no recoverable
+photo. Deploy the client that submits `public_license_consent` before enforcing
+it on the API. On rollback drain pending jobs and leave the table in place.
+Downgrading `7e20c67bd05e` deletes stored photos.
 
 ### Production preparation
 
@@ -130,8 +133,8 @@ queue defaults to loopback port 16379. Keep its tunnel separate from production.
 ### Requests and receipts
 
 The signed-in generator submits a multipart POST to `/api/pets/photo-jobs` with a
-client-generated UUID `request_id`, `file`, `auto_save=true`, `retain_reference=true` and an explicit boolean
-`is_public`. The whole HTTP body
+client-generated UUID `request_id`, `file`, `auto_save=true`, `retain_reference=true`,
+and explicit booleans `is_public` and `public_license_consent`. The whole HTTP body
 must fit in 512 KiB. As in skin generation, the browser fits a JPEG, PNG or WebP
 on a white 768 × 768 canvas, preserving the aspect ratio and centering the photo.
 It sends a JPEG of at most 480 KiB. The API accepts only single-frame JPEG, PNG
@@ -145,18 +148,27 @@ sanitized JPEG is staged in memory until settlement (up to 990 seconds). The ser
 commits the reference only with the successful design. Failures discard the copy.
 No camera file, image URL or reference data is included in the job result.
 
-Only the owner's `GET /api/pets/{id}` response includes `has_reference: true`
-when an image is available. Authenticated `GET /api/pets/{id}/reference` returns
-the JPEG with private, no-store caching. Other accounts and missing photos receive
-404. Public visibility, remixes, copies and Space companions never grant access.
-Deleting the pet or account deletes the stored image via the pet foreign key.
+`GET /api/pets/{id}` includes `has_reference: true` only when the viewer can see
+the photo. The image endpoint `GET /api/pets/{id}/reference` checks access again
+before returning the JPEG with `Cache-Control: private, no-store`. Anyone,
+including signed-out visitors, can view a public pet's reference image. Only
+the owner can view a private pet's image. Changing the pet's visibility takes
+effect on the next request. Missing or inaccessible images and frozen accounts
+return 404. The photo belongs to the original saved pet and never transfers
+to a copy or remix. Deleting the pet or account deletes the stored image via
+the pet foreign key.
 
 With `auto_save=true`, a successful job creates one design in My Pets. A public
 choice also publishes the design to Discover with the CC BY-NC 4.0 grant described
-above. The API rejects missing visibility with 422 `invalid_pet` and a full library
+above. A new public auto-save requires `public_license_consent=true`. The
+client explains that the reference image will also be public and that the
+license applies only to the pet design. Missing or declined consent returns
+400 `pet_public_consent_required` before any charge or queue operation.
+Retries preserve the original choices.
+The API rejects missing visibility with 422 `invalid_pet` and a full library
 with 409 `pet_limit` before charging. Private generation requires active Pro and
 otherwise returns 403 `pet_private_pro_required`. The name combines the species and
-the last four characters of the new pet ID. Photos and job receipts stay private.
+the last four characters of the new pet ID. Job receipts stay private.
 
 Omitting `auto_save` or setting it to false preserves the preview-only workflow.
 In that case `is_public` is an optional preference for a later manual save. The

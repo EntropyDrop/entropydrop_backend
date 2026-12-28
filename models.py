@@ -630,7 +630,7 @@ from space.account_models import SpaceCreditAuthorization, SpaceCreditReservatio
 
 
 class PetPhotoJob(Base):
-    """An account-private generation receipt. Image bytes only live on the short-lived queue."""
+    """A private receipt. Retained photos live separately on the original pet."""
     __tablename__ = "pet_photo_jobs"
     __table_args__ = (
         UniqueConstraint("user_id", "request_id", name="uq_pet_photo_request"),

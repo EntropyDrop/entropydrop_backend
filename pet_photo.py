@@ -243,7 +243,11 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
                      db: Session = Depends(get_db), user: User = Depends(auth.get_current_user),
                      is_public: Annotated[bool | None, Form(description="Pet visibility, required for auto_save")] = None,
                      auto_save: Annotated[bool, Form(description="Save the generated pet to My Pets")] = False,
-                     retain_reference: Annotated[bool, Form(description="Keep the submitted reference for the owner")] = False):
+                     retain_reference: Annotated[bool, Form(description="Keep the processed reference with the pet")] = False,
+                     public_license_consent: Annotated[bool, Form(
+                         description="Consent to display the pet and any retained reference publicly. "
+                                     "CC BY-NC 4.0 applies to the pet design only."
+                     )] = False):
     # Validate/decode before taking the balance lock. Never enqueue original metadata.
     if retain_reference and not auto_save:
         raise HTTPException(422, "reference_requires_auto_save")
@@ -266,6 +270,9 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
     if auto_save:
         if is_public is None:
             raise HTTPException(422, "invalid_pet")
+        # A replay returns its original receipt above. Only a new public save grants a license.
+        if is_public and not public_license_consent:
+            raise HTTPException(400, "pet_public_consent_required")
         require_create_access(db, owner, is_public)
     elif is_public is not None:
         require_save_access(owner, is_public)

@@ -37,7 +37,8 @@ def image(size=(768, 768)):
     return stream.getvalue()
 
 
-def submit(client, request_id=None, content=None, *, is_public=None, auto_save=None, retain_reference=None):
+def submit(client, request_id=None, content=None, *, is_public=None, auto_save=None, retain_reference=None,
+           public_license_consent=None):
     data = {"request_id": str(request_id or uuid4())}
     if is_public is not None:
         data["is_public"] = str(is_public).lower()
@@ -45,6 +46,8 @@ def submit(client, request_id=None, content=None, *, is_public=None, auto_save=N
         data["auto_save"] = str(auto_save).lower()
     if retain_reference is not None:
         data["retain_reference"] = str(retain_reference).lower()
+    if public_license_consent is not None:
+        data["public_license_consent"] = str(public_license_consent).lower()
     return client.post(URL, data=data,
                        files={"file": ("private-pet.png", image() if content is None else content, "image/png")})
 
@@ -212,7 +215,9 @@ def test_photo_request_requires_id_and_file_with_optional_visibility():
     content = schema["paths"][URL]["post"]["requestBody"]["content"]
     name = content["multipart/form-data"]["schema"]["$ref"].split("/")[-1]
     form = schema["components"]["schemas"][name]
-    assert set(form["properties"]) == {"request_id", "file", "is_public", "auto_save", "retain_reference"}
+    assert set(form["properties"]) == {"request_id", "file", "is_public", "auto_save", "retain_reference",
+                                       "public_license_consent"}
+    assert form["properties"]["public_license_consent"]["default"] is False
     assert form["properties"]["retain_reference"]["default"] is False
     assert form["properties"]["auto_save"]["default"] is False
     assert set(form["required"]) == {"request_id", "file"}
@@ -350,13 +355,26 @@ def test_photo_visibility_is_an_owner_only_save_preference(client, db, queue, lo
     assert client.get("/api/pets").json()["items"] == []
 
 
+@pytest.mark.parametrize("consent", [None, False])
+@pytest.mark.parametrize("plan", ["free", "active"])
+def test_public_auto_save_needs_consent_before_charge_or_dispatch(client, db, queue, plan, consent):
+    set_plan(db, queue.owner, plan)
+    response = submit(client, auto_save=True, is_public=True, retain_reference=True, public_license_consent=consent)
+    assert response.status_code == 400 and response.json()["detail"] == "pet_public_consent_required"
+    assert queue.owner.credits == 20
+    assert not db.query(CreditLog).count() and not db.query(PetPhotoJob).count()
+    assert not db.query(Pet).count() and not db.query(PetReferenceImage).count()
+    queue.workers.assert_not_called()
+    queue.redis.pipeline.assert_not_called()
+
+
 def test_auto_save_requires_visibility_and_space_before_charging(client, db, queue, monkeypatch):
     monkeypatch.setattr(config.settings, "PET_LIMIT", 1)
     missing = submit(client, auto_save=True)
     assert missing.status_code == 422 and missing.json()["detail"] == "invalid_pet"
     assert_private_pro_required(submit(client, auto_save=True, is_public=False))
     assert client.post("/api/pets", json=payload()).status_code == 201
-    full = submit(client, auto_save=True, is_public=True)
+    full = submit(client, auto_save=True, is_public=True, public_license_consent=True)
     assert full.status_code == 409 and full.json()["detail"] == "pet_limit"
     assert queue.owner.credits == 20 and not db.query(CreditLog).count() and not db.query(PetPhotoJob).count()
     queue.workers.assert_not_called()
@@ -371,7 +389,7 @@ def test_auto_save_requires_visibility_and_space_before_charging(client, db, que
 def test_auto_save_creates_one_pet_with_the_selected_visibility_and_license(
         client, db, queue, login, plan, is_public, species):
     set_plan(db, queue.owner, plan)
-    job = submit(client, auto_save=True, is_public=is_public).json()
+    job = submit(client, auto_save=True, is_public=is_public, public_license_consent=is_public).json()
     assert job["status"] == "pending" and job["saved_pet_id"] is None
     assert submit(client, job["request_id"], auto_save=False, is_public=not is_public).json() == job
     if plan == "active" and is_public:
@@ -412,10 +430,10 @@ def test_auto_save_creates_one_pet_with_the_selected_visibility_and_license(
 
 
 @pytest.mark.parametrize("public", [True, False])
-def test_reference_belongs_only_to_original_owner_and_is_removed_with_pet(client, db, login, queue, sweep, public):
+def test_reference_visibility_and_removal(client, db, login, queue, sweep, public):
     if not public:
         set_plan(db, queue.owner, "active")
-    job = submit(client, auto_save=True, is_public=public, retain_reference=True).json()
+    job = submit(client, auto_save=True, is_public=public, retain_reference=True, public_license_consent=public).json()
     [worker, reference] = queue.redis.pipeline.return_value.set.call_args_list
     assert worker.args[0] == photo.INPUT_PREFIX + job["id"]
     key, jpeg = reference.args
@@ -442,10 +460,16 @@ def test_reference_belongs_only_to_original_owner_and_is_removed_with_pet(client
     assert "has_reference" not in client.get(URL).text
     assert db.query(PetReferenceImage).count() == 1
     assert db.query(CreditLog).one().amount == -5
-    for viewer, code in (("B", 404), (None, 401)):
+    for viewer in ("B", None):
         login(viewer)
-        assert "has_reference" not in client.get(path).text
-        assert client.get(path + "/reference").status_code == code
+        detail = client.get(path)
+        result = client.get(path + "/reference")
+        assert result.headers["cache-control"] == "private, no-store"
+        if public:
+            assert detail.json()["has_reference"] is True
+            assert result.status_code == 200 and result.content == jpeg
+        else:
+            assert detail.status_code == result.status_code == 404
     login("A")
     assert client.patch(path, json={"revision": 1, "name": "Sky"}).json()["has_reference"]
     assert client.delete(path + "?revision=2").status_code == 204
@@ -454,10 +478,64 @@ def test_reference_belongs_only_to_original_owner_and_is_removed_with_pet(client
     assert client.get(URL).json()["items"][0]["saved_pet_id"] is None
 
 
+@pytest.fixture
+def existing_photo(db, login):
+    # Seed an earlier saved pet without running the current submission flow.
+    pet = Pet(user_id="A", species="cat", name="Sky", config=CAT, source_type="image-to-pet",
+              photo_job_id="older", is_public=True, license=licenses.LICENSE_CC_BY_NC_4)
+    db.add(pet)
+    db.flush()
+    db.add(PetPhotoJob(id=pet.photo_job_id, user_id=pet.user_id, request_id=str(uuid4()), status="completed",
+                       license=licenses.LICENSE_CC_BY_NC_4, is_public=True, auto_save=True, saved_pet_id=pet.id,
+                       credits_charged=5, pro_priority=False, result={"species": "cat", "config": CAT}))
+    db.add(PetReferenceImage(pet_id=pet.id, jpeg=b"existing photo"))
+    db.commit()
+    return "/api/pets/" + pet.id
+
+
+@pytest.mark.parametrize("keep_receipt", [True, False])
+def test_existing_reference_follows_live_pet_visibility_and_freeze(client, db, login, existing_photo, keep_receipt):
+    path = existing_photo
+    if not keep_receipt:
+        db.delete(db.get(PetPhotoJob, "older"))
+        db.commit()
+    owner = db.get(User, "A")
+    set_plan(db, owner, "active")
+    login(None)
+    assert client.get(path).json()["has_reference"]
+    assert client.get(path + "/reference").content == b"existing photo"
+    login("A")
+    assert client.patch(path, json={"revision": 1, "is_public": False}).json()["has_reference"]
+    assert client.get(path + "/reference").status_code == 200
+    for viewer in (None, "B"):
+        login(viewer)
+        assert client.get(path).status_code == client.get(path + "/reference").status_code == 404
+    login("A")
+    assert client.patch(path, json={"revision": 2, "is_public": True}).json()["has_reference"]
+    login(None)
+    assert client.get(path + "/reference").status_code == 200
+    owner.deletion_frozen_at = datetime.now(timezone.utc)
+    db.commit()
+    for viewer in (None, "A", "B"):
+        login(viewer)
+        assert client.get(path).status_code == client.get(path + "/reference").status_code == 404
+
+
+def test_copy_does_not_inherit_the_original_photo(client, db, existing_photo):
+    job = db.query(PetPhotoJob).one()
+    for source in ({"parent_id": job.saved_pet_id}, {"photo_job_id": job.id}):
+        copy = client.post("/api/pets", json={**payload(), **source})
+        assert copy.status_code == 201
+        path = "/api/pets/" + copy.json()["id"]
+        assert "has_reference" not in client.get(path).json()
+        assert client.get(path + "/reference").status_code == 404
+    assert client.get(existing_photo + "/reference").content == b"existing photo"
+
+
 def test_reference_requires_auto_save_and_is_discarded_on_failure(client, db, queue, sweep):
     assert submit(client, retain_reference=True).status_code == 422
     assert db.query(CreditLog).count() == 0
-    job = submit(client, auto_save=True, is_public=True, retain_reference=True).json()
+    job = submit(client, auto_save=True, is_public=True, retain_reference=True, public_license_consent=True).json()
     queue.task.get_status.return_value = "failed"
     sweep()
     assert queue.owner.credits == 20 and db.query(PetReferenceImage).count() == 0
@@ -466,7 +544,7 @@ def test_reference_requires_auto_save_and_is_discarded_on_failure(client, db, qu
 
 def test_background_auto_save_without_polling_respects_later_edits_and_deletion(client, db, queue, sweep):
     set_plan(db, queue.owner, "active")
-    job = submit(client, auto_save=True, is_public=True).json()
+    job = submit(client, auto_save=True, is_public=True, public_license_consent=True).json()
     queue.task.get_status.return_value = "finished"
     queue.task.return_value.return_value = {"species": "cat", "config": CAT}
     sweep()
@@ -495,7 +573,8 @@ def test_background_auto_save_without_polling_respects_later_edits_and_deletion(
 def test_auto_save_rechecks_eligibility_at_settlement_and_refunds_once(client, db, queue, sweep, monkeypatch, reason):
     monkeypatch.setattr(config.settings, "PET_LIMIT", 1)
     set_plan(db, queue.owner, "active")
-    job = submit(client, auto_save=True, is_public=reason != "pet_private_pro_required").json()
+    public = reason != "pet_private_pro_required"
+    job = submit(client, auto_save=True, is_public=public, public_license_consent=public).json()
     if reason == "pet_limit":
         assert client.post("/api/pets", json=payload()).status_code == 201
     elif reason == "pet_private_pro_required":

@@ -686,7 +686,7 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch, fini
 
     receipts = parallel(lambda db, user: photo.create_photo_job(
         request_id, UploadFile(BytesIO(buffer.getvalue())), db, user, is_public=True, auto_save=True,
-        retain_reference=True))
+        retain_reference=True, public_license_consent=True))
     assert len({item["id"] for item in receipts}) == 1
     assert all(item["license"]["code"] == "cc-by-nc-4.0" for item in receipts)
     enqueue.assert_called_once()
