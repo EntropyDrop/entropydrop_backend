@@ -1,4 +1,4 @@
-"""V2 sprite transfers are short-lived capabilities, separate from saved designs."""
+"""V2 and V3 sprite transfers are short-lived capabilities, separate from saved designs."""
 from datetime import datetime, timezone
 from io import BytesIO
 import re
@@ -15,10 +15,14 @@ from test_pets import login, payload, set_plan
 PNG = {"Content-Type": "image/png"}
 
 
-def sheet():
-    # Construct all 74 required V2 cells independently of the server's layout.
-    image = Image.new("RGBA", (1536, 2288), (15, 29, 70, 0))
-    for y, count in enumerate((6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8)):
+def sheet(version=2):
+    # Construct all 74 V2 or 77 V3 cells independently of the server's layout.
+    counts = {
+        2: (6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8),
+        3: (4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 4, 4, 4, 4, 4, 4),
+    }[version]
+    image = Image.new("RGBA", (1536, 208 * len(counts)), (15, 29, 70, 0))
+    for y, count in enumerate(counts):
         for x in range(count):
             image.paste((170, x, y, 191), (x * 192 + 8, y * 208 + 8, x * 192 + 24, y * 208 + 24))
     image.paste((30, 90, 200, 255), (1160, 8, 1176, 24))
@@ -33,9 +37,9 @@ def png(image):
     return result.getvalue()
 
 
-@pytest.fixture(scope="module")
-def atlas():
-    return png(sheet())
+@pytest.fixture(scope="module", params=[2, 3], ids=["v2", "v3"])
+def atlas(request):
+    return png(sheet(request.param))
 
 
 @pytest.fixture
@@ -88,11 +92,15 @@ def test_public_preview_and_install(client, login, atlas, cache):
     assert "no-store" in preview.headers["Cache-Control"]
     assert preview.content[12:16] == b"VP8L" and b"excluded metadata" not in preview.content
     assert client.get("/skin" + url).content == preview.content
-    with Image.open(BytesIO(preview.content)) as result:
-        assert result.size == (1536, 2288) and result.n_frames == 1
+    with Image.open(BytesIO(atlas)) as original, Image.open(BytesIO(preview.content)) as result:
+        assert result.size == original.size and result.n_frames == 1
         assert result.getpixel((0, 0)) == (0, 0, 0, 0)
         assert result.getpixel((8, 8)) == (170, 0, 0, 191)
         assert result.getpixel((1160, 8)) == (30, 90, 200, 255)
+        if original.height == 3536:
+            for row in range(11, 17):
+                assert result.getpixel((3 * 192 + 8, row * 208 + 8)) == (170, 3, row, 191)
+                assert result.getpixel((4 * 192 + 8, row * 208 + 8)) == (0, 0, 0, 0)
     cache.clear()  # Redis expired the keys.
     assert client.get(url).status_code == 404
 
@@ -134,8 +142,9 @@ def test_revocation(client, login, db, cache, change, atlas):
     assert response.status_code == {"edit": 409, "revoke": 403}.get(change, 404)
 
 
-def test_invalid_atlas(client, login, cache, atlas):
+def test_invalid_atlas(client, login, cache):
     path = create(client, is_public=True) + "?revision=1"
+    atlas = png(sheet())
     assert client.post(path, content=atlas).status_code == 415
     missing = sheet()
     missing.paste((0, 0, 0, 0), (1160, 8, 1176, 24))
@@ -151,6 +160,33 @@ def test_invalid_atlas(client, login, cache, atlas):
         assert response.status_code == 422, response.text
         assert response.json()["detail"] == "invalid_codex_atlas"
     assert not cache
+
+
+@pytest.mark.parametrize("row,column,used", [
+    (0, 6, True), (0, 4, False), (1, 7, False), (9, 7, True), (10, 7, True),
+    (11, 0, True), (16, 3, True), (16, 4, False),
+])
+def test_invalid_v3_cells(client, login, cache, row, column, used):
+    path = create(client, is_public=True) + "?revision=1"
+    image = sheet(3)
+    x, y = column * 192, row * 208
+    if used:
+        image.paste((0, 0, 0, 0), (x, y, x + 192, y + 208))
+    else:
+        image.putpixel((x, y), (0, 0, 0, 1))
+    response = client.post(path, headers=PNG, content=png(image))
+    assert response.status_code == 422 and response.json()["detail"] == "invalid_codex_atlas"
+    assert not cache
+
+
+def test_transfers_preserve_both_layouts_for_one_revision(client, login, cache):
+    path = create(client, is_public=True)
+    v2 = issue(client, path, png(sheet(2)))
+    v3 = issue(client, path, png(sheet(3)))
+    assert v2 != v3 and len(cache) == 2
+    for url, height in ((v2, 2288), (v3, 3536)):
+        with Image.open(BytesIO(client.get(url).content)) as result:
+            assert result.size == (1536, height)
 
 
 def test_upload_limit_is_scoped(client, login, cache):

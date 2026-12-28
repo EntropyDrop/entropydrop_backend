@@ -21,7 +21,11 @@ from rate_limit import limiter
 router = APIRouter()
 TTL_SECONDS = 600
 MAX_TRANSFERS = 64
-COLUMNS_USED = (6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8)
+# Leading occupied cells per row, plus a separate neutral pose at (row 0, col 6).
+ATLAS_LAYOUTS = {
+    (1536, 2288): (6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8),  # V2
+    (1536, 3536): (4,) * 9 + (8, 8) + (4,) * 6,  # V3, including six extra travel directions
+}
 NO_STORE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 # Bound full-resolution decoder/encoder allocations even during concurrent uploads.
 _encoders = BoundedSemaphore(2)
@@ -40,8 +44,8 @@ return 1
 """
 
 
-def _validate_cells(alpha: Image.Image):
-    for row, count in enumerate(COLUMNS_USED):
+def _validate_cells(alpha: Image.Image, columns_used: tuple[int, ...]):
+    for row, count in enumerate(columns_used):
         for column in range(8):
             x, y = column * 192, row * 208
             cell = alpha.crop((x, y, x + 192, y + 208))
@@ -54,14 +58,15 @@ def _validate_cells(alpha: Image.Image):
 def _webp(data: bytes) -> bytes:
     try:
         with Image.open(BytesIO(data), formats=["PNG"]) as incoming:
-            if (incoming.size != (1536, 2288) or incoming.mode != "RGBA"
+            layout = ATLAS_LAYOUTS.get(incoming.size)
+            if (layout is None or incoming.mode != "RGBA"
                     or incoming.get_format_mimetype() != "image/png"):
                 raise HTTPException(422, "invalid_codex_atlas")
             incoming.verify()
         with Image.open(BytesIO(data), formats=["PNG"]) as image:
             image.load()
             alpha = image.getchannel("A")
-            _validate_cells(alpha)
+            _validate_cells(alpha, layout)
             # No reference photos, PNG metadata, or RGB payload in transparent pixels.
             image.info.clear()
             image.paste((0, 0, 0, 0), mask=alpha.point([255] + [0] * 255))
@@ -86,6 +91,7 @@ def _current_pet(db: Session, pet_id: str):
 def _key(pet, token: str) -> str:
     # Re-read this state for every GET so an edit, withdrawal or owner change
     # invalidates the URL. Don't put the actual bearer token in Redis keys.
+    # The cache key schema stays at v2 for both atlas sizes so in-flight links keep working.
     state = f"{pet.id}:{pet.user_id}:{pet.revision}:{pet.is_public}:{pet.public_license}:{token}"
     return "{pet-codex}:v2:" + hashlib.sha256(state.encode()).hexdigest()
 

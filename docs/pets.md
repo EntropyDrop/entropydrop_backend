@@ -27,7 +27,7 @@ Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Saved desi
 | PUT /api/pets/{id}/primary | Owner only. Send `primary` (boolean) and the current revision. Selecting a private pet returns 403 `private_pet`. Returns `is_primary` and the selected `primary` summary or null. A stale deselect can only affect its target. |
 | GET /api/pets/{id} | Returns one visible design. Never cache across accounts. |
 | GET /api/pets/{id}/reference | Returns a processed JPEG to anyone who can view the pet. Returns 404 if missing or hidden. |
-| POST /api/pets/{id}/codex?revision=N | Submit a rendered V2 atlas as raw `image/png`. Returns 201 with `token` and `expires_in` (600 seconds). |
+| POST /api/pets/{id}/codex?revision=N | Submit a rendered V2 or V3 atlas as raw `image/png`. Returns 201 with `token` and `expires_in` (600 seconds). |
 | GET /api/pets/{id}/codex/{token}.webp | Reads the install image with a temporary bearer URL. Returns 200 `image/webp` directly or 404 when expired or revoked. |
 | POST /api/pets | Send `name`, `species`, `schema_version: 1`, the complete `config` and an explicit boolean `is_public`. See below for source fields. Creates a design at revision 1. |
 | PATCH /api/pets/{id} | Send `revision` and one or more of `name` (alias `title`), `is_public`, or `config` together with `schema_version`. A private draft has no `published_at` until its first publication. Later edits and republishing preserve that date. |
@@ -42,9 +42,18 @@ On 409, inspect detail. For `pet_changed`, reopen the latest revision or save a 
 
 Render the saved design in the browser. The owner may export their own pet. Other visitors, including guests, may export a public design with an explicit CC BY-NC 4.0 grant. Keep attribution in the installation description. The export does not change the pet, consume a save slot or grant access to the reference photo. A stale revision returns 409 `pet_changed`.
 
-POST a static RGBA PNG of at most 2 MiB, exactly 1536 × 2288. Each 192 × 208 cell contains one frame. From row zero the used column counts are 6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8. Row zero also uses column six for neutral gaze. The 16 directional gaze cells fill rows nine and ten. Unused cells must be transparent. The API checks layout and occupancy, strips metadata, clears RGB in transparent pixels and encodes a lossless WebP. It cannot verify that client-supplied artwork matches the saved design. Every export gets a fresh 128-bit token. A transfer never replaces another visitor's image.
+POST a static RGBA PNG of at most 2 MiB. The API selects the layout from the image dimensions. Each cell measures 192 × 208 pixels. Rows and columns start at zero.
 
-Use an absolute HTTPS URL to the image endpoint as the URL-encoded `imageUrl` in `codex://pets/install` with `name` and `spriteVersionNumber=2`. See the [desktop install link parameters](https://learn.chatgpt.com/docs/app/commands#pets). Avoid redirects. Preview and confirmation can each request the same URL without browser cookies. Anyone holding this URL can read that image until expiry. Share the regular pet page instead. Each read checks the current owner, revision, visibility, public grant and account freeze state. Changes cannot remove a copy already installed.
+| Layout | Dimensions | Animation frames | Occupied cells including gaze |
+| --- | --- | --- | --- |
+| V2 | 1536 × 2288 | Rows 0–8 use the first 6, 8, 8, 4, 5, 8, 6, 6 and 6 cells respectively. | 74 |
+| V3 | 1536 × 3536 | Rows 0–8 and 11–16 use the first four cells each. The final six rows add vertical and diagonal travel. | 77 |
+
+Both layouts use row 0, column 6 for neutral gaze and all of rows 9 and 10 for the 16 directional gaze poses. Unused cells must be transparent. The API checks layout and occupancy, strips metadata, clears RGB in transparent pixels and encodes a lossless WebP. It cannot verify that client-supplied artwork matches the saved design. Every export gets a fresh 128-bit token. A transfer never replaces another visitor's image.
+
+Use a direct HTTPS URL to the image endpoint. For V2, pass the URL as the encoded `imageUrl` in `codex://pets/install` with `name` and `spriteVersionNumber=2`. The [desktop install link](https://learn.chatgpt.com/docs/app/commands#pets) accepts only sprite versions 1 and 2. For V3, use the WebP with a local `pet.json` manifest containing `spriteVersionNumber: 3`. An [installation request in a new chat](https://learn.chatgpt.com/docs/app/commands#chats) can carry both the temporary URL and the manifest for the user to review and send.
+
+Preview and confirmation can each request the same URL without browser cookies. Anyone holding this URL can read that image until expiry. Share the regular pet page instead. Each read checks the current owner, revision, visibility, public grant and account freeze state. Changes cannot remove a copy already installed.
 
 Redis stores the encoded transfers with a ten-minute TTL, capped at 64 concurrent images of at most 2 MiB each. It uses the API's existing Redis service. Expiration does not control external backups or proxy logs. Keep transfer paths out of upstream access logs and caches. No database migration is required. The Nginx and app body-size exceptions apply only to the upload path. A saturated transfer cache returns 429. Redis outages or busy encoders return 503. A wrong media type returns 415, invalid atlases return 422 and oversized images return 413.
 

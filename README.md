@@ -50,6 +50,10 @@ To connect the account API to a separate Space service, configure
 Keep machine-specific deployment scripts and credentials in the ignored `deploy/`
 and `.local/` directories.
 
+## Pets
+
+See [Codex desktop transfers](docs/pets.md#codex-desktop-transfers) for the V2 and V3 sprite layouts, upload limits, access checks and temporary WebP links.
+
 ## Frontend assets
 
 Preview changes for an existing frontend build with read-only S3 access.
