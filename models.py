@@ -264,6 +264,14 @@ class Pet(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
 
 
+class PetReferenceImage(Base):
+    """Read separately from pet cards, remixes, exports and Space companions."""
+    __tablename__ = "pet_reference_images"
+
+    pet_id = Column(String(16), ForeignKey("pets.id", ondelete="CASCADE"), primary_key=True)
+    jpeg = Column(LargeBinary, nullable=False)
+
+
 class PetLike(Base):
     __tablename__ = "pet_likes"
     pet_id = Column(String(16), ForeignKey("pets.id", ondelete="CASCADE"), primary_key=True)

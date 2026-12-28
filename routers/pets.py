@@ -15,7 +15,7 @@ import auth
 import licenses
 from config import settings
 from database import get_db
-from models import Pet, PetLike, PetPhotoJob, User
+from models import Pet, PetLike, PetPhotoJob, PetReferenceImage, User
 
 
 def private_response(response: Response):
@@ -269,7 +269,26 @@ def get_pet(pet_id: str, db: Session = Depends(get_db), viewer: User | None = De
     if not row:
         raise HTTPException(404, "pet_unavailable")
     pet, user, count, liked, parent = row
-    return describe(pet, user, uid, count, liked, parent)
+    result = describe(pet, user, uid, count, liked, parent)
+    if pet.user_id == uid and pet.photo_job_id:
+        # The public card format deliberately reveals nothing about the owner's photo.
+        if db.query(PetReferenceImage.pet_id).filter_by(pet_id=pet.id).first():
+            result["has_reference"] = True
+    return result
+
+
+@router.get("/{pet_id}/reference", response_class=Response,
+            responses={200: {"content": {"image/jpeg": {}}}})
+def get_reference(pet_id: str, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    row = db.query(PetReferenceImage.jpeg).join(Pet, Pet.id == PetReferenceImage.pet_id).join(
+        User, Pet.user_id == User.id
+    ).filter(Pet.id == pet_id, Pet.user_id == user.id, Pet.source_type == "image-to-pet",
+             User.deletion_frozen_at.is_(None)).first()
+    if not row:
+        raise HTTPException(404, "pet_unavailable", headers={"Cache-Control": "private, no-store"})
+    return Response(row.jpeg, media_type="image/jpeg", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 def require_save_access(owner: User, is_public: bool):
@@ -372,6 +391,7 @@ def delete_pet(pet_id: str, revision: Revision, db: Session = Depends(get_db), u
     db.query(PetLike).filter_by(pet_id=pet.id).delete(synchronize_session=False)
     # SQLite can run without foreign-key actions. Keep private history consistent there too.
     if pet.photo_job_id:
+        db.query(PetReferenceImage).filter_by(pet_id=pet.id).delete(synchronize_session=False)
         db.query(PetPhotoJob).filter_by(saved_pet_id=pet.id).update({PetPhotoJob.saved_pet_id: None})
     db.delete(pet)
     db.commit()

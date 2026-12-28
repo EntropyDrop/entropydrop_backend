@@ -27,13 +27,19 @@ def offline_queue(photo, frontend):
     ])
     tasks = {}
 
-    def enqueue(job, image):
+    references = {}
+
+    def enqueue(job, image, reference):
+        if reference is not None:
+            references[photo.REFERENCE_PREFIX + job.id] = reference
         task = Mock()
         task.get_status.side_effect = ["started", "finished"]
         task.return_value.return_value = next(results)
         tasks[photo._rq_id(job.id)] = task
 
     photo.connection = Mock()
+    photo.connection.get.side_effect = references.get
+    photo.connection.delete.side_effect = lambda *keys: sum(references.pop(key, None) is not None for key in keys)
     photo.connection.eval.return_value = 0
     photo.Worker = Mock()
     photo.Worker.all_keys.return_value = ["test-worker"]

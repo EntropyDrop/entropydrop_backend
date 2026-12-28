@@ -20,7 +20,7 @@ from sqlalchemy.orm import sessionmaker
 
 import config
 import licenses
-from models import CreditLog, Pet, PetPhotoJob, SpaceCreditAuthorization, SpaceCreditReservation, User
+from models import CreditLog, Pet, PetPhotoJob, PetReferenceImage, SpaceCreditAuthorization, SpaceCreditReservation, User
 from pet_inference.appearance import fit
 import pet_photo as photo
 from test_pets import CAT, DOG, assert_private_pro_required, login, payload, set_plan
@@ -37,12 +37,14 @@ def image(size=(768, 768)):
     return stream.getvalue()
 
 
-def submit(client, request_id=None, content=None, *, is_public=None, auto_save=None):
+def submit(client, request_id=None, content=None, *, is_public=None, auto_save=None, retain_reference=None):
     data = {"request_id": str(request_id or uuid4())}
     if is_public is not None:
         data["is_public"] = str(is_public).lower()
     if auto_save is not None:
         data["auto_save"] = str(auto_save).lower()
+    if retain_reference is not None:
+        data["retain_reference"] = str(retain_reference).lower()
     return client.post(URL, data=data,
                        files={"file": ("private-pet.png", image() if content is None else content, "image/png")})
 
@@ -57,6 +59,7 @@ def queue(db, login, monkeypatch):
     owner.credits = db.get(User, "B").credits = 20
     db.commit()
     redis = Mock()
+    redis.get.return_value = None
     redis.eval.return_value = 3
     workers = Mock(return_value=[object()])
     task = SimpleNamespace(get_status=Mock(return_value="queued"), return_value=Mock())
@@ -209,7 +212,8 @@ def test_photo_request_requires_id_and_file_with_optional_visibility():
     content = schema["paths"][URL]["post"]["requestBody"]["content"]
     name = content["multipart/form-data"]["schema"]["$ref"].split("/")[-1]
     form = schema["components"]["schemas"][name]
-    assert set(form["properties"]) == {"request_id", "file", "is_public", "auto_save"}
+    assert set(form["properties"]) == {"request_id", "file", "is_public", "auto_save", "retain_reference"}
+    assert form["properties"]["retain_reference"]["default"] is False
     assert form["properties"]["auto_save"]["default"] is False
     assert set(form["required"]) == {"request_id", "file"}
 
@@ -220,6 +224,8 @@ def test_photo_migrations_preserve_legacy_receipts_without_assuming_visibility()
     migration = runpy.run_path(str(versions / "ac6e03c29b57_drop_pet_source_rights.py"))
     visibility = runpy.run_path(str(versions / "7b45e6765391_pet_photo_visibility.py"))
     save = runpy.run_path(str(versions / "b738e0649c25_pet_photo_auto_save.py"))
+    refs = runpy.run_path(str(versions / "7e20c67bd05e_pet_reference_images.py"))
+    assert refs["down_revision"] == save["revision"]
     assert save["down_revision"] == visibility["revision"]
     rows = [
         ("free", licenses.LICENSE_CC_BY_NC_4, "original"),
@@ -255,8 +261,13 @@ def test_photo_migrations_preserve_legacy_receipts_without_assuming_visibility()
         ).all() == [(True, False, None), (False, False, None), (None, False, None)]
         assert db.exec_driver_sql(snapshot).all() == before
         db.exec_driver_sql("INSERT INTO pets VALUES ('pet')")
+        refs["upgrade"]()
+        assert not db.exec_driver_sql("SELECT * FROM pet_reference_images").all()
+        db.exec_driver_sql("INSERT INTO pet_reference_images VALUES ('pet', ?)", (b"jpeg",))
         db.exec_driver_sql("UPDATE pet_photo_jobs SET auto_save = true, saved_pet_id = 'pet' WHERE id = 'free'")
         db.exec_driver_sql("DELETE FROM pets")
+        assert not db.exec_driver_sql("SELECT * FROM pet_reference_images").all()
+        refs["downgrade"]()
         assert db.exec_driver_sql(
             "SELECT auto_save, saved_pet_id FROM pet_photo_jobs WHERE id = 'free'"
         ).one() == (True, None)
@@ -400,6 +411,59 @@ def test_auto_save_creates_one_pet_with_the_selected_visibility_and_license(
             assert client.get("/api/pets?scope=mine").json()["total"] == 0
 
 
+@pytest.mark.parametrize("public", [True, False])
+def test_reference_belongs_only_to_original_owner_and_is_removed_with_pet(client, db, login, queue, sweep, public):
+    if not public:
+        set_plan(db, queue.owner, "active")
+    job = submit(client, auto_save=True, is_public=public, retain_reference=True).json()
+    [worker, reference] = queue.redis.pipeline.return_value.set.call_args_list
+    assert worker.args[0] == photo.INPUT_PREFIX + job["id"]
+    key, jpeg = reference.args
+    assert key == photo.REFERENCE_PREFIX + job["id"] and reference.kwargs["ex"] == photo.SETTLEMENT_TIMEOUT
+    assert b"private camera location" not in jpeg
+    with Image.open(BytesIO(jpeg)) as img:
+        assert img.format == "JPEG" and img.size == (768, 768) and not img.getexif()
+        assert img.getpixel((384, 384))[0] > 245
+    assert db.query(PetReferenceImage).count() == 0
+    queue.redis.get.side_effect = {key: jpeg}.get
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = {"species": "cat", "config": CAT}
+    sweep()
+    sweep()
+    queue.redis.delete.assert_called_once_with(photo.INPUT_PREFIX + job["id"], key)
+    pet = db.query(Pet).one()
+    path = "/api/pets/" + pet.id
+    assert client.get(path).json()["has_reference"] is True
+    result = client.get(path + "/reference")
+    assert result.status_code == 200 and result.content == jpeg
+    assert result.headers["cache-control"] == "private, no-store"
+    assert result.headers["content-type"] == "image/jpeg" and result.headers["x-content-type-options"] == "nosniff"
+    assert "has_reference" not in client.get("/api/pets?scope=mine").text
+    assert "has_reference" not in client.get(URL).text
+    assert db.query(PetReferenceImage).count() == 1
+    assert db.query(CreditLog).one().amount == -5
+    for viewer, code in (("B", 404), (None, 401)):
+        login(viewer)
+        assert "has_reference" not in client.get(path).text
+        assert client.get(path + "/reference").status_code == code
+    login("A")
+    assert client.patch(path, json={"revision": 1, "name": "Sky"}).json()["has_reference"]
+    assert client.delete(path + "?revision=2").status_code == 204
+    assert db.query(PetReferenceImage).count() == 0
+    assert client.get(path + "/reference").status_code == 404
+    assert client.get(URL).json()["items"][0]["saved_pet_id"] is None
+
+
+def test_reference_requires_auto_save_and_is_discarded_on_failure(client, db, queue, sweep):
+    assert submit(client, retain_reference=True).status_code == 422
+    assert db.query(CreditLog).count() == 0
+    job = submit(client, auto_save=True, is_public=True, retain_reference=True).json()
+    queue.task.get_status.return_value = "failed"
+    sweep()
+    assert queue.owner.credits == 20 and db.query(PetReferenceImage).count() == 0
+    queue.redis.delete.assert_called_once_with(photo.INPUT_PREFIX + job["id"], photo.REFERENCE_PREFIX + job["id"])
+
+
 def test_background_auto_save_without_polling_respects_later_edits_and_deletion(client, db, queue, sweep):
     set_plan(db, queue.owner, "active")
     job = submit(client, auto_save=True, is_public=True).json()
@@ -410,6 +474,8 @@ def test_background_auto_save_without_polling_respects_later_edits_and_deletion(
     [pet] = client.get("/api/pets?scope=discover").json()["items"]
     assert client.get(URL).json()["items"][0]["saved_pet_id"] == pet["id"]
     path = "/api/pets/" + pet["id"]
+    assert "has_reference" not in client.get(path).json()
+    assert client.get(path + "/reference").status_code == 404
     edited = client.patch(path, json={"revision": 1, "name": "Kit", "is_public": False}).json()
     assert edited["name"] == "Kit" and not edited["is_public"]
     assert submit(client, job["request_id"], auto_save=True, is_public=True).json()["saved_pet_id"] == pet["id"]
@@ -714,7 +780,7 @@ def test_failures_refund_once_and_cannot_authorize_saves(client, db, queue, fail
     assert status(client, job).json() == submit(client, job["request_id"]).json() == failed
     assert queue.owner.credits == 20
     assert sorted((entry.action, entry.amount) for entry in db.query(CreditLog)) == [("generation", -5), ("refund", 5)]
-    queue.redis.delete.assert_called_once_with(photo.INPUT_PREFIX + job["id"])
+    queue.redis.delete.assert_called_once_with(photo.INPUT_PREFIX + job["id"], photo.REFERENCE_PREFIX + job["id"])
     save = client.post("/api/pets", json={**payload(), "photo_job_id": job["id"]})
     assert save.status_code == 422 and save.json()["detail"] == "invalid_photo_job"
 

@@ -70,11 +70,11 @@ Run `python -m pytest tests/test_pets.py` for the API checks. Set `PET_FRONTEND_
 
 ## Photo generation
 
-Upgrade the account database through `b738e0649c25` before updating the API and
-background service. This adds `auto_save` and `saved_pet_id` to photo receipts.
-Existing jobs keep their license and visibility preferences with automatic saving
-disabled. Downgrading drops both fields and leaves saved designs in the library.
-Drain pending auto-save jobs before rolling back either service or the migration.
+Upgrade the account database through `7e20c67bd05e` before updating the background
+service, then the API and website. This adds a separate `pet_reference_images`
+table keyed by pet ID. Existing jobs keep their original saving and visibility
+choices. There are no original photos to recover from older receipts. On rollback
+drain pending jobs and leave the table in place. Downgrade deletes stored photos.
 
 ### Production preparation
 
@@ -130,7 +130,7 @@ queue defaults to loopback port 16379. Keep its tunnel separate from production.
 ### Requests and receipts
 
 The signed-in generator submits a multipart POST to `/api/pets/photo-jobs` with a
-client-generated UUID `request_id`, `file`, `auto_save=true` and an explicit boolean
+client-generated UUID `request_id`, `file`, `auto_save=true`, `retain_reference=true` and an explicit boolean
 `is_public`. The whole HTTP body
 must fit in 512 KiB. As in skin generation, the browser fits a JPEG, PNG or WebP
 on a white 768 × 768 canvas, preserving the aspect ratio and centering the photo.
@@ -139,7 +139,17 @@ or WebP images of exactly 768 × 768 pixels. Invalid images return 422
 `invalid_image` before any charge or queue operation. The API strips metadata
 and places a temporary PNG in the dedicated Redis instance.
 The RQ payload contains a receipt ID. The worker consumes the thumbnail with GETDEL.
-Unclaimed thumbnails expire in 15 minutes. No image is saved to PostgreSQL or S3.
+Unclaimed worker inputs expire in 15 minutes. The reference flag defaults to false
+for existing clients and requires automatic saving. When requested, a separate
+sanitized JPEG is staged in memory until settlement (up to 990 seconds). The server
+commits the reference only with the successful design. Failures discard the copy.
+No camera file, image URL or reference data is included in the job result.
+
+Only the owner's `GET /api/pets/{id}` response includes `has_reference: true`
+when an image is available. Authenticated `GET /api/pets/{id}/reference` returns
+the JPEG with private, no-store caching. Other accounts and missing photos receive
+404. Public visibility, remixes, copies and Space companions never grant access.
+Deleting the pet or account deletes the stored image via the pet foreign key.
 
 With `auto_save=true`, a successful job creates one design in My Pets. A public
 choice also publishes the design to Discover with the CC BY-NC 4.0 grant described

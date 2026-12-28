@@ -26,7 +26,7 @@ from generation_priority import promote_job
 from ids import generate_base58_id
 from licenses import generated_license
 from media_validation import GENERATION_IMAGE_SIZE
-from models import CreditLog, PetPhotoJob, User
+from models import CreditLog, PetPhotoJob, PetReferenceImage, User
 from pet_inference import _thumbnail
 from pet_photo_worker import HIGH_QUEUE, INPUT_PREFIX, QUEUE
 from routers.generate import QUEUE_POSITION_SCRIPT
@@ -42,6 +42,8 @@ WAIT_SECONDS = 900
 RUN_SECONDS = 75
 ACTIVE = ("pending", "processing")
 HISTORY_LIMIT = 12
+REFERENCE_PREFIX = "pet-photo:reference:"
+SETTLEMENT_TIMEOUT = WAIT_SECONDS + RUN_SECONDS + 15
 
 
 def _connect():
@@ -78,17 +80,28 @@ def _rq_id(job_id):
     return f"generation_{job_id}_image_to_pet"
 
 
-def _enqueue(job, image):
+def _enqueue(job, image, reference=None):
     pipe = connection.pipeline(transaction=True)
     # RQ 2.x starts MULTI if the caller hasn't already done so. Redis
     # rejects a late MULTI once SET is staged on the pipeline.
     pipe.multi()
     pipe.set(INPUT_PREFIX + job.id, image, ex=WAIT_SECONDS)
+    if reference is not None:
+        # The worker consumes its own input. Only successful settlement may
+        # persist this separate copy, never the untrusted upload or its metadata.
+        pipe.set(REFERENCE_PREFIX + job.id, reference, ex=SETTLEMENT_TIMEOUT)
     _queue(job.pro_priority).enqueue_call(
         "pet_photo_worker.generate", args=(job.id,), job_id=_rq_id(job.id),
         timeout=RUN_SECONDS, ttl=WAIT_SECONDS, result_ttl=86400, failure_ttl=3600, pipeline=pipe,
     )
     pipe.execute()
+
+
+def _clear_images(job_id):
+    try:
+        connection.delete(INPUT_PREFIX + job_id, REFERENCE_PREFIX + job_id)
+    except RedisError:
+        pass  # Both inputs expire independently if cleanup fails.
 
 
 def _fail(db, job, reason):
@@ -103,11 +116,9 @@ def _fail(db, job, reason):
     job.status = "failed"
     job.error = reason
     job.finished_at = datetime.now(timezone.utc)
+    job_id = job.id
     db.commit()
-    try:
-        connection.delete(INPUT_PREFIX + job.id)
-    except RedisError:
-        pass  # The input still expires independently.
+    _clear_images(job_id)
 
 
 def _locked(db, job_id):
@@ -127,9 +138,13 @@ def _validated_result(result):
 def _complete(db, job, design):
     # The receipt lock makes a concurrent poll and background sweep share one insert.
     # Only the original submission controls publication, never worker output or a retry.
+    job_id = job.id
     if job.auto_save:
         if job.is_public is None:
             return _fail(db, job, "generation_failed")
+        # Read before inserting, and keep the key until the transaction commits
+        # so a retry after a database rollback can still attach the photo.
+        reference = connection.get(REFERENCE_PREFIX + job_id)
         try:
             owner = lock_owner(db, job.user_id)
             require_create_access(db, owner, job.is_public)
@@ -141,11 +156,14 @@ def _complete(db, job, design):
             is_public=job.is_public, photo_job_id=job.id,
         )
         pet = insert_pet(db, owner, data, job.license, pet_id=pet_id)
+        if reference is not None:
+            db.add(PetReferenceImage(pet_id=pet.id, jpeg=reference))
         job.saved_pet_id = pet.id
     job.result = design
     job.status = "completed"
     job.finished_at = datetime.now(timezone.utc)
     db.commit()
+    _clear_images(job_id)
 
 
 def _reconcile(db, job_id):
@@ -179,7 +197,7 @@ def _reconcile(db, job_id):
             return _fail(db, job, "generation_failed")
     except RedisError:
         pass
-    if age > WAIT_SECONDS + RUN_SECONDS + 15:
+    if age > SETTLEMENT_TIMEOUT:
         return _fail(db, job, "generation_failed")
     db.commit()
 
@@ -224,12 +242,20 @@ def _describe(job):
 def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
                      db: Session = Depends(get_db), user: User = Depends(auth.get_current_user),
                      is_public: Annotated[bool | None, Form(description="Pet visibility, required for auto_save")] = None,
-                     auto_save: Annotated[bool, Form(description="Save the generated pet to My Pets")] = False):
+                     auto_save: Annotated[bool, Form(description="Save the generated pet to My Pets")] = False,
+                     retain_reference: Annotated[bool, Form(description="Keep the submitted reference for the owner")] = False):
     # Validate/decode before taking the balance lock. Never enqueue original metadata.
+    if retain_reference and not auto_save:
+        raise HTTPException(422, "reference_requires_auto_save")
+    reference = None
     try:
         photo = _thumbnail(file.file.read(512 * 1024), required_size=GENERATION_IMAGE_SIZE)
         buffer = BytesIO()
         photo.save(buffer, format="PNG")
+        if retain_reference:
+            clean = BytesIO()
+            photo.save(clean, format="JPEG", quality=90, optimize=True)
+            reference = clean.getvalue()
     except ValueError:
         raise HTTPException(422, "invalid_image") from None
 
@@ -265,7 +291,7 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
                      idempotency_key="pet-generation:" + job_id, source="Pet Generation: " + job_id))
     db.commit()
     try:
-        _enqueue(job, buffer.getvalue())
+        _enqueue(job, buffer.getvalue(), reference)
     except Exception:
         logger.exception("Could not enqueue pet job %s", job_id)
         db.rollback()

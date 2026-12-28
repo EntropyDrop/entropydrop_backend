@@ -685,10 +685,14 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch, fini
             return list(pool.map(run, range(5)))
 
     receipts = parallel(lambda db, user: photo.create_photo_job(
-        request_id, UploadFile(BytesIO(buffer.getvalue())), db, user, is_public=True, auto_save=True))
+        request_id, UploadFile(BytesIO(buffer.getvalue())), db, user, is_public=True, auto_save=True,
+        retain_reference=True))
     assert len({item["id"] for item in receipts}) == 1
     assert all(item["license"]["code"] == "cc-by-nc-4.0" for item in receipts)
     enqueue.assert_called_once()
+    reference = enqueue.call_args.args[2]
+    assert reference.startswith(b"\xff\xd8")
+    photo.connection.get.return_value = reference
     with Session(engine) as db:
         assert db.get(models.User, "tester").credits == 0
         assert db.query(models.PetPhotoJob).count() == 1
@@ -705,8 +709,13 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch, fini
             assert all(item["status"] == "completed" and item["saved_pet_id"] == pet.id for item in results)
             assert db.get(models.User, "tester").credits == 0
             assert db.query(models.CreditLog).one().amount == -5
+            assert db.query(models.PetReferenceImage).one().jpeg == reference
+            db.delete(db.get(models.User, "tester"))
+            db.commit()
+            assert db.query(models.PetReferenceImage).count() == 0
         else:
             assert all(item["credits_refunded"] and item["status"] == "failed" for item in results)
             assert db.get(models.User, "tester").credits == 5
             assert sorted(row.amount for row in db.query(models.CreditLog)) == [-5, 5]
             assert db.query(models.Pet).count() == 0
+            assert db.query(models.PetReferenceImage).count() == 0
