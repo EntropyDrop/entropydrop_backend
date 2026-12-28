@@ -126,8 +126,9 @@ class PhotoTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_explicit_negative_classification_is_not_a_model_failure(self):
-        for species in ("multiple", "other", "rabbit"):
-            with self.assertRaisesRegex(ValueError, "not_a_single_pet"):
+        for species, reason in (("multiple", "multiple_pets"), ("other", "no_clear_cat_or_dog"),
+                                ("rabbit", "not_a_single_pet")):
+            with self.subTest(species=species), self.assertRaisesRegex(ValueError, f"^{reason}$"):
                 infer({"species": species})
 
     def test_truncation_invalid_responses_and_unavailable_service_are_private_failures(self):

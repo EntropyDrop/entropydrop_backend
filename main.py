@@ -33,11 +33,15 @@ from config import _production_validation_enabled, allowed_web_origins, pet_phot
 from instance_monitor import run_backend_instance_heartbeat
 
 from slowapi.errors import RateLimitExceeded
+from http_middleware import (
+    PET_CODEX_REQUEST_BODY_LIMIT_BYTES, is_pet_codex_upload, log_path, redact_codex_access_log,
+)
 from rate_limit import ApplicationLimitMiddleware, limiter, ensure_rate_limit_headers
 from space.proxy import router as space_proxy_router, validate_space_path
 from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
+logging.getLogger("uvicorn.access").addFilter(redact_codex_access_log)
 
 if settings.AUTO_CREATE_TABLES:
     models.Base.metadata.create_all(bind=engine)
@@ -159,6 +163,8 @@ def _is_space_entity_definition_write(request: Request) -> bool:
 
 
 def _request_too_large_response(request_kind: str) -> JSONResponse:
+    if request_kind == "codex":
+        return JSONResponse(status_code=413, content={"detail": "codex_atlas_too_large"})
     if request_kind == "market":
         return JSONResponse(
             status_code=413,
@@ -192,7 +198,10 @@ async def limit_upload_size(request: Request, call_next):
     is_entity_write = _is_space_entity_definition_write(request)
     if request.method in ["POST", "PUT", "PATCH"]:
         request_kind = "market" if is_market_publish else "entity" if is_entity_write else "default"
+        if is_pet_codex_upload(request):
+            request_kind = "codex"
         limit = {
+            "codex": PET_CODEX_REQUEST_BODY_LIMIT_BYTES,
             "market": SPACE_MARKET_REQUEST_BODY_LIMIT_BYTES,
             "entity": SPACE_ENTITY_REQUEST_BODY_LIMIT_BYTES,
             "default": DEFAULT_REQUEST_BODY_LIMIT_BYTES,
@@ -246,7 +255,7 @@ async def limit_upload_size(request: Request, call_next):
 def rate_limit_exceeded_handler(request, exc):
     from rate_limit import get_real_remote_address
     client_ip = get_real_remote_address(request)
-    logger.warning("Rate limit exceeded: client_ip=%s path=%s detail=%s", client_ip, request.url.path, exc)
+    logger.warning("Rate limit exceeded: client_ip=%s path=%s detail=%s", client_ip, log_path(request.url.path), exc)
     response = JSONResponse(
         status_code=429,
         content={"detail": "Too many requests."}

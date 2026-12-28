@@ -18,7 +18,7 @@ The signed-in Space client reads the current design on entry and on window focus
 
 ## API
 
-Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations use the account bearer token. The server assigns ownership, source type and licenses. Unsupported fields return 422.
+Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Saved design mutations use the account bearer token. The server assigns ownership, source type and licenses. Unsupported fields return 422.
 
 | Method and path | Contract |
 | --- | --- |
@@ -27,6 +27,8 @@ Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations 
 | PUT /api/pets/{id}/primary | Owner only. Send `primary` (boolean) and the current revision. Selecting a private pet returns 403 `private_pet`. Returns `is_primary` and the selected `primary` summary or null. A stale deselect can only affect its target. |
 | GET /api/pets/{id} | Returns one visible design. Never cache across accounts. |
 | GET /api/pets/{id}/reference | Returns a processed JPEG to anyone who can view the pet. Returns 404 if missing or hidden. |
+| POST /api/pets/{id}/codex?revision=N | Submit a rendered V2 atlas as raw `image/png`. Returns 201 with `token` and `expires_in` (600 seconds). |
+| GET /api/pets/{id}/codex/{token}.webp | Reads the install image with a temporary bearer URL. Returns 200 `image/webp` directly or 404 when expired or revoked. |
 | POST /api/pets | Send `name`, `species`, `schema_version: 1`, the complete `config` and an explicit boolean `is_public`. See below for source fields. Creates a design at revision 1. |
 | PATCH /api/pets/{id} | Send `revision` and one or more of `name` (alias `title`), `is_public`, or `config` together with `schema_version`. A private draft has no `published_at` until its first publication. Later edits and republishing preserve that date. |
 | DELETE /api/pets/{id}?revision=N | Permanently removes the pet and likes. Returns 204. |
@@ -35,6 +37,16 @@ Both `/api/pets` and the legacy `/skin/api/pets` base are registered. Mutations 
 For a creator's public page, use `GET /api/pets?owner_id={userId}` with the case-sensitive site ID provided in each pet's `creator_id`. The default `discover` scope accepts this filter. It limits results and counts to that creator's public pets, even when the creator is signed in. The response includes `owner` with `id` and the confirmed `username` (or null), including on empty pages. A missing or frozen account returns 404 `pet_unavailable`. Combining the filter with `mine` or `liked` returns 422.
 
 On 409, inspect detail. For `pet_changed`, reopen the latest revision or save a new copy with its source ID. For `pet_limit`, delete an existing pet before creating another. The client must not retry stale updates by silently taking the latest revision.
+
+### Codex desktop transfers
+
+Render the saved design in the browser. The owner may export their own pet. Other visitors, including guests, may export a public design with an explicit CC BY-NC 4.0 grant. Keep attribution in the installation description. The export does not change the pet, consume a save slot or grant access to the reference photo. A stale revision returns 409 `pet_changed`.
+
+POST a static RGBA PNG of at most 2 MiB, exactly 1536 × 2288. Each 192 × 208 cell contains one frame. From row zero the used column counts are 6, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8. Row zero also uses column six for neutral gaze. The 16 directional gaze cells fill rows nine and ten. Unused cells must be transparent. The API checks layout and occupancy, strips metadata, clears RGB in transparent pixels and encodes a lossless WebP. It cannot verify that client-supplied artwork matches the saved design. Every export gets a fresh 128-bit token. A transfer never replaces another visitor's image.
+
+Use an absolute HTTPS URL to the image endpoint as the URL-encoded `imageUrl` in `codex://pets/install` with `name` and `spriteVersionNumber=2`. See the [desktop install link parameters](https://learn.chatgpt.com/docs/app/commands#pets). Avoid redirects. Preview and confirmation can each request the same URL without browser cookies. Anyone holding this URL can read that image until expiry. Share the regular pet page instead. Each read checks the current owner, revision, visibility, public grant and account freeze state. Changes cannot remove a copy already installed.
+
+Redis stores the encoded transfers with a ten-minute TTL, capped at 64 concurrent images of at most 2 MiB each. It uses the API's existing Redis service. Expiration does not control external backups or proxy logs. Keep transfer paths out of upstream access logs and caches. No database migration is required. The Nginx and app body-size exceptions apply only to the upload path. A saturated transfer cache returns 429. Redis outages or busy encoders return 503. A wrong media type returns 415, invalid atlases return 422 and oversized images return 413.
 
 ### Sources, publication and re-editing
 
@@ -67,7 +79,7 @@ Alembic `b926d31ce7a4` follows `13e82c5a70bf` (pet tables) and `a731ef3d509c` (p
 
 The allowlist in `data/pet-v1.json` is generated by `node scripts/export-pet-schema.mjs` in the frontend. Review a diff before adopting an additive change. Incompatible changes require a new version and a reader or migration for existing records.
 
-Run `python -m pytest tests/test_pets.py` for the API checks. Set `PET_FRONTEND_TEST_DIR` to a local frontend checkout with installed site dependencies and Chrome to run `python -m pytest tests/test_pet_browser.py`. The latter creates an isolated service and two ephemeral test users. Run `test_pet_quota_and_revision_races` from `tests/test_postgres_review.py` with a disposable PostgreSQL instance for real row locking.
+Run `python -m pytest tests/test_pets.py tests/test_pet_codex.py` for the API checks. Set `PET_FRONTEND_TEST_DIR` to a local frontend checkout with installed site dependencies and Chrome to run `python -m pytest tests/test_pet_browser.py`. The latter creates an isolated service and two ephemeral test users. Run `test_pet_quota_and_revision_races` from `tests/test_postgres_review.py` with a disposable PostgreSQL instance for real row locking.
 
 ## Photo generation
 
@@ -195,6 +207,21 @@ The service never changes a private request to public. Submission, status and
 history return the original `is_public` and the automatically saved `saved_pet_id`.
 The ID is null for previews, unfinished or failed jobs, and after deletion.
 Use the pet endpoint for the current design and visibility after edits.
+
+Failed receipts include `error` and `credits_refunded`. Show the refund confirmation
+only when the flag is true. The worker and both settlement paths use these codes.
+
+| Photo error | Meaning and guidance |
+| --- | --- |
+| `no_clear_cat_or_dog` | The model returned `other`. Ask for a clear photo of a real cat or dog. This result cannot distinguish a blurry photo from another animal, a drawing, a toy or a screen. |
+| `multiple_pets` | The model returned `multiple`. Ask the user to crop the photo to one cat or dog. |
+| `not_a_single_pet` | Older workers and unrecognized species provide no finer reason. Ask for a clear photo of just one cat or dog. |
+| `invalid_image` | The image could not be decoded. Ask for a valid JPEG, PNG or WebP. Invalid uploads rejected before charging have no refund. |
+| `generation_failed` | The model, queue or result processing failed. Suggest retrying later. |
+
+For an existing deployment, update the web client, API and background service before
+switching the worker to the new codes. Older settlement code discards the finer reasons.
+No schema change or backfill is needed.
 
 Authenticated `GET /api/pets/photo-jobs/queue-status` returns an uncached snapshot of the pet queue.
 `queued_count` counts jobs waiting ahead of a new submission (only priority jobs for active Pro,

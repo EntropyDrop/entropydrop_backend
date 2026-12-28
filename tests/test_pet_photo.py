@@ -20,6 +20,8 @@ from sqlalchemy.orm import sessionmaker
 
 import config
 import licenses
+import pet_inference
+import pet_photo_worker as worker
 from models import CreditLog, Pet, PetPhotoJob, PetReferenceImage, SpaceCreditAuthorization, SpaceCreditReservation, User
 from pet_inference.appearance import fit
 import pet_photo as photo
@@ -843,19 +845,52 @@ def test_missing_worker_or_unreachable_queue_never_charges(client, db, queue, di
     assert queue.owner.credits == 20 and not db.query(CreditLog).count() and not db.query(PetPhotoJob).count()
 
 
-@pytest.mark.parametrize("failure", ["enqueue", "failed", "canceled", "stopped", "invalid", "not_a_single_pet"])
+@pytest.mark.parametrize(("species", "reason"), [
+    ("multiple", "multiple_pets"), ("other", "no_clear_cat_or_dog"), ("rabbit", "not_a_single_pet"),
+])
+def test_worker_rejection_survives_background_settlement(client, db, queue, sweep, monkeypatch, species, reason):
+    job = submit(client, auto_save=True, is_public=True, public_license_consent=True, retain_reference=True).json()
+    monkeypatch.setattr(worker, "get_current_job", lambda: SimpleNamespace(connection=queue.redis))
+    queue.redis.getdel.return_value = image()
+    monkeypatch.setattr(pet_inference, "_describe", lambda _: {"species": species, "description": "private"})
+    result = worker.generate(job["id"])
+    assert result == {"error": reason}
+    queue.redis.getdel.assert_called_once_with(photo.INPUT_PREFIX + job["id"])
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = result
+    sweep()
+    receipt = status(client, job).json()
+    assert receipt["status"] == "failed" and receipt["error"] == reason and receipt["credits_refunded"]
+    assert not db.query(Pet).count() and not db.query(PetReferenceImage).count()
+    assert queue.owner.credits == 20
+
+
+def test_worker_separates_invalid_images_and_keeps_unexpected_errors_private(monkeypatch):
+    redis = Mock()
+    monkeypatch.setattr(worker, "get_current_job", lambda: SimpleNamespace(connection=redis))
+    redis.getdel.return_value = b"invalid bytes"
+    assert worker.generate("id") == {"error": "invalid_image"}
+    monkeypatch.setattr(pet_inference, "infer_pet", Mock(side_effect=ValueError("private image details")))
+    assert worker.generate("id") == {"error": "generation_failed"}
+
+
+@pytest.mark.parametrize("failure", [
+    "enqueue", "failed", "canceled", "stopped", "invalid", "not_a_single_pet", "multiple_pets",
+    "no_clear_cat_or_dog", "invalid_image", "private image details", ["multiple_pets"],
+])
 def test_failures_refund_once_and_cannot_authorize_saves(client, db, queue, failure):
     if failure == "enqueue":
         queue.redis.pipeline.return_value.execute.side_effect = RedisError()
     job = submit(client).json()
     if failure == "invalid":
         queue.task.return_value.return_value = {"species": "cat", "config": dict(CAT, rawPhoto="private")}
-    elif failure == "not_a_single_pet":
+    else:
         queue.task.return_value.return_value = {"error": failure}
     queue.task.get_status.return_value = failure if failure in ("failed", "canceled", "stopped") else "finished"
     failed = status(client, job).json()
     assert failed["status"] == "failed" and failed["credits_refunded"] and failed["result"] is None
-    assert failed["error"] == ("not_a_single_pet" if failure == "not_a_single_pet" else "generation_failed")
+    photo_errors = ("not_a_single_pet", "multiple_pets", "no_clear_cat_or_dog", "invalid_image")
+    assert failed["error"] == (failure if failure in photo_errors else "generation_failed")
     assert status(client, job).json() == submit(client, job["request_id"]).json() == failed
     assert queue.owner.credits == 20
     assert sorted((entry.action, entry.amount) for entry in db.query(CreditLog)) == [("generation", -5), ("refund", 5)]

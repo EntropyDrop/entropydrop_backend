@@ -11,6 +11,15 @@ HIGH_QUEUE = "high_" + QUEUE
 INPUT_PREFIX = "pet-photo:input:"
 
 
+def photo_error_code(reason: object) -> str:
+    """Allow only known image errors into queue results and user receipts."""
+    if isinstance(reason, str) and reason in (
+        "no_clear_cat_or_dog", "multiple_pets", "not_a_single_pet", "invalid_image",
+    ):
+        return reason
+    return "generation_failed"
+
+
 def generate(job_id: str):
     from pet_inference import infer_pet
 
@@ -21,8 +30,8 @@ def generate(job_id: str):
         return {"error": "photo_expired"}
     try:
         return infer_pet(image)
-    except ValueError:
-        return {"error": "not_a_single_pet"}
+    except ValueError as exc:
+        return {"error": photo_error_code(str(exc))}
     except RuntimeError:
         return {"error": "pet_model_unavailable"}
 

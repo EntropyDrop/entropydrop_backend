@@ -40,6 +40,9 @@ def main():
             cases = [
                 ("/skin/api/example", "POST", 512 * 1024, 204),
                 ("/skin/api/example", "POST", 512 * 1024 + 1, 413),
+                ("/api/pets/123456789ABCDEFg/codex", "POST", 2 * 1024**2, 204),
+                ("/skin/api/pets/123456789ABCDEFg/codex", "POST", 2 * 1024**2 + 1, 413),
+                ("/api/pets/123456789ABCDEFg/reference", "POST", 512 * 1024 + 1, 413),
                 ("/space/api/v2/market/resources", "POST", 9 * 1024**2, 204),
                 ("/space/api/v2/market/resources/", "POST", 9 * 1024**2 + 1, 413),
                 ("/space/api/v2/worlds/test/entities", "POST", 17 * 1024**2, 204),

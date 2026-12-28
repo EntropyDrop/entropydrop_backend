@@ -97,6 +97,10 @@ def fit(image: Image.Image, traits: dict) -> dict:
     if not isinstance(traits, dict) or not isinstance(traits.get("species"), str):
         raise RuntimeError("invalid_pet_response")
     species = traits["species"]
+    if species == "multiple":
+        raise ValueError("multiple_pets")
+    if species == "other":
+        raise ValueError("no_clear_cat_or_dog")
     if species not in PRESETS:
         raise ValueError("not_a_single_pet")
     preset = traits.get("preset")

@@ -28,7 +28,7 @@ from licenses import generated_license
 from media_validation import GENERATION_IMAGE_SIZE
 from models import CreditLog, PetPhotoJob, PetReferenceImage, User
 from pet_inference import _thumbnail
-from pet_photo_worker import HIGH_QUEUE, INPUT_PREFIX, QUEUE
+from pet_photo_worker import HIGH_QUEUE, INPUT_PREFIX, QUEUE, photo_error_code
 from routers.generate import QUEUE_POSITION_SCRIPT
 from routers.pets import (
     NewPet, insert_pet, lock_owner, private_response, require_create_access, require_save_access,
@@ -178,8 +178,8 @@ def _reconcile(db, job_id):
             result = task.return_value()
             design = _validated_result(result)
             if design is None:
-                reason = "not_a_single_pet" if isinstance(result, dict) and result.get("error") == "not_a_single_pet" else "generation_failed"
-                return _fail(db, job, reason)
+                reason = result.get("error") if isinstance(result, dict) else None
+                return _fail(db, job, photo_error_code(reason))
             return _complete(db, job, design)
         if status in ("failed", "stopped", "canceled"):
             return _fail(db, job, "generation_failed")

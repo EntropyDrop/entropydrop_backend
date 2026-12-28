@@ -16,6 +16,7 @@ import licenses
 from config import settings
 from database import get_db
 from models import Pet, PetLike, PetPhotoJob, PetReferenceImage, User
+from routers import pet_codex
 
 
 def private_response(response: Response):
@@ -24,6 +25,7 @@ def private_response(response: Response):
 
 
 router = APIRouter(prefix="/api/pets", tags=["pets"], dependencies=[Depends(private_response)])
+router.include_router(pet_codex.router)
 SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "data/pet-v1.json").read_text())
 Species = Literal["dog", "cat"]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]

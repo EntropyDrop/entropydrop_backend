@@ -23,7 +23,7 @@ def offline_queue(photo, frontend):
     results = iter([
         {"species": "cat", "config": PRESETS["cat"]["ragdoll"]},
         {"species": "dog", "config": PRESETS["dog"]["shiba"]},
-        {"error": "not_a_single_pet"},
+        {"error": "no_clear_cat_or_dog"},
     ])
     tasks = {}
 
