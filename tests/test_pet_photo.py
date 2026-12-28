@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from redis.exceptions import RedisError
 from rq.exceptions import NoSuchJobError
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.orm import sessionmaker
 
 import config
 import licenses
@@ -36,10 +37,12 @@ def image(size=(768, 768)):
     return stream.getvalue()
 
 
-def submit(client, request_id=None, content=None, *, is_public=None):
+def submit(client, request_id=None, content=None, *, is_public=None, auto_save=None):
     data = {"request_id": str(request_id or uuid4())}
     if is_public is not None:
         data["is_public"] = str(is_public).lower()
+    if auto_save is not None:
+        data["auto_save"] = str(auto_save).lower()
     return client.post(URL, data=data,
                        files={"file": ("private-pet.png", image() if content is None else content, "image/png")})
 
@@ -65,6 +68,18 @@ def queue(db, login, monkeypatch):
     monkeypatch.setattr(photo, "_queue", lambda priority: high if priority else normal)
     return SimpleNamespace(owner=owner, redis=redis, workers=workers, fetch=fetch, task=task,
                            normal=normal, high=high)
+
+
+@pytest.fixture
+def sweep(db, monkeypatch):
+    # The background service uses a separate session and never sees the browser's auth override.
+    monkeypatch.setattr(photo, "SessionLocal", sessionmaker(bind=db.bind, autoflush=False))
+
+    def run():
+        photo._sweep()
+        db.expire_all()
+
+    return run
 
 
 def test_feature_switch_defaults_to_local_development(monkeypatch):
@@ -194,7 +209,8 @@ def test_photo_request_requires_id_and_file_with_optional_visibility():
     content = schema["paths"][URL]["post"]["requestBody"]["content"]
     name = content["multipart/form-data"]["schema"]["$ref"].split("/")[-1]
     form = schema["components"]["schemas"][name]
-    assert set(form["properties"]) == {"request_id", "file", "is_public"}
+    assert set(form["properties"]) == {"request_id", "file", "is_public", "auto_save"}
+    assert form["properties"]["auto_save"]["default"] is False
     assert set(form["required"]) == {"request_id", "file"}
 
 
@@ -203,6 +219,8 @@ def test_photo_migrations_preserve_legacy_receipts_without_assuming_visibility()
     original = runpy.run_path(str(versions / "d71c829afb04_pet_photo_jobs.py"))
     migration = runpy.run_path(str(versions / "ac6e03c29b57_drop_pet_source_rights.py"))
     visibility = runpy.run_path(str(versions / "7b45e6765391_pet_photo_visibility.py"))
+    save = runpy.run_path(str(versions / "b738e0649c25_pet_photo_auto_save.py"))
+    assert save["down_revision"] == visibility["revision"]
     rows = [
         ("free", licenses.LICENSE_CC_BY_NC_4, "original"),
         ("pro", licenses.LICENSE_COMMERCIAL, "original"),
@@ -210,7 +228,9 @@ def test_photo_migrations_preserve_legacy_receipts_without_assuming_visibility()
     ]
     engine = create_engine("sqlite:///:memory:")
     with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+        db.exec_driver_sql("PRAGMA foreign_keys=ON")
         db.exec_driver_sql("CREATE TABLE users (id TEXT PRIMARY KEY)")
+        db.exec_driver_sql("CREATE TABLE pets (id TEXT PRIMARY KEY)")
         db.exec_driver_sql("INSERT INTO users VALUES ('owner')")
         original["upgrade"]()
         db.exec_driver_sql(
@@ -228,6 +248,21 @@ def test_photo_migrations_preserve_legacy_receipts_without_assuming_visibility()
         assert db.exec_driver_sql("SELECT is_public FROM pet_photo_jobs").scalars().all() == [None] * len(rows)
         assert db.exec_driver_sql(snapshot).all() == before
         db.exec_driver_sql("UPDATE pet_photo_jobs SET is_public = false WHERE id = 'pro'")
+        db.exec_driver_sql("UPDATE pet_photo_jobs SET is_public = true WHERE id = 'free'")
+        save["upgrade"]()
+        assert db.exec_driver_sql(
+            "SELECT is_public, auto_save, saved_pet_id FROM pet_photo_jobs ORDER BY id"
+        ).all() == [(True, False, None), (False, False, None), (None, False, None)]
+        assert db.exec_driver_sql(snapshot).all() == before
+        db.exec_driver_sql("INSERT INTO pets VALUES ('pet')")
+        db.exec_driver_sql("UPDATE pet_photo_jobs SET auto_save = true, saved_pet_id = 'pet' WHERE id = 'free'")
+        db.exec_driver_sql("DELETE FROM pets")
+        assert db.exec_driver_sql(
+            "SELECT auto_save, saved_pet_id FROM pet_photo_jobs WHERE id = 'free'"
+        ).one() == (True, None)
+        save["downgrade"]()
+        assert not {"auto_save", "saved_pet_id"} & {c["name"] for c in inspect(db).get_columns("pet_photo_jobs")}
+        assert db.exec_driver_sql("SELECT is_public FROM pet_photo_jobs ORDER BY id").scalars().all() == [True, False, None]
         visibility["downgrade"]()
         assert "is_public" not in {c["name"] for c in inspect(db).get_columns("pet_photo_jobs")}
         assert db.exec_driver_sql(snapshot).all() == before
@@ -287,13 +322,14 @@ def test_photo_visibility_is_an_owner_only_save_preference(client, db, queue, lo
     if plan == "active":
         set_plan(db, queue.owner, "expired")
     # A retry reads the original receipt even after the membership or the submitted choice changes.
-    assert submit(client, job["request_id"], is_public=not is_public).json() == job
+    assert submit(client, job["request_id"], is_public=not is_public, auto_save=True).json() == job
     assert queue.owner.credits == 15 and db.query(CreditLog).one().amount == -5
     queue.redis.pipeline.assert_called_once()
     queue.task.get_status.return_value = "finished"
     queue.task.return_value.return_value = {"species": "cat", "config": CAT, "is_public": not is_public}
     completed = status(client, job).json()
     assert completed["is_public"] is is_public
+    assert completed["saved_pet_id"] is None
     assert completed["result"] == {"species": "cat", "config": CAT}
     assert client.get(URL).json()["items"][0]["is_public"] is is_public
     assert not db.query(Pet).count()
@@ -301,6 +337,116 @@ def test_photo_visibility_is_an_owner_only_save_preference(client, db, queue, lo
     assert status(client, job).status_code == 404
     assert client.get(URL).json()["items"] == []
     assert client.get("/api/pets").json()["items"] == []
+
+
+def test_auto_save_requires_visibility_and_space_before_charging(client, db, queue, monkeypatch):
+    monkeypatch.setattr(config.settings, "PET_LIMIT", 1)
+    missing = submit(client, auto_save=True)
+    assert missing.status_code == 422 and missing.json()["detail"] == "invalid_pet"
+    assert_private_pro_required(submit(client, auto_save=True, is_public=False))
+    assert client.post("/api/pets", json=payload()).status_code == 201
+    full = submit(client, auto_save=True, is_public=True)
+    assert full.status_code == 409 and full.json()["detail"] == "pet_limit"
+    assert queue.owner.credits == 20 and not db.query(CreditLog).count() and not db.query(PetPhotoJob).count()
+    queue.workers.assert_not_called()
+    queue.redis.pipeline.assert_not_called()
+    # Generating a preview without a save still needs no library slot.
+    assert submit(client, auto_save=False, is_public=True).status_code == 202
+
+
+@pytest.mark.parametrize("plan,is_public,species", [
+    ("free", True, "cat"), ("active", True, "dog"), ("active", False, "cat"),
+])
+def test_auto_save_creates_one_pet_with_the_selected_visibility_and_license(
+        client, db, queue, login, plan, is_public, species):
+    set_plan(db, queue.owner, plan)
+    job = submit(client, auto_save=True, is_public=is_public).json()
+    assert job["status"] == "pending" and job["saved_pet_id"] is None
+    assert submit(client, job["request_id"], auto_save=False, is_public=not is_public).json() == job
+    if plan == "active" and is_public:
+        set_plan(db, queue.owner, "expired")
+    design = {"species": species, "config": DOG if species == "dog" else CAT}
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = {**design, "is_public": not is_public, "metadata": "worker secret"}
+    done = status(client, job).json()
+    assert done["status"] == "completed" and done["result"] == design
+    pet_id = done["saved_pet_id"]
+    assert pet_id and db.query(Pet).one().photo_job_id == job["id"]
+    assert status(client, job).json() == submit(client, job["request_id"]).json() == done
+    assert queue.owner.credits == 15 and db.query(CreditLog).one().amount == -5
+    queue.redis.pipeline.assert_called_once()
+    [item] = client.get(URL).json()["items"]
+    assert item["saved_pet_id"] == pet_id and item["result"] == design
+    mine = client.get("/api/pets?scope=mine").json()
+    [pet] = mine["items"]
+    assert mine["usage"]["total"] == 1 and pet["id"] == pet_id and pet["is_mine"]
+    assert pet["source_type"] == "image-to-pet" and pet["config"] == design["config"]
+    assert pet["species"] == species and pet["name"].strip()
+    assert pet["is_public"] is is_public and bool(pet["published_at"]) is is_public
+    grant = pet["license"]
+    assert grant["code"] == (licenses.LICENSE_COMMERCIAL if plan == "active" else licenses.LICENSE_CC_BY_NC_4)
+    assert grant["public_license"] == (licenses.LICENSE_CC_BY_NC_4 if is_public else None)
+    assert grant["commercial_licensee_user_id"] == ("A" if plan == "active" else None)
+    for viewer in ("A", "B", None):
+        login(viewer)
+        discovery = client.get("/api/pets?scope=discover")
+        assert [p["id"] for p in discovery.json()["items"]] == ([pet_id] if is_public else [])
+        detail = client.get("/api/pets/" + pet_id)
+        assert detail.status_code == (200 if viewer == "A" or is_public else 404)
+        for secret in (job["id"], job["request_id"], "photo_job_id", "worker secret", "private-pet.png"):
+            assert secret not in discovery.text and secret not in detail.text
+        if viewer == "B":
+            assert status(client, job).status_code == 404 and client.get(URL).json()["items"] == []
+            assert client.get("/api/pets?scope=mine").json()["total"] == 0
+
+
+def test_background_auto_save_without_polling_respects_later_edits_and_deletion(client, db, queue, sweep):
+    set_plan(db, queue.owner, "active")
+    job = submit(client, auto_save=True, is_public=True).json()
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = {"species": "cat", "config": CAT}
+    sweep()
+    sweep()
+    [pet] = client.get("/api/pets?scope=discover").json()["items"]
+    assert client.get(URL).json()["items"][0]["saved_pet_id"] == pet["id"]
+    path = "/api/pets/" + pet["id"]
+    edited = client.patch(path, json={"revision": 1, "name": "Kit", "is_public": False}).json()
+    assert edited["name"] == "Kit" and not edited["is_public"]
+    assert submit(client, job["request_id"], auto_save=True, is_public=True).json()["saved_pet_id"] == pet["id"]
+    assert client.get(path).json() == edited and not client.get("/api/pets?scope=discover").json()["items"]
+    assert client.delete(path + "?revision=2").status_code == 204
+    sweep()
+    done = status(client, job).json()
+    assert done["status"] == "completed" and done["saved_pet_id"] is None
+    assert submit(client, job["request_id"], auto_save=True, is_public=True).json() == done
+    [item] = client.get(URL).json()["items"]
+    assert item["saved_pet_id"] is None and item["result"]["config"] == CAT
+    assert db.query(Pet).count() == 0 and db.query(CreditLog).one().amount == -5
+    queue.redis.pipeline.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", ["pet_limit", "pet_private_pro_required", "account_unavailable"])
+def test_auto_save_rechecks_eligibility_at_settlement_and_refunds_once(client, db, queue, sweep, monkeypatch, reason):
+    monkeypatch.setattr(config.settings, "PET_LIMIT", 1)
+    set_plan(db, queue.owner, "active")
+    job = submit(client, auto_save=True, is_public=reason != "pet_private_pro_required").json()
+    if reason == "pet_limit":
+        assert client.post("/api/pets", json=payload()).status_code == 201
+    elif reason == "pet_private_pro_required":
+        set_plan(db, queue.owner, "expired")
+    else:
+        queue.owner.deletion_frozen_at = datetime.now(timezone.utc)
+        db.commit()
+    queue.task.get_status.return_value = "finished"
+    queue.task.return_value.return_value = {"species": "cat", "config": CAT}
+    sweep()
+    assert db.get(PetPhotoJob, job["id"]).status == "failed"
+    sweep()
+    failed = status(client, job).json()
+    assert failed["status"] == "failed" and failed["error"] == reason and failed["credits_refunded"]
+    assert failed["saved_pet_id"] is None and failed["result"] is None
+    assert client.get(URL).json()["items"] == [] and not db.query(Pet).filter_by(photo_job_id=job["id"]).count()
+    assert queue.owner.credits == 20 and sorted(entry.amount for entry in db.query(CreditLog)) == [-5, 5]
 
 
 def test_job_requests_are_private_and_idempotency_is_per_account(client, db, queue, login):
@@ -426,7 +572,7 @@ def test_photo_history_is_private_and_read_only(client, db, queue, login):
     assert response.status_code == 200 and "private, no-store" == response.headers["cache-control"]
     [item] = response.json()["items"]
     assert datetime.fromisoformat(item["created_at"]).tzinfo == timezone.utc
-    assert item == {"id": "cat", "created_at": item["created_at"], "is_public": None,
+    assert item == {"id": "cat", "created_at": item["created_at"], "is_public": None, "saved_pet_id": None,
                     "license": {"code": licenses.LICENSE_SOURCE}, "result": result}
     login("B")
     assert [entry["id"] for entry in client.get(URL).json()["items"]] == ["dog"]

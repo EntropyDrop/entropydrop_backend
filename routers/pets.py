@@ -15,7 +15,7 @@ import auth
 import licenses
 from config import settings
 from database import get_db
-from models import Pet, PetLike, User
+from models import Pet, PetLike, PetPhotoJob, User
 
 
 def private_response(response: Response):
@@ -278,6 +278,12 @@ def require_save_access(owner: User, is_public: bool):
         raise HTTPException(403, "pet_private_pro_required")
 
 
+def require_create_access(db, owner: User, is_public: bool):
+    require_save_access(owner, is_public)
+    if usage(db, owner.id)["total"] >= settings.PET_LIMIT:
+        raise HTTPException(409, "pet_limit")
+
+
 def creation_license(db, owner, data):
     if data.photo_job_id is not None:
         from pet_photo import photo_license_for_save
@@ -298,22 +304,14 @@ def creation_license(db, owner, data):
     return licenses.LICENSE_ORIGINAL
 
 
-@router.post("", status_code=201)
-def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
-    if data.photo_job_id is not None and data.parent_id is not None:
-        raise HTTPException(422, "invalid_pet")
-    validate_config(data.species, data.config)
-    owner = lock_owner(db, user.id)
-    require_save_access(owner, data.is_public)
-    if usage(db, owner.id)["total"] >= settings.PET_LIMIT:
-        raise HTTPException(409, "pet_limit")
-    code = creation_license(db, owner, data)
+def insert_pet(db, owner: User, data: NewPet, code: str, *, pet_id: str | None = None):
+    """Insert an authorized design under the owner lock. The caller commits the transaction."""
     now = datetime.now(timezone.utc)
     # Older clients saved publicly without asking about reuse. Only an
     # explicit publication records the separate public license.
     publish = data.is_public and "is_public" in data.model_fields_set
     pet = Pet(
-        user_id=owner.id, name=data.name, species=data.species, config=data.config,
+        id=pet_id, user_id=owner.id, name=data.name, species=data.species, config=data.config,
         is_public=data.is_public, published_at=now if data.is_public else None,
         source_type="image-to-pet" if data.photo_job_id else "human-edited",
         parent_id=data.parent_id, photo_job_id=data.photo_job_id,
@@ -322,6 +320,17 @@ def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends
     )
     db.add(pet)
     db.flush()
+    return pet
+
+
+@router.post("", status_code=201)
+def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+    if data.photo_job_id is not None and data.parent_id is not None:
+        raise HTTPException(422, "invalid_pet")
+    validate_config(data.species, data.config)
+    owner = lock_owner(db, user.id)
+    require_create_access(db, owner, data.is_public)
+    pet = insert_pet(db, owner, data, creation_license(db, owner, data))
     result = describe(pet, owner, owner.id, 0, False, data.parent_id)
     db.commit()
     return result
@@ -361,6 +370,9 @@ def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), use
 def delete_pet(pet_id: str, revision: Revision, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
     pet = owned(db, user.id, pet_id, revision)
     db.query(PetLike).filter_by(pet_id=pet.id).delete(synchronize_session=False)
+    # SQLite can run without foreign-key actions. Keep private history consistent there too.
+    if pet.photo_job_id:
+        db.query(PetPhotoJob).filter_by(saved_pet_id=pet.id).update({PetPhotoJob.saved_pet_id: None})
     db.delete(pet)
     db.commit()
 

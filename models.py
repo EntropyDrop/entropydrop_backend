@@ -632,8 +632,11 @@ class PetPhotoJob(Base):
     user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     request_id = Column(String(36), nullable=False)
     license = Column(String(64), nullable=False)
-    # Preferred visibility for the separate pet save. Receipts are always owner-only.
+    # Only new, explicitly opted-in jobs may create a library item at settlement.
+    # Older jobs carry the same visibility preference without permission to publish.
     is_public = Column(Boolean, nullable=True)
+    auto_save = Column(Boolean, nullable=False, default=False, server_default=false())
+    saved_pet_id = Column(String(16), ForeignKey("pets.id", ondelete="SET NULL"), nullable=True, index=True)
     pro_priority = Column(Boolean, nullable=False)
     status = Column(String(16), nullable=False)
     credits_charged = Column(Integer, nullable=False)

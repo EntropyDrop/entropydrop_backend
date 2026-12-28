@@ -30,7 +30,10 @@ from models import CreditLog, PetPhotoJob, User
 from pet_inference import _thumbnail
 from pet_photo_worker import HIGH_QUEUE, INPUT_PREFIX, QUEUE
 from routers.generate import QUEUE_POSITION_SCRIPT
-from routers.pets import lock_owner, private_response, require_save_access, utc_timestamp, validate_config
+from routers.pets import (
+    NewPet, insert_pet, lock_owner, private_response, require_create_access, require_save_access,
+    utc_timestamp, validate_config,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/pets/photo-jobs", tags=["pets"], dependencies=[Depends(private_response)])
@@ -121,6 +124,30 @@ def _validated_result(result):
     return {"species": result["species"], "config": result["config"]}
 
 
+def _complete(db, job, design):
+    # The receipt lock makes a concurrent poll and background sweep share one insert.
+    # Only the original submission controls publication, never worker output or a retry.
+    if job.auto_save:
+        if job.is_public is None:
+            return _fail(db, job, "generation_failed")
+        try:
+            owner = lock_owner(db, job.user_id)
+            require_create_access(db, owner, job.is_public)
+        except HTTPException as error:
+            return _fail(db, job, error.detail)
+        pet_id = generate_base58_id()
+        data = NewPet(
+            **design, schema_version=1, name=f"{design['species'].title()} {pet_id[-4:]}",
+            is_public=job.is_public, photo_job_id=job.id,
+        )
+        pet = insert_pet(db, owner, data, job.license, pet_id=pet_id)
+        job.saved_pet_id = pet.id
+    job.result = design
+    job.status = "completed"
+    job.finished_at = datetime.now(timezone.utc)
+    db.commit()
+
+
 def _reconcile(db, job_id):
     job = _locked(db, job_id)
     if not job or job.status not in ACTIVE:
@@ -135,11 +162,7 @@ def _reconcile(db, job_id):
             if design is None:
                 reason = "not_a_single_pet" if isinstance(result, dict) and result.get("error") == "not_a_single_pet" else "generation_failed"
                 return _fail(db, job, reason)
-            job.result = design
-            job.status = "completed"
-            job.finished_at = datetime.now(timezone.utc)
-            db.commit()
-            return
+            return _complete(db, job, design)
         if status in ("failed", "stopped", "canceled"):
             return _fail(db, job, "generation_failed")
         if status == "started" and job.status == "pending":
@@ -193,13 +216,15 @@ def _describe(job):
     return {"id": job.id, "request_id": job.request_id, "status": job.status,
             "queue_position": ahead, "credits_charged": job.credits_charged,
             "credits_refunded": job.credits_refunded, "license": {"code": job.license},
-            "is_public": job.is_public, "result": job.result, "error": job.error}
+            "is_public": job.is_public, "saved_pet_id": job.saved_pet_id,
+            "result": job.result, "error": job.error}
 
 
 @router.post("", status_code=202)
 def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
                      db: Session = Depends(get_db), user: User = Depends(auth.get_current_user),
-                     is_public: Annotated[bool | None, Form(description="Preferred visibility when saving the pet")] = None):
+                     is_public: Annotated[bool | None, Form(description="Pet visibility, required for auto_save")] = None,
+                     auto_save: Annotated[bool, Form(description="Save the generated pet to My Pets")] = False):
     # Validate/decode before taking the balance lock. Never enqueue original metadata.
     try:
         photo = _thumbnail(file.file.read(512 * 1024), required_size=GENERATION_IMAGE_SIZE)
@@ -212,7 +237,11 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
     prior = db.query(PetPhotoJob).filter_by(user_id=owner.id, request_id=str(request_id)).first()
     if prior:
         return _describe(prior)
-    if is_public is not None:
+    if auto_save:
+        if is_public is None:
+            raise HTTPException(422, "invalid_pet")
+        require_create_access(db, owner, is_public)
+    elif is_public is not None:
         require_save_access(owner, is_public)
     active = db.query(PetPhotoJob).filter(PetPhotoJob.status.in_(ACTIVE))
     if active.filter_by(user_id=owner.id).count() >= (2 if owner.is_pro_active else 1):
@@ -229,7 +258,7 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
     job_id = generate_base58_id()
     job = PetPhotoJob(id=job_id, user_id=owner.id, request_id=str(request_id), status="pending",
                       credits_charged=COST, pro_priority=owner.is_pro_active, license=generated_license(owner),
-                      is_public=is_public)
+                      is_public=is_public, auto_save=auto_save)
     owner.credits -= COST
     db.add(job)
     db.add(CreditLog(user_id=owner.id, amount=-COST, action="generation",
@@ -250,7 +279,7 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
 def recent_photo_jobs(db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
     # Read completed snapshots only. A history visit never contacts RQ or changes a receipt.
     jobs = db.query(PetPhotoJob.id, PetPhotoJob.created_at, PetPhotoJob.license,
-                    PetPhotoJob.is_public, PetPhotoJob.result).filter(
+                    PetPhotoJob.is_public, PetPhotoJob.saved_pet_id, PetPhotoJob.result).filter(
         PetPhotoJob.user_id == user.id, PetPhotoJob.status == "completed",
         PetPhotoJob.credits_refunded.is_(False), PetPhotoJob.result.is_not(None),
     ).order_by(PetPhotoJob.created_at.desc(), PetPhotoJob.id.desc())
@@ -260,7 +289,8 @@ def recent_photo_jobs(db: Session = Depends(get_db), user: User = Depends(auth.g
         if design is None:
             continue
         items.append({"id": job.id, "created_at": utc_timestamp(job.created_at).astimezone(timezone.utc),
-                      "license": {"code": job.license}, "is_public": job.is_public, "result": design})
+                      "license": {"code": job.license}, "is_public": job.is_public,
+                      "saved_pet_id": job.saved_pet_id, "result": design})
         if len(items) == HISTORY_LIMIT:
             break
     return {"items": items}

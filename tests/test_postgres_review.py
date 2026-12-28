@@ -648,11 +648,13 @@ def test_pet_quota_and_revision_races(postgres, monkeypatch):
         assert db.get(models.Pet, winner).revision == 2
 
 
-def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch):
+@pytest.mark.parametrize("finished", [False, True], ids=["refund", "save"])
+def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch, finished):
     from io import BytesIO
     from unittest.mock import Mock
     from fastapi import UploadFile
     from PIL import Image
+    from test_pets import CAT
     import pet_photo as photo
 
     engine, _ = postgres
@@ -683,7 +685,7 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch):
             return list(pool.map(run, range(5)))
 
     receipts = parallel(lambda db, user: photo.create_photo_job(
-        request_id, UploadFile(BytesIO(buffer.getvalue())), db, user))
+        request_id, UploadFile(BytesIO(buffer.getvalue())), db, user, is_public=True, auto_save=True))
     assert len({item["id"] for item in receipts}) == 1
     assert all(item["license"]["code"] == "cc-by-nc-4.0" for item in receipts)
     enqueue.assert_called_once()
@@ -692,10 +694,19 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch):
         assert db.query(models.PetPhotoJob).count() == 1
 
     task = Mock()
-    task.get_status.return_value = "failed"
+    task.get_status.return_value = "finished" if finished else "failed"
+    task.return_value.return_value = {"species": "cat", "config": CAT}
     monkeypatch.setattr(photo.Job, "fetch", Mock(return_value=task))
     results = parallel(lambda db, user: photo.photo_job_status(request_id, db, user))
-    assert all(item["credits_refunded"] and item["status"] == "failed" for item in results)
     with Session(engine) as db:
-        assert db.get(models.User, "tester").credits == 5
-        assert sorted(row.amount for row in db.query(models.CreditLog)) == [-5, 5]
+        if finished:
+            pet = db.query(models.Pet).one()
+            assert pet.photo_job_id == receipts[0]["id"] and pet.is_public
+            assert all(item["status"] == "completed" and item["saved_pet_id"] == pet.id for item in results)
+            assert db.get(models.User, "tester").credits == 0
+            assert db.query(models.CreditLog).one().amount == -5
+        else:
+            assert all(item["credits_refunded"] and item["status"] == "failed" for item in results)
+            assert db.get(models.User, "tester").credits == 5
+            assert sorted(row.amount for row in db.query(models.CreditLog)) == [-5, 5]
+            assert db.query(models.Pet).count() == 0

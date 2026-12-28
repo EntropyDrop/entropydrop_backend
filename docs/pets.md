@@ -70,9 +70,11 @@ Run `python -m pytest tests/test_pets.py` for the API checks. Set `PET_FRONTEND_
 
 ## Photo generation
 
-Upgrade the account database through `7b45e6765391`. This adds a nullable
-save preference to photo receipts. Existing rows keep their license snapshots
-and have no recorded preference. A downgrade drops that preference.
+Upgrade the account database through `b738e0649c25` before updating the API and
+background service. This adds `auto_save` and `saved_pet_id` to photo receipts.
+Existing jobs keep their license and visibility preferences with automatic saving
+disabled. Downgrading drops both fields and leaves saved designs in the library.
+Drain pending auto-save jobs before rolling back either service or the migration.
 
 ### Production preparation
 
@@ -94,8 +96,9 @@ unsafe or cannot be verified, submissions and queue status return 503. The rest
 of the account API, history and receipt processing remain available.
 
 At release, start the worker, then explicitly set `PET_PHOTO_ENABLED=true` on
-the singleton background service and then on the API. Confirm the authenticated
-queue status call succeeds before releasing a frontend built with
+the singleton background service and then on the API. Ensure all API and background
+instances support automatic saving and the authenticated queue status call succeeds
+before releasing a frontend built with
 `VITE_PET_PHOTO_ENABLED=true`. To pause, disable new submissions on the API
 first. Keep the worker and background service enabled until pending and processing
 receipts have settled, then disable the background switch.
@@ -126,8 +129,9 @@ queue defaults to loopback port 16379. Keep its tunnel separate from production.
 
 ### Requests and receipts
 
-The signed-in workshop submits a multipart POST to `/api/pets/photo-jobs` with a
-client-generated UUID `request_id`, `file` and an optional boolean `is_public`. The whole HTTP body
+The signed-in generator submits a multipart POST to `/api/pets/photo-jobs` with a
+client-generated UUID `request_id`, `file`, `auto_save=true` and an explicit boolean
+`is_public`. The whole HTTP body
 must fit in 512 KiB. As in skin generation, the browser fits a JPEG, PNG or WebP
 on a white 768 × 768 canvas, preserving the aspect ratio and centering the photo.
 It sends a JPEG of at most 480 KiB. The API accepts only single-frame JPEG, PNG
@@ -137,14 +141,18 @@ and places a temporary PNG in the dedicated Redis instance.
 The RQ payload contains a receipt ID. The worker consumes the thumbnail with GETDEL.
 Unclaimed thumbnails expire in 15 minutes. No image is saved to PostgreSQL or S3.
 
-The `is_public` field sets the initial choice for a later save. A new request with
-`false` requires active Pro membership. The API returns 403 `pet_private_pro_required`
-before charging or queuing an ineligible request. The submission response, status
-and history return the original choice, or `null` if omitted. Retrying a UUID keeps
-the first choice even if the owner changes plans. Photos, results and receipts
-remain visible only to their owner. Generation never publishes a pet. The owner
-can change the choice when saving, subject to the usual membership and publication
-checks on `POST /api/pets`.
+With `auto_save=true`, a successful job creates one design in My Pets. A public
+choice also publishes the design to Discover with the CC BY-NC 4.0 grant described
+above. The API rejects missing visibility with 422 `invalid_pet` and a full library
+with 409 `pet_limit` before charging. Private generation requires active Pro and
+otherwise returns 403 `pet_private_pro_required`. The name combines the species and
+the last four characters of the new pet ID. Photos and job receipts stay private.
+
+Omitting `auto_save` or setting it to false preserves the preview-only workflow.
+In that case `is_public` is an optional preference for a later manual save. The
+owner can change that choice on `POST /api/pets` using the receipt `id` as
+`photo_job_id`. A retry always keeps the original request's saving and visibility
+choices. Reading history or retrying an old UUID cannot publish a previous preview.
 
 The server records the license on submission, `cc-by-nc-4.0` for Free and
 `entropydrop-commercial-1.0` for Pro. Later plan changes and retries keep that license.
@@ -157,7 +165,14 @@ same account and UUID share one job and one five-credit debit. The API checks
 available credits after Space holds. Failed jobs are refunded exactly once.
 The singleton background service reconciles unfinished receipts even after the tab closes.
 In local development the API lifespan task performs this work instead.
-Saving is a separate action and uses the returned receipt `id` as `photo_job_id`.
+The API and background service lock the receipt and owner before saving. The pet
+and completed receipt commit together. If the quota fills, Pro expires for a
+private request or the account is frozen, settlement fails and refunds the charge
+with `pet_limit`, `pet_private_pro_required` or `account_unavailable` respectively.
+The service never changes a private request to public. Submission, status and
+history return the original `is_public` and the automatically saved `saved_pet_id`.
+The ID is null for previews, unfinished or failed jobs, and after deletion.
+Use the pet endpoint for the current design and visibility after edits.
 
 Authenticated `GET /api/pets/photo-jobs/queue-status` returns an uncached snapshot of the pet queue.
 `queued_count` counts jobs waiting ahead of a new submission (only priority jobs for active Pro,
@@ -169,11 +184,15 @@ or missing worker returns 503.
 
 GET `/api/pets/photo-jobs` returns the signed-in account's 12 most recent completed
 designs in `items`, sorted by `created_at` and then `id`, both descending. Each entry
-contains the receipt `id`, UTC `created_at`, `is_public`, `license.code`, `result.species` and
+contains the receipt `id`, UTC `created_at`, `is_public`, `saved_pet_id`, `license.code`, `result.species` and
 `result.config`. The private, uncached history skips refunded or invalid results.
 Opening a previous result neither contacts the generation queue nor costs credits.
 
+Run `python scripts/check_pet_photo.py --offline` with the sibling frontend and Chrome
+to exercise generation with a simulated queue and an isolated SQLite database.
+It checks Free public and Pro private saves in both lists before any edits,
+then updates the same pets from history and checks a failed generation refund.
 For an opt-in live test set `PET_TEST_CAT` and `PET_TEST_DOG` to absolute paths to
-approved development photos, then run `python scripts/check_pet_photo.py`. This uses
-the real worker with temporary Free and Pro accounts and an isolated SQLite database. It checks public saving without a separate license checkbox on Free, private saving on Pro and a failed generation refund.
+approved development photos, then run `python scripts/check_pet_photo.py` with the
+development worker.
 For offline checks run `python -m pytest tests/test_pet_photo.py pet_inference/test_inference.py`.
