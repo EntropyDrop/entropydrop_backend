@@ -16,6 +16,7 @@ from main import app
 import models
 import payment_utils
 import subscription_billing
+from stripe_fixtures import paid_intent
 
 
 @pytest.fixture
@@ -34,11 +35,7 @@ def paid_session(metadata):
     return {
         "id": "cs_recovery", "mode": "payment", "payment_status": "paid", "status": "complete",
         "currency": "usd", "amount_total": int(metadata["amount_cents"]), "metadata": dict(metadata),
-        "payment_intent": {"id": "pi_recovery", "status": "succeeded", "latest_charge": {
-            "id": "ch_recovery", "payment_intent": "pi_recovery", "status": "succeeded",
-            "currency": "usd", "amount_captured": int(metadata["amount_cents"]),
-            "amount_refunded": 0, "disputed": False,
-        }},
+        "payment_intent": paid_intent("pi_recovery", "ch_recovery", int(metadata["amount_cents"])),
     }
 
 

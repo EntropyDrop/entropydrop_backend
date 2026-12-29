@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import logging
-import re
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
@@ -18,13 +17,13 @@ from payment_utils import (
     get_stripe_payment_intent_api,
     get_stripe_refund_api,
 )
+from stripe_ids import valid_stripe_id
 
 logger = logging.getLogger(__name__)
-_STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,120}$")
 
 
 def _validate_stripe_id(value: str | None, label: str = "Stripe ID") -> str:
-    if not value or not _STRIPE_ID_RE.match(value):
+    if not valid_stripe_id(value):
         raise ValueError(f"Invalid {label}")
     return value
 

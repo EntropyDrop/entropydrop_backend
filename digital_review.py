@@ -3,25 +3,31 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from requests import RequestException
 from sqlalchemy.exc import IntegrityError
 
 import payment_utils
-from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
+from credit_payments import fulfill_stripe_credit_session
 from digital_amounts import digital_amounts
 from digital_payment_status import dispute_status, fulfillment_charge, refund_summary
 from models import DigitalCheckout, User
 from order_inventory import checkout_closed_unpaid
 from subscription_billing import fulfill_stripe_pro_session
+from stripe_ids import STRIPE_ID_PATTERN, valid_stripe_id
 
 
 class ReviewDecision(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    model_config = ConfigDict(extra="forbid")
 
     action: Literal["retry", "close", "no_session"]
     note: str = Field(min_length=3, max_length=500)
-    session_id: str | None = Field(default=None, pattern=r"^cs_[A-Za-z0-9_-]{1,117}$")
+    session_id: str | None = Field(default=None, pattern=STRIPE_ID_PATTERN)
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def trim_note(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 def _require(condition, message):
@@ -80,7 +86,7 @@ def resolve_checkout(db, purchase_id, decision: ReviewDecision, admin_id):
                  "Only a missing creation response can be closed without a session")
         outcome = "failed"
     else:
-        _require(session_id and STRIPE_SESSION_ID.fullmatch(session_id), "A Stripe session ID is required")
+        _require(valid_stripe_id(session_id), "A Stripe session ID is required")
         try:
             session, outcome = _verify(session_id, purchase_id, product, decision.action)
         except (payment_utils.StripeNotConfiguredError, RequestException, TimeoutError) as exc:

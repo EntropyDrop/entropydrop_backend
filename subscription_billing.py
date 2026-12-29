@@ -5,7 +5,6 @@ from decimal import Decimal
 from fractions import Fraction
 import logging
 import math
-import re
 import uuid
 
 from fastapi import HTTPException
@@ -20,10 +19,10 @@ from digital_checkout import (
 import generation_priority
 import models
 import payment_utils
+from stripe_ids import valid_stripe_id
 
 logger = logging.getLogger(__name__)
 
-_STRIPE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,120}$")
 
 PRO_CYCLE_DAYS = 31
 UPGRADE_MIN_CENTS = 200  # Minimum $2.00 USD prorated upgrade charge
@@ -704,7 +703,7 @@ def _bind_customer_if_safe(db, user: models.User, session_payload: dict) -> None
     customer_id = session_payload.get("customer")
     if isinstance(customer_id, dict):
         customer_id = customer_id.get("id")
-    if isinstance(customer_id, str) and customer_id and not user.stripe_customer_id:
+    if valid_stripe_id(customer_id) and not user.stripe_customer_id:
         conflict = db.query(models.User.id).filter(
             models.User.stripe_customer_id == customer_id,
             models.User.id != user.id,
@@ -722,8 +721,8 @@ def fulfill_stripe_pro_session(
     is_webhook: bool = False,
 ) -> dict:
     """Idempotently fulfill a paid manual Pro pass (`pro_pass`) or prorated upgrade (`pro_upgrade`)."""
-    session_id = str(session_payload.get("id") or "").strip()
-    if not _STRIPE_SESSION_ID_RE.fullmatch(session_id):
+    session_id = session_payload.get("id")
+    if not valid_stripe_id(session_id):
         raise HTTPException(status_code=400, detail="Invalid Stripe checkout session ID")
 
     metadata = session_payload.get("metadata") or {}

@@ -17,6 +17,8 @@ from digital_payment_status import fulfillment_charge
 from models import DigitalCheckout, User
 from order_inventory import checkout_closed_unpaid
 import payment_utils
+from payment_alerts import observe_paid_checkout
+from stripe_ids import valid_stripe_id
 
 logger = logging.getLogger(__name__)
 ACTIVE = ("creating", "pending")
@@ -79,6 +81,7 @@ def resume_checkout(db, user_id, attempt):
         close_unpaid_checkout(db, session)
         _attempt_error("checkout_closed", "This checkout is closed. Start a new purchase.")
     if session.get("payment_status") == "paid" or session.get("status") == "complete":
+        observe_paid_checkout(db, session, expected_user_id=user_id)
         return {**result, "checkout_status": "complete"}
     if session.get("status") != "open" or session.get("payment_status") != "unpaid" or not session.get("url"):
         _attempt_error("checkout_pending", "The previous checkout is still being verified.")
@@ -91,7 +94,7 @@ def _locked(db, purchase_id):
 
 def _bind(db, purchase_id, session):
     session_id = session.get("id")
-    if not isinstance(session_id, str) or not session_id or len(session_id) > 120:
+    if not valid_stripe_id(session_id):
         raise HTTPException(503, "Payment service returned an invalid checkout ID")
     purchase = _locked(db, purchase_id)
     if purchase.stripe_checkout_session_id not in (None, session_id):
@@ -186,6 +189,11 @@ def close_unpaid_checkout(db, session):
             or any(meta.get(k) != v for k, v in purchase.product.items())):
         raise HTTPException(409, "Checkout does not match the recorded purchase")
     if purchase.state in ACTIVE:
+        if purchase.paid_observed_at is not None:
+            # A stale close must never hide a signed paid observation from operators.
+            purchase.state, purchase.last_error = "manual_review", "paid_status_conflict"
+            db.commit()
+            return
         purchase.stripe_checkout_session_id = session["id"]
         purchase.creation_params = None
         purchase.state = "expired" if session["status"] == "expired" else "failed"
@@ -225,6 +233,7 @@ def lock_purchase(db, session, *, dispute_cleared=False):
         (charge.get("disputed") and not dispute_cleared) or charge.get("refunded") or charge.get("amount_refunded")
     )
     if not purchase and not purchase_id:
+        fulfillment_charge(session)
         if reversed_charge:
             raise HTTPException(409, "Legacy payment requires manual review")
         return None
@@ -295,6 +304,7 @@ def _check_one(db, purchase_id, now):
     if session.get("id") != session_id or (session.get("metadata") or {}).get("purchase_id") != purchase_id:
         _finish(db, purchase_id, "manual_review", "session_mismatch")
     elif session.get("payment_status") == "paid":
+        observe_paid_checkout(db, session, expected_user_id=user_id, now=now)
         if kind == "credits":
             from credit_payments import fulfill_stripe_credit_session
             fulfill_stripe_credit_session(db, session, expected_user_id=user_id)

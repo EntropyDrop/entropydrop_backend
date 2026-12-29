@@ -8,6 +8,7 @@ from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTi
 from database import Base
 
 from ids import generate_base58_id
+from stripe_ids import STRIPE_ID_LENGTH
 
 class User(Base):
     """User model"""
@@ -39,7 +40,7 @@ class User(Base):
     pro_credit_grants_remaining = Column(Integer, default=0, nullable=False, server_default="0")
     # Pending dates and their paying orders. The two fields above index the queue.
     pro_credit_schedule = Column(JSON(none_as_null=True), nullable=True)
-    stripe_customer_id = Column(String(100), unique=True, index=True, nullable=True)
+    stripe_customer_id = Column(String(STRIPE_ID_LENGTH), unique=True, index=True, nullable=True)
     deletion_frozen_at = Column(DateTime(timezone=True), nullable=True, index=True)
     
     @property
@@ -322,12 +323,14 @@ class DigitalCheckout(Base):
     __tablename__ = "digital_checkouts"
     __table_args__ = (
         Index("ix_digital_checkouts_due", "state", "next_check_at"),
+        Index("ix_digital_checkouts_paid", "state", "paid_observed_at",
+              postgresql_where=text("paid_observed_at IS NOT NULL")),
         Index("uq_digital_checkout_attempt", "user_id", "request_key", unique=True),
     )
 
     id = Column(String(32), primary_key=True)
     user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    stripe_checkout_session_id = Column(String(120), unique=True)
+    stripe_checkout_session_id = Column(String(STRIPE_ID_LENGTH), unique=True)
     request_key = Column(String(64))
     request_snapshot = Column(JSON(none_as_null=True))
     product = Column(JSON, nullable=False)
@@ -338,6 +341,8 @@ class DigitalCheckout(Base):
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(String(64))
     review_history = Column(JSON(none_as_null=True))
+    paid_observed_at = Column(DateTime(timezone=True))
+    alert_sent_at = Column(DateTime(timezone=True))
 
 
 class StripeWebhookEvent(Base):
@@ -346,10 +351,10 @@ class StripeWebhookEvent(Base):
     __table_args__ = (Index("ix_stripe_events_state", "state", "updated_at"),)
 
     livemode = Column(Boolean, primary_key=True)
-    account = Column(String(120), primary_key=True)
-    event_id = Column(String(120), primary_key=True)
+    account = Column(String(STRIPE_ID_LENGTH), primary_key=True)
+    event_id = Column(String(STRIPE_ID_LENGTH), primary_key=True)
     event_type = Column(String(100), nullable=False)
-    object_id = Column(String(120))
+    object_id = Column(String(STRIPE_ID_LENGTH))
     state = Column(String(24), nullable=False)
     attempts = Column(Integer, nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
@@ -387,13 +392,13 @@ class Order(Base):
     discount_amount = Column(Float, nullable=False, default=0.0, server_default="0")
 
     paid_at = Column(DateTime(timezone=True), nullable=True) # Timestamp of successful payment
-    stripe_checkout_session_id = Column(String(120), unique=True, nullable=True, index=True)
-    stripe_payment_intent_id = Column(String(120), nullable=True, index=True)
-    stripe_charge_id = Column(String(120), nullable=True)
-    stripe_refund_id = Column(String(120), nullable=True, unique=True)
+    stripe_checkout_session_id = Column(String(STRIPE_ID_LENGTH), unique=True, nullable=True, index=True)
+    stripe_payment_intent_id = Column(String(STRIPE_ID_LENGTH), nullable=True, index=True)
+    stripe_charge_id = Column(String(STRIPE_ID_LENGTH), nullable=True)
+    stripe_refund_id = Column(String(STRIPE_ID_LENGTH), nullable=True, unique=True)
     stripe_tax_cents = Column(Integer)
     stripe_tax_behavior = Column(String(12))
-    stripe_invoice_id = Column(String(120), unique=True, index=True)
+    stripe_invoice_id = Column(String(STRIPE_ID_LENGTH), unique=True, index=True)
     stripe_invoice_paid_cents = Column(Integer)
     goods_status = Column(String(50), nullable=True, index=True)
     figure_review_status = Column(String(20), nullable=True, index=True)
@@ -621,8 +626,8 @@ class CreditLog(Base):
     user_id = Column(String(16), index=True, nullable=False)
     amount = Column(Integer, nullable=False)
     action = Column(String(50), nullable=False)
-    source = Column(String(128), nullable=True)
-    idempotency_key = Column(String(180), nullable=True, unique=True)
+    source = Column(String(512), nullable=True)
+    idempotency_key = Column(String(512), nullable=True, unique=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), index=True)
 
 # Account-owned reservations remain local; world ORM models live in entropydrop_space.

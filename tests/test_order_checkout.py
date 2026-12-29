@@ -327,7 +327,7 @@ def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkey
     api_cred = "_".join(["sk", "test", "unit"])
     monkeypatch.setattr(payment_utils.settings, "STRIPE_SECRET_KEY", api_cred)
     response = Mock()
-    response.json.return_value = {"id": "cs_test_transport", "url": "https://checkout.stripe.com/c/pay/cs_test_transport"}
+    response.json.return_value = {"object": "checkout.session", "livemode": False, "id": "cs_test_transport", "url": "https://checkout.stripe.com/c/pay/cs_test_transport"}
     post = Mock(return_value=response)
     monkeypatch.setattr(payment_utils.requests, "post", post)
 

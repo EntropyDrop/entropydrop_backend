@@ -11,6 +11,7 @@ import backend_utils
 import models
 import payment_utils
 from main import app
+from stripe_fixtures import paid_intent
 
 
 def sign_stripe_body(body: bytes, sig_material: str, timestamp: int | None = None) -> str:
@@ -50,16 +51,7 @@ def pro_pass_checkout_payload(
             "cycles": str(cycles),
             "amount_cents": str(amount_cents),
         },
-        "payment_intent": {
-            "id": f"pi_{session_id}",
-            "created": now_ts,
-            "status": "succeeded",
-            "latest_charge": {
-                "id": f"ch_{session_id}", "payment_intent": f"pi_{session_id}",
-                "status": "succeeded", "currency": "usd", "amount_captured": amount_cents,
-                "amount_refunded": 0, "disputed": False,
-            },
-        },
+        "payment_intent": paid_intent(f"pi_{session_id}", f"ch_{session_id}", amount_cents, created=now_ts),
     }
 
 
@@ -181,10 +173,7 @@ def test_digital_catalog_checkout_to_receipt_while_paused(
         "id": session_id, "mode": captured["mode"], "status": "complete", "payment_status": "paid",
         "metadata": captured["metadata"], "currency": "usd", "amount_total": dollars * 100,
         "created": int(time.time()), "client_reference_id": captured["client_reference_id"],
-        "payment_intent": {"id": "pi_catalog", "status": "succeeded", "latest_charge": {
-            "id": "ch_catalog", "payment_intent": "pi_catalog", "currency": "usd", "status": "succeeded",
-            "amount_captured": dollars * 100, "amount_refunded": 0, "disputed": False,
-        }},
+        "payment_intent": paid_intent("pi_catalog", "ch_catalog", dollars * 100),
     }
 
     def retrieve(identifier, *, expand):

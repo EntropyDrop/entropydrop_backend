@@ -9,6 +9,7 @@ import stripe
 from fastapi import HTTPException
 
 from config import allowed_web_origins, settings
+from stripe_ids import valid_stripe_id
 
 STRIPE_TIMEOUT_SECONDS = 15
 STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300
@@ -76,6 +77,26 @@ def _stripe_headers(idempotency_key: str | None = None) -> dict[str, str]:
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     return headers
+
+
+def _require_reference(value: str) -> None:
+    if not valid_stripe_id(value):
+        raise HTTPException(400, "Invalid Stripe reference")
+
+
+def _provider_object(response, kind: str, reference: str | None = None) -> dict[str, Any]:
+    """Bind an authenticated response to the exact resource requested, including mode."""
+    response.raise_for_status()
+    data = response.json()
+    key = settings.STRIPE_SECRET_KEY.strip()
+    # Stripe Refund objects have no livemode attribute.
+    check_mode = kind != "refund" or (isinstance(data, dict) and "livemode" in data)
+    if (not isinstance(data, dict) or data.get("object") != kind or not valid_stripe_id(data.get("id"))
+            or (reference is not None and data["id"] != reference)
+            or (check_mode and key.startswith(("sk_test_", "rk_test_")) and data.get("livemode") is not False)
+            or (check_mode and key.startswith(("sk_live_", "rk_live_")) and data.get("livemode") is not True)):
+        raise HTTPException(503, "Stripe resource could not be verified")
+    return data
 
 
 def _encode_stripe_form(data: dict[str, Any], prefix: str = "") -> list[tuple[str, str]]:
@@ -166,8 +187,7 @@ def create_stripe_checkout_session_api(
         data=_encode_stripe_form(payload),
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "checkout.session")
 
 
 def get_stripe_checkout_session_api(
@@ -176,24 +196,24 @@ def get_stripe_checkout_session_api(
     expand: list[str] | None = None,
 ) -> dict[str, Any]:
     params = _encode_stripe_form({"expand": expand}) if expand else None
+    _require_reference(session_id)
     response = requests.get(
         f"{_stripe_api_base()}/v1/checkout/sessions/{session_id}",
         headers=_stripe_headers(),
         params=params,
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "checkout.session", session_id)
 
 
 def expire_stripe_checkout_session_api(session_id: str) -> dict[str, Any]:
+    _require_reference(session_id)
     response = requests.post(
         f"{_stripe_api_base()}/v1/checkout/sessions/{session_id}/expire",
         headers=_stripe_headers(),
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "checkout.session", session_id)
 
 
 def get_stripe_payment_intent_api(
@@ -202,14 +222,14 @@ def get_stripe_payment_intent_api(
     expand: list[str] | None = None,
 ) -> dict[str, Any]:
     params = _encode_stripe_form({"expand": expand}) if expand else None
+    _require_reference(payment_intent_id)
     response = requests.get(
         f"{_stripe_api_base()}/v1/payment_intents/{payment_intent_id}",
         headers=_stripe_headers(),
         params=params,
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "payment_intent", payment_intent_id)
 
 
 def update_stripe_payment_intent_shipping_api(
@@ -221,20 +241,23 @@ def update_stripe_payment_intent_shipping_api(
     payload: dict[str, Any] = {"shipping": shipping}
     if metadata:
         payload["metadata"] = metadata
+    _require_reference(payment_intent_id)
     response = requests.post(
         f"{_stripe_api_base()}/v1/payment_intents/{payment_intent_id}",
         headers=_stripe_headers(),
         data=_encode_stripe_form(payload),
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "payment_intent", payment_intent_id)
 
 
 def get_stripe_charge_items_api(
     charge_id: str, resource: Literal["refunds", "disputes"]
 ) -> dict[str, Any]:
     """Read one payment's refund or dispute records without initiating an action."""
+    if resource not in ("refunds", "disputes"):
+        raise ValueError("Unsupported charge resource")
+    _require_reference(charge_id)
     response = requests.get(
         f"{_stripe_api_base()}/v1/{resource}",
         headers=_stripe_headers(),
@@ -260,24 +283,24 @@ def create_stripe_refund_api(
     }
     if metadata:
         payload["metadata"] = metadata
+    _require_reference(payment_intent_id)
     response = requests.post(
         f"{_stripe_api_base()}/v1/refunds",
         headers=_stripe_headers(idempotency_key),
         data=_encode_stripe_form(payload),
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "refund")
 
 
 def get_stripe_refund_api(refund_id: str) -> dict[str, Any]:
+    _require_reference(refund_id)
     response = requests.get(
         f"{_stripe_api_base()}/v1/refunds/{refund_id}",
         headers=_stripe_headers(),
         timeout=STRIPE_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
-    return response.json()
+    return _provider_object(response, "refund", refund_id)
 
 
 def verify_stripe_webhook_signature(

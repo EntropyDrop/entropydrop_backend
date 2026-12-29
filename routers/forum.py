@@ -902,7 +902,7 @@ async def list_notifications(
         sender = sender_map.get(n.sender_id)
         post = post_map.get(n.post_id) if n.type not in ("daily_login", "monthly_login", "subscription_grant", "system_gift") else None
         
-        if n.order_id:
+        if n.order_id or n.type == "digital_payment_overdue":
             sender_name = "System"
             post_title = None
         elif n.type in ("daily_login", "monthly_login", "subscription_grant"):

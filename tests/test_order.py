@@ -2,6 +2,7 @@ import pytest
 from models import User, Order, OrderItem
 from auth import get_current_user
 import uuid
+from stripe_fixtures import paid_intent
 
 pytestmark = pytest.mark.usefixtures("mock_auth")
 
@@ -224,10 +225,12 @@ def stripe_order_session_payload(order, *, payment_status="paid", amount_cents=N
         },
         "metadata": {"kind": "order", "order_id": order_id or order.id, "user_id": order.user_id},
         "payment_intent": {
-            "id": pi_id,
+            "object": "payment_intent", "amount": total_cents, "amount_received": total_cents,
+            "currency": currency, "id": pi_id,
             "status": "succeeded" if payment_status == "paid" else "requires_payment_method",
             "latest_charge": {
-                "id": f"ch_{order.id}",
+                "object": "charge", "amount": total_cents, "paid": payment_status == "paid",
+                "captured": payment_status == "paid", "id": f"ch_{order.id}",
                 "payment_intent": pi_id,
                 "status": "succeeded" if payment_status == "paid" else "pending",
                 "currency": currency,
@@ -492,11 +495,7 @@ def _stripe_pro_pass_fixture(
             "cycles": str(cycles),
             "amount_cents": str(amount_cents),
         },
-        "payment_intent": {
-            "id": f"pi_{session_id}",
-            "created": paid_ts,
-            "latest_charge": {"id": f"ch_{session_id}"},
-        },
+        "payment_intent": paid_intent(f"pi_{session_id}", f"ch_{session_id}", amount_cents, created=paid_ts),
     }
 
 

@@ -157,7 +157,7 @@ def test_provider_post_only_opts_into_configured_features(
     monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", "test-only")
     monkeypatch.setattr(settings, "STRIPE_API_BASE", "https://stripe-api.example.invalid")
     post = Mock(return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
-        "id": "cs_recovery", "url": "https://checkout.stripe.com/c/pay/cs_recovery",
+        "object": "checkout.session", "livemode": False, "id": "cs_recovery", "url": "https://checkout.stripe.com/c/pay/cs_recovery",
     }))
     monkeypatch.setattr(payment_utils.requests, "post", post)
     result = client.post(route, json=payload, headers=KEY)
@@ -332,7 +332,7 @@ def test_wechat_payment_is_fulfilled_once_and_verifiable(db, buyer, client, monk
 
 
 @pytest.mark.parametrize("change", [
-    {"id": "py_"}, {"id": "py_bad/id"}, {"id": "pi_other"}, {"object": "refund"},
+    {"id": "py_ "}, {"id": "py_bad/id"}, {"id": "pi_recovery"}, {"object": "refund"},
     {"payment_intent": "pi_other"}, {"currency": "eur"}, {"amount_captured": 799},
     {"paid": False}, {"captured": False},
 ])
@@ -357,7 +357,7 @@ def test_signed_redelivery_uses_one_receipt_and_retries_early_invoice_without_gr
     session = taxed(params["metadata"])
     session["customer"] = "cus_owner"
     invoice = {
-        "id": "in_sale", "metadata": params["invoice_creation"]["invoice_data"]["metadata"],
+        "id": "in_sale", "object": "invoice", "metadata": params["invoice_creation"]["invoice_data"]["metadata"],
         "amount_paid": session["amount_total"], "amount_remaining": 0, "total": session["amount_total"],
         "status": "paid", "currency": "usd", "customer": "cus_owner",
         "hosted_invoice_url": "https://invoice.stripe.com/never-store-this",
@@ -548,7 +548,7 @@ def test_checkout_to_invoice_over_prepared_stripe_http_requests(
             assert form["mode"] == "payment" and "{CHECKOUT_SESSION_ID}" in form["success_url"]
             assert form["line_items[0][price_data][unit_amount]"] == metadata["amount_cents"]
             posts.append(form)
-            current.update(id="cs_recovery", mode="payment", metadata=metadata, status="open",
+            current.update(id="cs_recovery", object="checkout.session", livemode=False, mode="payment", metadata=metadata, status="open",
                            payment_status="unpaid", url="https://checkout.stripe.com/c/pay/cs_recovery")
             body = current
         elif request.method == "GET" and url.path == "/v1/checkout/sessions/cs_recovery":
@@ -570,7 +570,7 @@ def test_checkout_to_invoice_over_prepared_stripe_http_requests(
     assert first.status_code == 200, first.text
     assert client.post(route, json=payload, headers=KEY).json() == first.json()
     current.update(taxed(current["metadata"]), customer="cus_customer", invoice="in_paid", url=None)
-    invoice.update(id="in_paid", status="paid", amount_paid=current["amount_total"], total=current["amount_total"],
+    invoice.update(id="in_paid", object="invoice", status="paid", amount_paid=current["amount_total"], total=current["amount_total"],
                    amount_remaining=0, currency="usd", customer="cus_customer",
                    hosted_invoice_url="https://invoice.stripe.com/i/fixture",
                    metadata={k: current["metadata"][k] for k in ("kind", "purchase_id")})

@@ -1,13 +1,15 @@
 """Compose independent payment holds while the caller owns the order row lock."""
-import re
 
 import models
+from stripe_ids import valid_stripe_id
 
 
 _REFUND_STATUSES = {"pending", "requires_action", "succeeded", "failed", "canceled"}
 
 
 def record_dispute(order: models.Order, dispute_id: str, outcome: str) -> bool:
+    if not valid_stripe_id(dispute_id):
+        return False
     state = dict(order.payment_review_state or {})
     disputes = dict(state.get("disputes", {}))
     if disputes.get(dispute_id) in ("won", "lost"):
@@ -19,7 +21,7 @@ def record_dispute(order: models.Order, dispute_id: str, outcome: str) -> bool:
 
 
 def record_refund(order: models.Order, refund_id: str | None, status: str, amount: int) -> bool:
-    if (not isinstance(refund_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{3,120}", refund_id)
+    if (not valid_stripe_id(refund_id)
             or status not in _REFUND_STATUSES or (status == "succeeded" and amount <= 0)):
         return False
     state = dict(order.payment_review_state or {})

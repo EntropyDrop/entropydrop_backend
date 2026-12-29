@@ -1,7 +1,6 @@
 """Stripe webhook endpoint for Checkout fulfillment, refunds, and disputes."""
 from decimal import Decimal
 import json
-import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from requests import RequestException
@@ -12,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 import models
 import payment_utils
 from config import settings
-from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
+from credit_payments import fulfill_stripe_credit_session
 from digital_checkout import ReviewRecorded, close_unpaid_checkout
 from digital_amounts import digital_amounts, requested_invoice_id, verified_paid_invoice
 from digital_payment_status import fulfillment_charge
@@ -24,10 +23,11 @@ from rate_limit import limiter
 from stripe_events import AwaitingOrder, handle_delivery
 from payment_review import apply_payment_holds, observe_charge_refunds, record_dispute, record_refund
 from subscription_billing import fulfill_stripe_pro_session, reverse_pro_cycles
+from payment_alerts import observe_paid_checkout
+from stripe_ids import valid_stripe_id
 
 router = APIRouter(prefix="/api/webhooks", tags=["webhooks"])
 
-_STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,120}$")
 _DISPUTE_WON_STATUSES = {"won", "warning_closed", "prevented"}
 
 
@@ -39,11 +39,13 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
 
 
 def _extract_id(value) -> str | None:
+    if value is None:
+        return None
     if isinstance(value, dict):
         value = value.get("id")
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
+    if not valid_stripe_id(value):
+        raise HTTPException(400, "Invalid Stripe resource reference")
+    return value
 
 
 def _order_cents(order: models.Order) -> int:
@@ -80,11 +82,13 @@ def _find_matching_order_ids(
             charge_conflict = bool(charge_id and candidate.stripe_charge_id and candidate.stripe_charge_id != charge_id)
             if not pi_conflict and not charge_conflict:
                 ids.append(candidate.id)
-    return list(dict.fromkeys(ids))
+    if len(ids) > 1:
+        raise HTTPException(409, "Stripe references point to multiple orders")
+    return ids
 
 
 def _set_order_refund_id_if_safe(db: Session, order: models.Order, refund_id: str | None) -> None:
-    if not refund_id or not _STRIPE_ID_RE.match(refund_id):
+    if not valid_stripe_id(refund_id):
         return
     if order.stripe_refund_id == refund_id:
         return
@@ -125,7 +129,9 @@ def _apply_partial_refund(db: Session, order: models.Order) -> None:
     apply_payment_holds(order)
 
 
-def _lock_order_and_optional_user(db: Session, order_id: str) -> tuple[models.Order | None, models.User | None]:
+def _lock_order_and_optional_user(
+    db: Session, order_id: str, pi_id: str | None, charge_id: str | None,
+) -> tuple[models.Order | None, models.User | None]:
     meta = db.query(models.Order.user_id, models.Order.order_type).filter_by(id=order_id).first()
     if not meta:
         return None, None
@@ -133,6 +139,10 @@ def _lock_order_and_optional_user(db: Session, order_id: str) -> tuple[models.Or
     if meta.order_type == "subscription":
         user = db.query(models.User).filter_by(id=meta.user_id).with_for_update().populate_existing().first()
     order = db.query(models.Order).filter_by(id=order_id).with_for_update().populate_existing().first()
+    # A match on one reference cannot override a conflict on the other.
+    if order and ((pi_id and order.stripe_payment_intent_id not in (None, pi_id))
+                  or (charge_id and order.stripe_charge_id not in (None, charge_id))):
+        raise HTTPException(409, "Stripe payment references do not match this order")
     return order, user
 
 
@@ -150,7 +160,7 @@ def _handle_charge_refunded(db: Session, resource: dict) -> None:
         raise AwaitingOrder()
 
     for order_id in order_ids:
-        order, user = _lock_order_and_optional_user(db, order_id)
+        order, user = _lock_order_and_optional_user(db, order_id, pi_id, charge_id)
         if not order:
             db.rollback()
             continue
@@ -197,7 +207,7 @@ def _handle_refund_updated(db: Session, resource: dict) -> None:
         raise AwaitingOrder()
 
     for order_id in order_ids:
-        order, user = _lock_order_and_optional_user(db, order_id)
+        order, user = _lock_order_and_optional_user(db, order_id, pi_id, charge_id)
         if not order:
             db.rollback()
             continue
@@ -239,7 +249,7 @@ def _handle_dispute_event(db: Session, event_type: str, resource: dict) -> None:
         raise AwaitingOrder()
 
     for order_id in order_ids:
-        order, user = _lock_order_and_optional_user(db, order_id)
+        order, user = _lock_order_and_optional_user(db, order_id, pi_id, charge_id)
         if not order:
             db.rollback()
             continue
@@ -267,7 +277,7 @@ def _handle_dispute_event(db: Session, event_type: str, resource: dict) -> None:
 def _current_digital_session(resource, *, closing=False):
     session_id = resource.get("id")
     metadata = resource["metadata"]
-    if not isinstance(session_id, str) or not STRIPE_SESSION_ID.fullmatch(session_id):
+    if not valid_stripe_id(session_id):
         raise HTTPException(400, "Invalid digital checkout ID")
     # Stripe events are snapshots. Read current charge data before taking any locks.
     try:
@@ -372,7 +382,11 @@ def _dispatch_event(db, event_type, resource):
         if mode == "payment" and kind in ("credits", "pro_pass", "pro_upgrade"):
             if not closing and resource.get("payment_status") != "paid":
                 return {"status": "success"}
+            if not closing:
+                observe_paid_checkout(db, resource)
             session = _current_digital_session(resource, closing=closing)
+            if closing:
+                observe_paid_checkout(db, session)
             if session.get("payment_status") != "paid":
                 close_unpaid_checkout(db, session)
                 return {"status": "success"}

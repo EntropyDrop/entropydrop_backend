@@ -302,13 +302,13 @@ def award_subscription_credits(
     user.credits = (user.credits or 0) + granted_credits
 
     if source_label:
-        source_str = source_label[:100]
+        source_str = source_label
     else:
         source_str = (
             f"Pro Membership Webhook Grant: {subscription_id}"
             if is_webhook
             else f"Pro Membership Activation Grant: {subscription_id}"
-        )[:100]
+        )
 
     credit_log = models.CreditLog(
         user_id=user.id,

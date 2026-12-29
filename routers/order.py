@@ -3,7 +3,6 @@ import datetime
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
 import logging
-import re
 from types import SimpleNamespace
 from typing import Optional
 import uuid
@@ -19,7 +18,6 @@ from config import settings
 from credit_balance import lock_balance
 from credit_payments import (
     CREDIT_ORDER_PREFIX,
-    STRIPE_SESSION_ID,
     credit_purchase_logs,
     credit_purchase_order,
     verified_credit_order,
@@ -67,13 +65,14 @@ from subscription_billing import (
     fulfill_stripe_pro_session,
     pro_pass_catalog_response,
 )
+from payment_alerts import observe_paid_checkout
+from stripe_ids import valid_stripe_id
 
 logger = logging.getLogger(__name__)
 
 STRIPE_CURRENCY_CODE = "usd"
 FIGURE_CREDITS_PER_ITEM = 300
 FIGURE_CREDITS_REDEMPTION_ENABLED = False
-_STRIPE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{3,120}$")
 _TERMINAL_OR_SETTLED_ORDER_STATUSES = (
     "paid",
     "shipping",
@@ -105,7 +104,7 @@ def _order_cents(value) -> int:
 
 
 def _validate_stripe_id(value: str | None, label: str = "Stripe ID") -> str:
-    if not value or not _STRIPE_ID_RE.match(value):
+    if not valid_stripe_id(value):
         raise HTTPException(status_code=400, detail=f"Invalid {label}")
     return value
 
@@ -336,7 +335,7 @@ def _record_order_payment(db, order, payload):
     customer_id = payload.get("customer")
     if isinstance(customer_id, dict):
         customer_id = customer_id.get("id")
-    if user and isinstance(customer_id, str) and customer_id and not user.stripe_customer_id:
+    if user and valid_stripe_id(customer_id) and not user.stripe_customer_id:
         conflict = db.query(models.User.id).filter(
             models.User.stripe_customer_id == customer_id,
             models.User.id != user.id,
@@ -981,7 +980,7 @@ def get_credit_payment(
     purchase, payment = _credit_purchase(db, current_user.id, id)
     if not payment:
         session_id = credit_purchase_order(purchase).stripe_checkout_session_id
-        if not STRIPE_SESSION_ID.fullmatch(session_id):
+        if not valid_stripe_id(session_id):
             raise HTTPException(status_code=409, detail="Payment details are unavailable")
         try:
             payload = get_stripe_checkout_session_api(session_id, expand=["payment_intent.latest_charge"])
@@ -1290,7 +1289,7 @@ def create_order_checkout_session(
         except HTTPException:
             raise
         except Exception as e:
-            print(f"Error fetching Stripe checkout session: {e}")
+            logger.warning("Stripe Checkout error while fetching (%s)", type(e).__name__)
             raise HTTPException(status_code=500, detail="Failed to create payment session")
 
         if existing_session.get("payment_status") == "paid":
@@ -1433,7 +1432,7 @@ def create_order_checkout_session(
         raise
     except Exception as e:
         db.rollback()
-        print(f"Error preparing Stripe checkout session: {e}")
+        logger.warning("Stripe Checkout error while preparing (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to create payment session")
 
     # Phase 3: External Stripe API call with ZERO DB row locks held.
@@ -1498,7 +1497,7 @@ def create_order_checkout_session(
             idempotency_key=idempotency_key,
         )
         created_id = created_session.get("id") if isinstance(created_session, dict) else None
-        if not isinstance(created_id, str) or not _STRIPE_ID_RE.fullmatch(created_id):
+        if not valid_stripe_id(created_id):
             raise RuntimeError("Stripe checkout session missing id")
     except StripeNotConfiguredError:
         _abandon_checkout_attempt()
@@ -1508,7 +1507,7 @@ def create_order_checkout_session(
         raise
     except Exception as e:
         _abandon_checkout_attempt()
-        print(f"Error creating Stripe checkout session: {e}")
+        logger.warning("Stripe Checkout error while creating (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to create payment session")
 
     # Phase 4: Re-verify writable user + order state, bind created session ID, and commit.
@@ -1547,7 +1546,7 @@ def create_order_checkout_session(
         raise
     except Exception as e:
         _abandon_checkout_attempt(created_id)
-        print(f"Error saving Stripe checkout session: {e}")
+        logger.warning("Stripe Checkout error while saving (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to create payment session")
 
     if req is None:
@@ -1646,7 +1645,7 @@ def activate_subscription(
     current_user: models.User = Depends(auth.get_current_user),
 ):
     """Verify and activate a manual-renewal Pro pass or prorated upgrade after Stripe Checkout."""
-    checkout_session_id = req.session_id.strip() if req.session_id else ""
+    checkout_session_id = req.session_id
     if not checkout_session_id:
         raise HTTPException(status_code=400, detail="Checkout session ID is required")
     _validate_stripe_id(checkout_session_id, "Stripe checkout session ID")
@@ -1656,10 +1655,14 @@ def activate_subscription(
             checkout_session_id,
             expand=["payment_intent.latest_charge"],
         )
+        if not isinstance(session_data, dict) or session_data.get("id") != checkout_session_id:
+            raise HTTPException(409, "Checkout session mismatch")
+        owner_id = current_user.id
+        observe_paid_checkout(db, session_data, expected_user_id=owner_id)
         return fulfill_stripe_pro_session(
             db,
             session_data,
-            expected_user_id=current_user.id,
+            expected_user_id=owner_id,
             is_webhook=False,
         )
     except StripeNotConfiguredError:
@@ -1667,5 +1670,5 @@ def activate_subscription(
     except HTTPException:
         raise
     except Exception as e:
-        print(f"Failed to activate Pro pass: {e}")
+        logger.warning("Pro pass activation failed (%s)", type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to verify Pro pass payment")

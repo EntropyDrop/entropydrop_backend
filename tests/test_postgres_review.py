@@ -25,6 +25,7 @@ import subscription_billing
 from database import Base
 from order_inventory import lock_order
 from routers import order as orders
+from stripe_fixtures import paid_intent
 
 pytestmark = pytest.mark.skipif(not os.environ.get("REVIEW_POSTGRES_URL"), reason="Requires disposable PostgreSQL")
 ROOT = Path(__file__).resolve().parents[1]
@@ -217,19 +218,7 @@ def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypa
             }},
             "customer_details": {"phone": "+14085550100"},
             "metadata": {"kind": "order", "order_id": f"race-{order_idx}"},
-            "payment_intent": {
-                "id": f"pi_{order_idx}",
-                "status": "succeeded",
-                "latest_charge": {
-                    "id": f"ch_{order_idx}",
-                    "payment_intent": f"pi_{order_idx}",
-                    "status": "succeeded",
-                    "currency": "usd",
-                    "amount_captured": 2000,
-                    "amount_refunded": 0,
-                    "disputed": False,
-                },
-            },
+            "payment_intent": paid_intent(f"pi_{order_idx}", f"ch_{order_idx}", 2000),
         }
     monkeypatch.setattr(orders, "get_stripe_checkout_session_api", payload)
     barrier = threading.Barrier(2)
@@ -294,8 +283,7 @@ def test_concurrent_checkout_return_and_webhook_fulfill_once(postgres, monkeypat
     session = {
         "id": "cs_test_parallel", "mode": "payment", "status": "complete", "payment_status": "paid",
         "currency": "usd", "amount_total": cents, "metadata": meta, "created": int(now.timestamp()),
-        "payment_intent": {"id": "pi_test_parallel", "created": int(now.timestamp()),
-                           "latest_charge": {"id": "ch_test_parallel"}},
+        "payment_intent": paid_intent("pi_test_parallel", "ch_test_parallel", cents, created=int(now.timestamp())),
     }
     barrier = threading.Barrier(2)
 
@@ -426,6 +414,7 @@ def test_distinct_paid_renewals_refresh_preloaded_user_after_lock(postgres, monk
             assert user.pro_expires_at == expiry
             session = {
                 "id": f"cs_renewal_{index}", "mode": "payment", "payment_status": "paid",
+                "payment_intent": paid_intent(f"pi_renewal_{index}", f"debit_renewal_{index}", 800),
                 "currency": "usd", "amount_total": 800, "metadata": {
                     "kind": "pro_pass", "user_id": user.id, "tier": "pro_plus", "pro_level": "pro-plus",
                     "duration_days": "31", "cycles": "1", "amount_cents": "800",
@@ -441,7 +430,9 @@ def test_distinct_paid_renewals_refresh_preloaded_user_after_lock(postgres, monk
         user = db.get(models.User, "race-user")
         assert user.pro_expires_at == expiry + timedelta(days=62)
         assert user.pro_credit_next_grant_at == expiry and user.pro_credit_grants_remaining == 2
-        assert db.query(models.Order).filter_by(status="paid").count() == 2
+        orders = db.query(models.Order).filter_by(status="paid").all()
+        assert len(orders) == 2
+        assert {order.stripe_charge_id for order in orders} == {"debit_renewal_1", "debit_renewal_2"}
         assert db.query(models.CreditLog).count() == user.credits == 0
 
 
@@ -494,10 +485,7 @@ def test_credit_reconciliation_and_webhook_race_fulfill_once(postgres, monkeypat
                "credits": "50", "purchase_id": "digital-race"}
     session = {"id": session_id, "mode": "payment", "payment_status": "paid",
                "currency": "usd", "amount_total": 500, "metadata": product,
-               "payment_intent": {"id": "pi_race", "status": "succeeded", "latest_charge": {
-                   "id": "ch_race", "payment_intent": "pi_race", "status": "succeeded",
-                   "currency": "usd", "amount_captured": 500, "disputed": False, "amount_refunded": 0,
-               }}}
+               "payment_intent": paid_intent("pi_race", "ch_race", 500)}
     with Session(engine) as db:
         db.add(models.DigitalCheckout(id=product["purchase_id"], user_id="race-user", state="pending",
                                       stripe_checkout_session_id=session_id, product=product,
@@ -545,10 +533,7 @@ def test_concurrent_digital_reviews_grant_only_once(postgres, monkeypatch):
         return {
             "id": sid, "mode": "payment", "payment_status": "paid", "metadata": product,
             "currency": "usd", "amount_total": 500,
-            "payment_intent": {"id": "pi_review", "status": "succeeded", "latest_charge": {
-                "id": "ch_review", "payment_intent": "pi_review", "status": "succeeded",
-                "amount_captured": 500, "currency": "usd", "disputed": False, "amount_refunded": 0,
-            }},
+            "payment_intent": paid_intent("pi_review", "ch_review", 500),
         }
 
     monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lookup)
@@ -926,3 +911,65 @@ def test_stripe_sales_migration_round_trip_keeps_orders_and_legacy_checkouts(pos
         assert conn.scalar(sa.text("SELECT count(*) FROM digital_checkouts WHERE user_id = 'legacy'")) == 2
         assert conn.scalar(sa.text("SELECT total_price FROM orders WHERE id = 'old-order'")) == 5
         assert not sa.inspect(conn).has_table("stripe_webhook_events")
+
+
+def test_stripe_long_references_survive_migration_and_protect_downgrade(postgres, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+    import database
+    import payment_alerts
+    from config import settings
+
+    engine, url = postgres
+    migrate(url, "upgrade", "head")
+    inspector = sa.inspect(engine)
+    for table, columns in {
+        "users": ["stripe_customer_id"],
+        "digital_checkouts": ["stripe_checkout_session_id"],
+        "stripe_webhook_events": ["account", "event_id", "object_id"],
+        "orders": ["stripe_checkout_session_id", "stripe_payment_intent_id", "stripe_charge_id",
+                   "stripe_refund_id", "stripe_invoice_id"],
+        "credit_logs": ["source", "idempotency_key"],
+    }.items():
+        sizes = {column["name"]: column["type"].length for column in inspector.get_columns(table)
+                 if column["name"] in columns}
+        assert sizes == dict.fromkeys(columns, 512 if table == "credit_logs" else 255)
+
+    sid, intent_id, charge_id = ("session".ljust(255, "1"), "intent".ljust(255, "2"), "payment".ljust(255, "3"))
+    now = datetime.now(timezone.utc)
+    product = dict(user_id="buyer", kind="credits", credits="50", amount_cents="500", purchase_id="payment")
+    with Session(engine) as db:
+        db.add_all([models.User(id="buyer", email="buyer@example.test", credits=0),
+                    models.User(id="admin", email="admin@example.test")])
+        db.commit()
+        db.add(models.DigitalCheckout(
+            id="payment", user_id="buyer", product=product, state="pending", stripe_checkout_session_id=sid,
+            created_at=now, next_check_at=now, paid_observed_at=now - timedelta(minutes=8),
+        ))
+        db.commit()
+    monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setattr(settings, "ADMIN_EMAILS", "admin@example.test")
+    barrier = threading.Barrier(2)
+
+    def alert(_):
+        barrier.wait(timeout=5)
+        return payment_alerts.alert_paid_checkouts(now=now)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(alert, range(2))) == [0, 1]
+    with Session(engine) as db:
+        assert db.query(models.ForumNotification).one().user_id == "admin"
+        session = {
+            "id": sid, "mode": "payment", "status": "complete", "payment_status": "paid",
+            "metadata": product, "currency": "usd", "amount_total": 500,
+            "payment_intent": paid_intent(intent_id, charge_id, 500),
+        }
+        credit_payments.fulfill_stripe_credit_session(db, session)
+        assert credit_payments.fulfill_stripe_credit_session(db, session)["duplicate"]
+        assert not payment_alerts.overdue_checkouts(db, now).count()
+        assert db.query(models.CreditLog).one().source == "Stripe: " + sid
+        assert db.query(models.Order).one().stripe_charge_id == charge_id
+    with pytest.raises(AssertionError, match="Downgrade would truncate"):
+        migrate(url, "downgrade", "f4b813c659ad")
+    with Session(engine) as db:
+        assert db.query(models.Order).one().stripe_payment_intent_id == intent_id
+        assert db.query(models.CreditLog).one().idempotency_key == "stripe_credit:" + sid

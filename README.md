@@ -97,7 +97,7 @@ Old assets stay available to tabs running the previous version.
   migration before withdrawal.
 ## One-time payments, Pro passes and receipts
 
-- [Stripe Checkout setup and verification](docs/stripe-checkout.md) covers the additive migration `f4b813c659ad`, browser retries, sandbox checks, signed events, optional Stripe Tax and paid invoices. Deploy the migration before the API and background worker. Keep the payment flags closed while preparing an environment.
+- [Stripe Checkout setup and verification](docs/stripe-checkout.md) covers migration `e5748c37bd21`, opaque references, signed events, overdue payment alerts, hosted sandbox tests, optional Stripe Tax and paid invoices. Deploy the migration before the API and background worker. Keep the payment flags closed while preparing an environment.
 - New payments require an explicit `config:payment_enabled` value of `1` in Redis. Missing, malformed or unreadable flags keep checkout closed. New print orders and payments for existing unpaid print orders also require `config:figure_orders_enabled` to be `1`. The flags are independent. Deploying the code does not set either flag. Clients use `GET /api/orders/payment/status` with caching disabled.
 - Credit Packs and 31-, 93- or 372-day Pro passes are one-time USD purchases. Pro renewals are manual. Renewing the same tier early preserves the grant schedule. The new term starts at the previous expiry.
 - A new Free account earns 10 Credits on sign-in. The next reward requires 31 full days since the later of the last Free grant and the last Pro expiry. The first eligible sign-in grants a single reward even after a long absence. Pro grants of 100 or 300 Credits continue automatically every 31 days while subscribed.

@@ -2,7 +2,6 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
-import re
 
 from fastapi import HTTPException
 
@@ -10,6 +9,7 @@ import models
 from digital_amounts import digital_amounts, requested_invoice_id, verified_paid_invoice
 import payment_utils
 import schemas
+from stripe_ids import valid_stripe_id
 
 
 def _require(condition):
@@ -30,7 +30,7 @@ def _charge_items(charge_id, resource):
     for item in data["data"]:
         _require(isinstance(item, dict) and item.get("charge") == charge_id)
         item_id = item.get("id")
-        _require(isinstance(item_id, str) and item_id and item_id not in seen)
+        _require(valid_stripe_id(item_id) and item_id not in seen)
         seen.add(item_id)
         yield item
 
@@ -69,24 +69,23 @@ def dispute_status(charge: dict):
 
 def verified_charge(session: dict, total: int):
     """Require a captured USD charge bound to the expanded payment intent."""
+    _require(session.get("mode") == "payment" and session.get("payment_status") == "paid")
+    _require(session.get("currency") == "usd" and _positive_cents(session.get("amount_total")) == total)
     intent = session.get("payment_intent")
-    _require(isinstance(intent, dict) and intent.get("status") == "succeeded")
+    _require(isinstance(intent, dict) and intent.get("object") == "payment_intent")
     intent_id = intent.get("id")
-    _require(isinstance(intent_id, str) and intent_id.startswith("pi_"))
+    _require(valid_stripe_id(intent_id) and intent.get("status") == "succeeded")
     charge = intent.get("latest_charge")
-    _require(isinstance(charge, dict) and charge.get("payment_intent") == intent_id)
-    # Stripe can return a py_ Charge for non-card methods such as WeChat Pay.
-    # Keep the original ID for refund lookups and order reconciliation.
-    charge_id = charge.get("id")
-    _require(isinstance(charge_id, str) and re.fullmatch(r"(?:ch|py)_[A-Za-z0-9_-]{1,117}", charge_id))
-    _require(charge.get("object", "charge") == "charge")
-    _require(charge.get("paid", True) is True and charge.get("captured", True) is True)
+    # A card Charge and a WeChat Pay Charge can have different ID formats.
+    _require(isinstance(charge, dict) and charge.get("object") == "charge")
+    _require(valid_stripe_id(charge.get("id")) and charge["id"] != intent_id)
+    _require(charge.get("payment_intent") == intent_id)
+    _require(charge.get("paid") is True and charge.get("captured") is True)
     _require(charge.get("status") == "succeeded" and charge.get("currency") == "usd")
-    _require(_positive_cents(charge.get("amount_captured")) == total)
-    _require(intent.get("currency", "usd") == "usd")
-    for obj, field in ((intent, "amount"), (intent, "amount_received"), (charge, "amount")):
-        if field in obj:
-            _require(_positive_cents(obj[field]) == total)
+    _require(intent.get("currency") == "usd")
+    for obj, field in ((intent, "amount"), (intent, "amount_received"),
+                       (charge, "amount"), (charge, "amount_captured")):
+        _require(_positive_cents(obj.get(field)) == total)
     return intent_id, charge
 
 
@@ -95,10 +94,14 @@ def fulfillment_charge(session: dict):
     intent = session.get("payment_intent")
     charge = intent.get("latest_charge") if isinstance(intent, dict) else None
     if (not isinstance(charge, dict) or not charge.get("id") or not intent.get("id")
+            or any(key not in intent for key in ("object", "currency", "status", "amount", "amount_received"))
+            or any(key not in charge for key in ("object", "currency", "status", "amount", "amount_captured",
+                                                 "payment_intent", "paid", "captured"))
             or type(charge.get("disputed")) is not bool or type(charge.get("amount_refunded")) is not int):
         raise HTTPException(503, "Payment charge details are not available")
-    _require(session.get("currency") == "usd")
-    return verified_charge(session, _positive_cents(session.get("amount_total")))
+    total = _positive_cents(session.get("amount_total"))
+    _require(0 <= charge["amount_refunded"] <= total)
+    return verified_charge(session, total)
 
 
 def _hosted_invoice_url(invoice):
@@ -114,7 +117,7 @@ def verify_digital_payment(
     order_id: str, user_id: str, order: models.Order | None, purchase: models.CreditLog | None,
 ) -> schemas.DigitalPaymentStatus:
     """Fetch only by a session from the authenticated owner's existing purchase."""
-    from credit_payments import STRIPE_CREDIT_SOURCE, STRIPE_SESSION_ID
+    from credit_payments import STRIPE_CREDIT_SOURCE
 
     if order is not None:
         _require(order.user_id == user_id and order.order_type == ("credits" if purchase else "subscription"))
@@ -126,7 +129,7 @@ def verify_digital_payment(
     else:
         _require(order is not None)
         session_id = order.stripe_checkout_session_id
-    _require(session_id and STRIPE_SESSION_ID.fullmatch(session_id))
+    _require(valid_stripe_id(session_id))
     expand = ["payment_intent.latest_charge"]
     if order and order.stripe_invoice_id and order.stripe_invoice_paid_cents is not None:
         expand.append("invoice")

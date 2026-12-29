@@ -26,3 +26,5 @@ venv/
 tools/
 *.md
 .DS_Store
+
+scripts/stripe_sandbox.py

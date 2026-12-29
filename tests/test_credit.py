@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from auth import get_current_user
 from models import CreditLog, Order, User
+from stripe_fixtures import paid_intent
 
 
 @pytest.fixture(autouse=True)
@@ -88,20 +89,7 @@ def stripe_credit_session(
             "credits": str(credits),
             "amount_cents": str(amount_total),
         },
-        "payment_intent": {
-            "id": "pi_credit_111",
-            "status": "succeeded",
-            "amount": amount_total,
-            "amount_received": amount_total,
-            "currency": "usd",
-            "created": 1736512496,
-            "latest_charge": {
-                "id": "ch_credit_111",
-                "amount": amount_total,
-                "amount_refunded": amount_refunded,
-                "refunded": amount_refunded >= amount_total and amount_total > 0,
-            },
-        },
+        "payment_intent": paid_intent("pi_credit_111", "ch_credit_111", amount_total, created=1736512496, refunded=amount_refunded),
     }
 
 

@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import re
 
 from fastapi import HTTPException
 from sqlalchemy import insert
@@ -10,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from config import settings
 from models import StripeWebhookEvent
+from stripe_ids import valid_stripe_id
 
 
 class AwaitingOrder(HTTPException):
@@ -65,7 +65,7 @@ def handle_delivery(db, event, resource, process):
     if identifier is None:
         # Signed envelopes without IDs still get a stable, non-sensitive receipt.
         identifier = "digest_" + hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
-    if not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,120}", s)
+    if not all(valid_stripe_id(s)
                for s in (account, identifier, object_id if object_id is not None else "none")):
         raise HTTPException(400, "Invalid Stripe event identifiers")
     key = (live, account, identifier)

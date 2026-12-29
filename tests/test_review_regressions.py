@@ -14,6 +14,7 @@ import skin_withdrawal
 from main import app
 from order_inventory import lock_order, reserve_inventory, expire_inventory_holds
 from routers import order as orders
+from stripe_fixtures import paid_intent
 
 
 @pytest.fixture
@@ -48,16 +49,7 @@ def paid_pro_pass(user, session_id="cs_review_pass", when=None, payment_status="
             "cycles": "1",
             "amount_cents": "800",
         },
-        "payment_intent": {
-            "id": f"pi_{session_id}",
-            "created": paid_ts,
-            "status": "succeeded",
-            "latest_charge": {
-                "id": f"ch_{session_id}", "payment_intent": f"pi_{session_id}",
-                "status": "succeeded", "currency": "usd", "amount_captured": 800,
-                "amount_refunded": 0, "disputed": False,
-            },
-        },
+        "payment_intent": paid_intent(f"pi_{session_id}", f"ch_{session_id}", 800, created=paid_ts),
     }
 
 
@@ -272,19 +264,7 @@ def stripe_session(order, payment_status="paid"):
         "amount_total": 2000,
         "client_reference_id": order.id,
         "metadata": {"kind": "order", "order_id": order.id, "user_id": order.user_id},
-        "payment_intent": {
-            "id": "pi_rev",
-            "status": "succeeded",
-            "latest_charge": {
-                "id": "ch_rev",
-                "payment_intent": "pi_rev",
-                "status": "succeeded",
-                "currency": "usd",
-                "amount_captured": 2000,
-                "amount_refunded": 0,
-                "disputed": False,
-            },
-        },
+        "payment_intent": paid_intent("pi_rev", "ch_rev", 2000),
     }
 
 

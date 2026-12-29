@@ -199,3 +199,39 @@ def test_stripe_and_creator_cleanup_migration_preserves_users_credits_and_restor
         assert [r[0] for r in conn.exec_driver_sql("SELECT id FROM external_ledger_entries").all()] == ["aws:1"]
         assert [r[0] for r in conn.exec_driver_sql("SELECT id FROM ledger_sync_runs").all()] == ["r_aws"]
     engine.dispose()
+
+
+def test_reference_migration_preserves_ids_and_refuses_truncation(monkeypatch):
+    import pytest
+
+    path = Path(__file__).resolve().parents[1] / "alembic/versions/e5748c37bd21_stripe_references_and_paid_alerts.py"
+    spec = spec_from_file_location("stripe_references_migration", path)
+    migration = module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = sa.create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        for table, fields in migration._LENGTHS.items():
+            columns = ", ".join(f"{name} VARCHAR({old})" for name, (old, _) in fields.items())
+            conn.exec_driver_sql(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, state VARCHAR(20), {columns})")
+        conn.exec_driver_sql("CREATE UNIQUE INDEX attempt ON digital_checkouts (stripe_checkout_session_id)")
+        conn.exec_driver_sql("INSERT INTO digital_checkouts (id, state, stripe_checkout_session_id) "
+                             "VALUES (1, 'pending', 'existing')")
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(conn)))
+        migration.upgrade()
+        assert conn.scalar(sa.text("SELECT stripe_checkout_session_id FROM digital_checkouts")) == "existing"
+        assert {i["name"] for i in sa.inspect(conn).get_indexes("digital_checkouts")} == {
+            "attempt", "ix_digital_checkouts_paid",
+        }
+        conn.exec_driver_sql("UPDATE digital_checkouts SET paid_observed_at = CURRENT_TIMESTAMP")
+        with pytest.raises(RuntimeError, match="Resolve outstanding"):
+            migration.downgrade()
+        conn.exec_driver_sql("UPDATE digital_checkouts SET state = 'fulfilled'")
+        conn.exec_driver_sql("INSERT INTO credit_logs (id, source) VALUES (1, ?)", ("Stripe: " + "a" * 255,))
+        with pytest.raises(RuntimeError, match="truncate credit_logs.source"):
+            migration.downgrade()
+        assert conn.scalar(sa.text("SELECT length(source) FROM credit_logs")) == 263
+        conn.exec_driver_sql("UPDATE credit_logs SET source = 'Stripe: existing'")
+        migration.downgrade()
+        assert conn.scalar(sa.text("SELECT stripe_checkout_session_id FROM digital_checkouts")) == "existing"
+        assert {i["name"] for i in sa.inspect(conn).get_indexes("digital_checkouts")} == {"attempt"}
+        assert "paid_observed_at" not in {c["name"] for c in sa.inspect(conn).get_columns("digital_checkouts")}

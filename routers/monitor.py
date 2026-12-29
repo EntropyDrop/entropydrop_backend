@@ -33,6 +33,7 @@ from database import get_db
 from digital_review import ReviewDecision, resolve_checkout
 from rate_limit import limiter, get_authenticated_or_remote_address
 from instance_monitor import list_backend_instance_history, list_backend_instance_metrics
+from payment_alerts import overdue_checkouts
 from subscription_billing import PRO_CYCLE_CREDITS, PRO_PASS_CATALOG, utc
 
 PASS_CREDITS = {plan["model_type"]: plan["bonus_credits_per_cycle"] for plan in PRO_PASS_CATALOG.values()}
@@ -1356,7 +1357,7 @@ async def get_sking_ddj_generations(
 @limiter.limit(MONITOR_READ_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
 def list_unsettled_digital_checkouts(
     request: Request,
-    state: Literal["manual_review", "pending", "creating"] = "manual_review",
+    state: Literal["manual_review", "pending", "creating", "overdue"] = "manual_review",
     page: int = 1,
     page_size: int = 50,
     admin: User = Depends(get_current_admin),
@@ -1364,18 +1365,20 @@ def list_unsettled_digital_checkouts(
 ):
     """Read-only work list. Never return the stored provider request."""
     page, page_size = max(1, page), min(100, max(1, page_size))
-    query = db.query(DigitalCheckout).filter_by(state=state)
+    overdue = overdue_checkouts(db, datetime.now(timezone.utc))
+    query = overdue if state == "overdue" else db.query(DigitalCheckout).filter_by(state=state)
     rows = query.order_by(DigitalCheckout.created_at, DigitalCheckout.id).offset(
         (page - 1) * page_size
     ).limit(page_size).all()
     return {
-        "page": page, "page_size": page_size, "total_count": query.count(),
+        "page": page, "page_size": page_size, "total_count": query.count(), "overdue_count": overdue.count(),
         "items": [{
             "purchase_id": row.id, "user_id": row.user_id,
             "stripe_checkout_session_id": row.stripe_checkout_session_id,
             "kind": row.product["kind"], "amount_cents": int(row.product["amount_cents"]),
             "state": row.state, "reason": row.last_error, "created_at": row.created_at,
-            "next_check_at": row.next_check_at if state != "manual_review" else None,
+            "paid_observed_at": row.paid_observed_at,
+            "next_check_at": row.next_check_at if row.state != "manual_review" else None,
             "attempts": row.attempts, "review_history": row.review_history or [],
         } for row in rows],
     }

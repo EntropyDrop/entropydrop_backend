@@ -5,6 +5,7 @@ import pytest
 from auth import get_current_admin, get_current_user
 from main import app
 from models import CreditLog, User
+from stripe_fixtures import paid_intent
 
 LOOKUP = "/api/monitor/users/lookup"
 MEMBERSHIP = "/api/monitor/users/membership"
@@ -194,7 +195,7 @@ def test_paid_pro_plus_extension_stacks_beyond_admin_expiry(client, db, admin, t
             "cycles": "1",
             "amount_cents": "800",
         },
-        "payment_intent": {"id": "pi_gift_ext", "created": now_ts, "latest_charge": {"id": "ch_gift_ext"}},
+        "payment_intent": paid_intent("pi_gift_ext", "ch_gift_ext", 800, created=now_ts),
     })
     response = client.post("/api/orders/subscription/activate", json={"session_id": "cs_gift_ext"})
     assert response.status_code == 200

@@ -676,6 +676,7 @@ def test_be_bg_1_single_task_crash_does_not_teardown_other_background_tasks(monk
         monkeypatch.setattr(skin_withdrawal, "start_withdrawal_job", flaky_withdrawal)
         for target, method, name in (
             (background_service.digital_checkout, "start_digital_checkout_job", "digital"),
+            (background_service.payment_alerts, "start_payment_alert_job", "alerts"),
             (background_service.subscription_billing, "start_pro_credit_grant_job", "pro_credits"),
             (background_service.generation_priority, "start_pro_priority_job", "priority"),
             (background_service.order, "start_order_reconciliation_job", "orders"),
@@ -696,7 +697,7 @@ def test_be_bg_1_single_task_crash_does_not_teardown_other_background_tasks(monk
             supervisor.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await supervisor
-        assert len(other_cancelled) == 8
+        assert len(other_cancelled) == 9
 
     asyncio.run(run())
 

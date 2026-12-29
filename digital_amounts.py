@@ -4,6 +4,8 @@ import re
 
 from fastapi import HTTPException
 
+from stripe_ids import valid_stripe_id
+
 
 @dataclass(frozen=True)
 class DigitalAmounts:
@@ -70,8 +72,10 @@ def requested_invoice_id(session):
     if not metadata.get("purchase_id") or metadata.get("invoice_requested") != "true":
         return None
     invoice = session.get("invoice")
+    if isinstance(invoice, dict) and invoice.get("object") != "invoice":
+        return None
     invoice_id = invoice.get("id") if isinstance(invoice, dict) else invoice
-    if isinstance(invoice_id, str) and re.fullmatch(r"in_[A-Za-z0-9_-]{1,117}", invoice_id):
+    if valid_stripe_id(invoice_id):
         return invoice_id
     return None
 

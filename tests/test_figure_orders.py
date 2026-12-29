@@ -414,7 +414,7 @@ def test_stripe_refund_transport_has_fixed_amount_idempotency_and_timeout(monkey
     api_cred = "_".join(["sk", "test", "refund"])
     monkeypatch.setattr(payment_utils.settings, "STRIPE_SECRET_KEY", api_cred)
     response = Mock()
-    response.json.return_value = {"id": "re_test_1"}
+    response.json.return_value = {"object": "refund", "id": "re_test_1"}
     post = Mock(return_value=response)
     monkeypatch.setattr(payment_utils.requests, "post", post)
     payment_utils.create_stripe_refund_api(

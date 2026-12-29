@@ -16,6 +16,7 @@ import models
 import payment_utils
 from routers import order as order_router, webhooks
 import subscription_billing
+from stripe_fixtures import paid_intent
 
 
 @pytest.fixture
@@ -63,11 +64,7 @@ def _paid_pro_pass_session(
             "cycles": str(plan["cycles"]),
             "amount_cents": str(plan["amount_cents"]),
         },
-        "payment_intent": {
-            "id": pi_id,
-            "created": paid_ts,
-            "latest_charge": {"id": charge_id},
-        },
+        "payment_intent": paid_intent(pi_id, charge_id, plan["amount_cents"], created=paid_ts),
     }
 
 
@@ -100,11 +97,7 @@ def _paid_upgrade_session(
             "upgrade_credits": str(upgrade_credits),
             "remaining_days": str(remaining_days),
         },
-        "payment_intent": {
-            "id": pi_id,
-            "created": now_ts,
-            "latest_charge": {"id": charge_id},
-        },
+        "payment_intent": paid_intent(pi_id, charge_id, amount_cents, created=now_ts),
     }
 
 
@@ -241,7 +234,7 @@ def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client,
         captured["form"] = dict(data)
         resp = Mock()
         resp.raise_for_status = Mock()
-        resp.json = Mock(return_value={"id": "cs_pass_90", "url": "https://checkout.stripe.com/c/pay/cs_pass_90"})
+        resp.json = Mock(return_value={"object": "checkout.session", "livemode": False, "id": "cs_pass_90", "url": "https://checkout.stripe.com/c/pay/cs_pass_90"})
         return resp
 
     monkeypatch.setattr(payment_utils.settings, "STRIPE_SECRET_KEY", "sk_test_fake")

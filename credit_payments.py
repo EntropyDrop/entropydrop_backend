@@ -1,7 +1,6 @@
 """Cash payment data and Stripe Checkout verification for CreditLog purchase entries."""
 
 from datetime import datetime, timezone
-import re
 
 from fastapi import HTTPException
 
@@ -11,11 +10,11 @@ from digital_amounts import digital_amounts, requested_invoice_id
 from digital_checkout import lock_purchase, mark_fulfilled
 import models
 import schemas
+from stripe_ids import valid_stripe_id
 
 
 CREDIT_ORDER_PREFIX = "credit:"
 STRIPE_CREDIT_SOURCE = "Stripe: "
-STRIPE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{4,120}")
 
 
 def credit_purchase_logs(db, user_id):
@@ -66,7 +65,7 @@ def _session_refund_status(session_payload: dict) -> str:
 def verified_credit_order(session_payload: dict, log: models.CreditLog) -> models.Order | None:
     """Verify actual captured Stripe Checkout Session amount against a CreditLog."""
     stripe_session_id = log.source.removeprefix(STRIPE_CREDIT_SOURCE)
-    if session_payload.get("id") != stripe_session_id:
+    if not valid_stripe_id(stripe_session_id) or session_payload.get("id") != stripe_session_id:
         return None
     if session_payload.get("mode") != "payment":
         return None
@@ -92,6 +91,9 @@ def verified_credit_order(session_payload: dict, log: models.CreditLog) -> model
             charge_id = latest_charge.get("id")
         elif isinstance(latest_charge, str) and latest_charge:
             charge_id = latest_charge
+    if ((pi_id is not None and not valid_stripe_id(pi_id))
+            or (charge_id is not None and not valid_stripe_id(charge_id))):
+        return None
     paid_ts = None
     if isinstance(pi_obj, dict) and pi_obj.get("created"):
         paid_ts = pi_obj.get("created")
@@ -130,8 +132,8 @@ def fulfill_stripe_credit_session(
     dispute_cleared: bool = False,
 ) -> dict:
     """Idempotently award credits for a paid Stripe Checkout Session."""
-    session_id = str(session_payload.get("id") or "").strip()
-    if not STRIPE_SESSION_ID.fullmatch(session_id):
+    session_id = session_payload.get("id")
+    if not valid_stripe_id(session_id):
         raise HTTPException(status_code=400, detail="Invalid Stripe checkout session ID")
 
     metadata = session_payload.get("metadata") or {}
@@ -169,7 +171,7 @@ def fulfill_stripe_credit_session(
         customer_id = session_payload.get("customer")
         if isinstance(customer_id, dict):
             customer_id = customer_id.get("id")
-        if isinstance(customer_id, str) and customer_id and not user.stripe_customer_id:
+        if valid_stripe_id(customer_id) and not user.stripe_customer_id:
             conflict = db.query(models.User.id).filter(
                 models.User.stripe_customer_id == customer_id,
                 models.User.id != user.id,

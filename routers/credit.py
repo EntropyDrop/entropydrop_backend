@@ -3,13 +3,15 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional
 import uuid
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 import auth
 import backend_utils
-from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
+from credit_payments import fulfill_stripe_credit_session
 from database import get_db
 from digital_checkout import checkout_attempt, create_tracked_checkout, resume_checkout
 import models
@@ -20,7 +22,10 @@ from payment_utils import (
     get_stripe_checkout_session_api,
 )
 from rate_limit import get_authenticated_or_remote_address, limiter
+from payment_alerts import observe_paid_checkout
+from stripe_ids import valid_stripe_id
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/credits", tags=["credits"])
 
 CREDIT_RATE = 10   # 10 Credits per $1 USD pack tier
@@ -154,7 +159,7 @@ def purchase_credits(
     except HTTPException:
         raise
     except Exception as exc:
-        print(f"Error creating Stripe checkout session for credits: {exc}")
+        logger.warning("Credit Checkout creation failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Failed to create payment session")
 
 
@@ -171,8 +176,8 @@ def capture_credits(
     current_user: models.User = Depends(auth.get_current_user),
 ):
     """Verify a completed Stripe Checkout Session and award credits idempotently."""
-    session_id = req.session_id.strip()
-    if not STRIPE_SESSION_ID.fullmatch(session_id):
+    session_id = req.session_id
+    if not valid_stripe_id(session_id):
         raise HTTPException(status_code=400, detail="Invalid Stripe checkout session ID")
 
     try:
@@ -182,8 +187,14 @@ def capture_credits(
         )
     except StripeNotConfiguredError:
         raise HTTPException(status_code=503, detail="Payment service is not yet configured")
+    except HTTPException:
+        raise
     except Exception as exc:
-        print(f"Error fetching Stripe checkout session for credits: {exc}")
+        logger.warning("Credit Checkout retrieval failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Failed to fetch payment session")
 
-    return fulfill_stripe_credit_session(db, session_payload, expected_user_id=current_user.id)
+    if not isinstance(session_payload, dict) or session_payload.get("id") != session_id:
+        raise HTTPException(409, "Checkout session mismatch")
+    owner_id = current_user.id
+    observe_paid_checkout(db, session_payload, expected_user_id=owner_id)
+    return fulfill_stripe_credit_session(db, session_payload, expected_user_id=owner_id)

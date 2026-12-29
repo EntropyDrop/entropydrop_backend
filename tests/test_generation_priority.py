@@ -18,6 +18,7 @@ import generation_priority as priority
 import models
 from main import app
 from routers import generate, order
+from stripe_fixtures import paid_intent
 
 
 @pytest.fixture(scope="module")
@@ -163,15 +164,7 @@ def subscriber(db, client, monkeypatch):
             "cycles": "1",
             "amount_cents": "800",
         },
-        "payment_intent": {
-            "id": "pi_priority",
-            "created": paid_ts,
-            "status": "succeeded",
-            "latest_charge": {
-                "id": "ch_priority", "payment_intent": "pi_priority", "status": "succeeded",
-                "currency": "usd", "amount_captured": 800, "amount_refunded": 0, "disputed": False,
-            },
-        },
+        "payment_intent": paid_intent("pi_priority", "ch_priority", 800, created=paid_ts),
     }
     monkeypatch.setattr(order, "get_stripe_checkout_session_api", lambda *a, **kw: session_obj)
     monkeypatch.setattr("payment_utils.get_stripe_checkout_session_api", lambda *a, **kw: session_obj)

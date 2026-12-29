@@ -22,6 +22,7 @@ from routers import order as order_router
 import schemas
 from shipping_address_rules import supported_shipping_countries
 import subscription_billing
+from stripe_fixtures import paid_intent
 
 
 VALID_US_ADDRESS = {
@@ -49,6 +50,7 @@ def _paid_order_session(
     pi_id = f"pi_{order.id}"
     if latest_charge == "default":
         charge_obj = {
+            "object": "charge", "amount": total_cents, "paid": True, "captured": True,
             "id": f"ch_{order.id}",
             "payment_intent": pi_id,
             "status": "succeeded",
@@ -70,7 +72,8 @@ def _paid_order_session(
         "client_reference_id": order.id,
         "metadata": {"kind": "order", "order_id": order.id, "user_id": order.user_id},
         "payment_intent": {
-            "id": pi_id,
+            "object": "payment_intent", "amount": total_cents, "amount_received": total_cents,
+            "currency": "usd", "id": pi_id,
             "status": "succeeded",
             "latest_charge": charge_obj,
         },
@@ -862,19 +865,7 @@ def test_be_bill_7_unpaid_async_physical_webhook_returns_200_and_frozen_credit_r
         "currency": "usd",
         "amount_total": 500,
         "metadata": {"kind": "credits", "user_id": user.id, "credits": "50", "amount_cents": "500"},
-        "payment_intent": {
-            "id": "pi_cred_replay_1",
-            "status": "succeeded",
-            "latest_charge": {
-                "id": "ch_cred_replay_1",
-                "payment_intent": "pi_cred_replay_1",
-                "status": "succeeded",
-                "currency": "usd",
-                "amount_captured": 500,
-                "amount_refunded": 0,
-                "disputed": False,
-            },
-        },
+        "payment_intent": paid_intent("pi_cred_replay_1", "ch_cred_replay_1", 500),
     }
     first = credit_payments.fulfill_stripe_credit_session(db, session_payload)
     assert first["credits_awarded"] == 50

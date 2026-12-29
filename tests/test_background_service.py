@@ -46,7 +46,7 @@ def test_background_jobs_respect_standalone_space_cutover(monkeypatch, space_url
 
     async def run_test():
         started, cancelled = set(), set()
-        expected = {"discovery", "results", "recovery", "ledger", "withdrawal", "orders", "priority", "pro_credits", "digital"}
+        expected = {"discovery", "results", "recovery", "ledger", "withdrawal", "orders", "priority", "pro_credits", "digital", "alerts"}
         ready = asyncio.Event()
 
         async def job(name):
@@ -60,6 +60,7 @@ def test_background_jobs_respect_standalone_space_cutover(monkeypatch, space_url
 
         for target, method, name in (
             (background_service.digital_checkout, "start_digital_checkout_job", "digital"),
+            (background_service.payment_alerts, "start_payment_alert_job", "alerts"),
             (background_service.subscription_billing, "start_pro_credit_grant_job", "pro_credits"),
             (background_service.generation_priority, "start_pro_priority_job", "priority"),
             (skin_withdrawal, "start_withdrawal_job", "withdrawal"),

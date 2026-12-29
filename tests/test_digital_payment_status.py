@@ -7,6 +7,7 @@ from main import app
 import backend_utils
 import models
 import payment_utils
+from stripe_fixtures import paid_intent
 
 
 @pytest.fixture
@@ -23,10 +24,7 @@ def payment(db, monkeypatch):
     session = {
         "id": "cs_demo", "mode": "payment", "payment_status": "paid", "amount_total": 800,
         "currency": "usd", "metadata": {"user_id": user.id, "amount_cents": "800", "kind": "pro_pass"},
-        "payment_intent": {"id": "pi_demo", "status": "succeeded", "latest_charge": {
-            "id": "ch_demo", "payment_intent": "pi_demo", "status": "succeeded", "currency": "usd",
-            "amount_captured": 800, "amount_refunded": 0, "disputed": False,
-        }},
+        "payment_intent": paid_intent("pi_demo", "ch_demo", 800),
     }
     history = {"refunds": {"data": [], "has_more": False}, "disputes": {"data": [], "has_more": False}}
     calls = []
@@ -92,7 +90,7 @@ def test_credit_log_purchase_combines_only_successful_refunds(client, db, paymen
     session, history, user, order, _ = payment
     session["metadata"].update(kind="credits", credits="50", amount_cents="500")
     session["amount_total"] = 500
-    session["payment_intent"]["latest_charge"].update(amount_captured=500, amount_refunded=250)
+    session["payment_intent"] = paid_intent("pi_demo", "ch_demo", 500, refunded=250)
     db.add(models.CreditLog(id="order", user_id=user.id, amount=50, action="purchase", source="Stripe: cs_demo"))
     if historical:
         db.delete(order)
