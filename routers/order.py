@@ -60,7 +60,7 @@ from payment_utils import (
 from rate_limit import get_authenticated_or_remote_address, limiter
 from s3_utils import s3_client
 import schemas
-from shipping_address_rules import ShippingAddressError, checkout_address, supported_shipping_countries
+from shipping_address_rules import ShippingAddressError, checkout_address, session_destinations, supported_shipping_countries
 from subscription_billing import (
     compute_pro_upgrade_quote,
     create_pro_pass_checkout,
@@ -1176,10 +1176,10 @@ def _build_order_stripe_line_items(db: Session, order: models.Order) -> list[dic
                         "currency": STRIPE_CURRENCY_CODE,
                         "unit_amount": shipping_cents,
                         "product_data": {
-                            "name": f"US DDP Shipping — {title} (Pro Credits Redemption)",
+                            "name": f"DDP Shipping — {title} (Pro Credits Redemption)",
                             "description": (
                                 f"{int(order.credits_charged or 0)} Credits redeemed for custom 3D figure kit · "
-                                "Delivered Duty Paid (DDP) from Shanghai, China to US"
+                                "Flat rate per order from Shanghai, China · Import duties and taxes included"
                             ),
                         },
                     },
@@ -1194,7 +1194,7 @@ def _build_order_stripe_line_items(db: Session, order: models.Order) -> list[dic
                     "unit_amount": goods_cents,
                     "product_data": {
                         "name": f"EntropyDrop {title}",
-                        "description": "Custom 3D-printed figure kit · Ships from Shanghai, China · US DDP (import duties included)",
+                        "description": "Custom 3D-printed figure kit · Ships from Shanghai, China · DDP (import duties and taxes included)",
                     },
                 },
             }
@@ -1207,8 +1207,8 @@ def _build_order_stripe_line_items(db: Session, order: models.Order) -> list[dic
                         "currency": STRIPE_CURRENCY_CODE,
                         "unit_amount": shipping_cents,
                         "product_data": {
-                            "name": "US DDP Tracked Air Shipping",
-                            "description": "Delivered Duty Paid (DDP) to United States — customs clearance & import duties included",
+                            "name": "DDP Tracked Air Shipping",
+                            "description": "Flat rate per order · Customs clearance, import duties and taxes included",
                         },
                     },
                 }
@@ -1276,6 +1276,11 @@ def create_order_checkout_session(
     # Release DB locks BEFORE any Stripe lookup so we never block global stock or user rows.
     db.rollback()
 
+    try:
+        destinations = supported_shipping_countries()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail="Shipping destinations are unavailable") from exc
+
     existing_session = None
     if existing_session_id:
         try:
@@ -1305,10 +1310,10 @@ def create_order_checkout_session(
                 },
             )
         elif (
-            not existing_session.get("shipping_address_collection")
+            session_destinations(existing_session) != destinations
             or not (existing_session.get("phone_number_collection") or {}).get("enabled")
         ):
-            # Never resume a session missing the required delivery fields.
+            # Replace sessions with outdated destinations or missing delivery fields.
             # Confirm expiration before allowing a replacement charge.
             try:
                 expire_order_checkout(SimpleNamespace(stripe_checkout_session_id=existing_session_id))
@@ -1488,7 +1493,7 @@ def create_order_checkout_session(
                 "user_id": order_user_id,
             },
             payment_intent_data=pi_data,
-            shipping_address_collection={"allowed_countries": sorted(supported_shipping_countries())},
+            shipping_address_collection={"allowed_countries": sorted(destinations)},
             phone_number_collection={"enabled": True},
             idempotency_key=idempotency_key,
         )

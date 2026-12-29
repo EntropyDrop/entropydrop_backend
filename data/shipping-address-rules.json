@@ -1,11 +1,19 @@
 {
-  "version": "2026-11-10",
+  "version": "2026-12-29",
   "sources": [
     "https://developer.paypal.com/sdk/orders/v2/definitions/order_request",
     "https://developer.paypal.com/api/orders/v2/definitions/purchase_unit",
     "https://github.com/google/libaddressinput/wiki/AddressValidationMetadata",
     "https://github.com/google/libaddressinput/blob/5ef3a927bdd6002bf25c5c09029347bebf57a57b/testdata/countryinfo.txt",
-    "https://stripe.com/legal/restricted-businesses"
+    "https://stripe.com/legal/restricted-businesses",
+    "https://www.koreapost.go.kr/kpost/subIndex/208.do?pSiteIdx=125",
+    "https://www.post.gov.tw/post/internet/U_english2/index.jsp?ID=3509010116",
+    "https://www.eircode.ie/what-is-eircode",
+    "https://www.upu.int/UPU/media/upu/PostalEntitiesFiles/addressingUnit/vnmEn.pdf",
+    "https://www.upu.int/UPU/media/upu/PostalEntitiesFiles/addressingUnit/tzaEn.pdf",
+    "https://www.upu.int/UPU/media/upu/PostalEntitiesFiles/addressingUnit/pryEn.pdf",
+    "https://www.upu.int/UPU/media/upu/PostalEntitiesFiles/addressingUnit/khmEn.pdf",
+    "https://www.upu.int/UPU/media/upu/PostalEntitiesFiles/addressingUnit/kazEn.pdf"
   ],
   "limits": {
     "recipient_name": 300,
@@ -1057,9 +1065,9 @@
       "state_visible": true,
       "city_required": true,
       "postal_required": false,
-      "postal_visible": false,
-      "postal_pattern": "",
-      "postal_example": "",
+      "postal_visible": true,
+      "postal_pattern": "(?:[A-Z]\\d{2}|D6W) ?[A-Z0-9]{4}",
+      "postal_example": "D02 X285",
       "paypal_country_code": "IE"
     },
     "IL": {
@@ -1198,8 +1206,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{5}",
-      "postal_example": "12203",
+      "postal_pattern": "\\d{5,6}",
+      "postal_example": "120209",
       "paypal_country_code": "KH"
     },
     "KI": {
@@ -1238,8 +1246,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{3}[\\-]\\d{3}",
-      "postal_example": "110-110",
+      "postal_pattern": "\\d{5}",
+      "postal_example": "03154",
       "paypal_country_code": "KR"
     },
     "KW": {
@@ -1268,8 +1276,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{6}",
-      "postal_example": "040900",
+      "postal_pattern": "(?:\\d{6}|[A-Z]\\d{2}[A-Z]\\d[A-Z]\\d)",
+      "postal_example": "Z00Y5M7",
       "paypal_country_code": "KZ"
     },
     "LA": {
@@ -1878,8 +1886,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{4}",
-      "postal_example": "1536",
+      "postal_pattern": "\\d{4}(?:\\d{2})?",
+      "postal_example": "001218",
       "paypal_country_code": "PY"
     },
     "QA": {
@@ -2298,8 +2306,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{3}(\\d{2})?",
-      "postal_example": "104",
+      "postal_pattern": "\\d{3}(?:\\d{2,3})?",
+      "postal_example": "100006",
       "paypal_country_code": "TW"
     },
     "TZ": {
@@ -2308,8 +2316,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{4}",
-      "postal_example": "6090",
+      "postal_pattern": "\\d{4,5}",
+      "postal_example": "14111",
       "paypal_country_code": "TZ"
     },
     "UA": {
@@ -2492,8 +2500,8 @@
       "city_required": true,
       "postal_required": true,
       "postal_visible": true,
-      "postal_pattern": "\\d{6}",
-      "postal_example": "119415",
+      "postal_pattern": "\\d{5,6}",
+      "postal_example": "11517",
       "paypal_country_code": "VN"
     },
     "VU": {

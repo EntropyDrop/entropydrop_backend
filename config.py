@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     STRIPE_REQUIRE_TOS_CONSENT: bool = False
 
     # Fulfillment scope (comma-separated ISO-3166-1 alpha-2 country codes)
-    SUPPORTED_SHIPPING_COUNTRIES: str = "US"
+    SUPPORTED_SHIPPING_COUNTRIES: str = "*"
 
     # Public ledger sync
     LEDGER_SYNC_INTERVAL_SECONDS: int = 86400

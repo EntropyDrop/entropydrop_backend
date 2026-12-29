@@ -20,6 +20,7 @@ from routers import figure_admin
 from routers import ledger as ledger_router
 from routers import order as order_router
 import schemas
+from shipping_address_rules import supported_shipping_countries
 import subscription_billing
 
 
@@ -535,7 +536,7 @@ def test_be_bill_5_checkout_commits_hold_before_stripe_refreshes_expiry_and_pass
         order_router,
         "get_stripe_checkout_session_api",
         Mock(return_value={"id": "cs_hold_1", "status": "open", "payment_status": "unpaid",
-                          "shipping_address_collection": {"allowed_countries": ["US"]},
+                          "shipping_address_collection": {"allowed_countries": sorted(supported_shipping_countries())},
                           "phone_number_collection": {"enabled": True},
                           "url": "https://checkout.stripe.com/c/pay/cs_hold_1"}),
     )
@@ -579,7 +580,7 @@ def test_be_bill_5_open_session_resume_rejects_concurrent_session_change_and_pha
         return {
             "id": "cs_stale_open",
             "status": "open",
-            "shipping_address_collection": {"allowed_countries": ["US"]},
+            "shipping_address_collection": {"allowed_countries": sorted(supported_shipping_countries())},
             "phone_number_collection": {"enabled": True},
             "payment_status": "unpaid",
             "url": "https://checkout.stripe.com/c/pay/cs_stale_open",

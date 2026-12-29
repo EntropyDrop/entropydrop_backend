@@ -80,7 +80,7 @@ Old assets stay available to tabs running the previous version.
   printing download terms are now Section 18 of the Terms of Service, so users
   see the Terms of Service confirmation again at their next sign-in. The reset is
   irreversible. Run migrations, then deploy the API and the frontend together.
-- Revision `d4b81f92a3c7` switches the entire payment, subscription, refund, and public ledger stack from PayPal to Stripe, retires creator referral promo codes and creator payouts, and restricts physical figure fulfillment to US-only DDP (`SUPPORTED_SHIPPING_COUNTRIES=US`).
+- Revision `d4b81f92a3c7` switches the entire payment, subscription, refund, and public ledger stack from PayPal to Stripe and retires creator referral promo codes and creator payouts.
 - Keep real credentials in your deployment secret manager or local `.env` files.
 - Do not commit `.env`, `.env.prod`, private keys, virtualenvs, coverage output, or deployment scripts with environment-specific details.
 - Run additive migrations before starting new API versions. For the address book removal, start at revision `7e20c67bd05e`, back up the database, then roll out the new background and API tasks. Drain all previous tasks before running `alembic upgrade c6f30da84279`. It drops the saved addresses and the obsolete order fields. Check the existing order snapshots first. For a rollback to the previous services, downgrade the schema to `7e20c67bd05e` first. Downgrade restores empty structures, and only a backup can restore saved addresses.
@@ -285,9 +285,13 @@ order totals or skin files. Apply migrations before enabling the new API.
 
 The active CUTE-10cm kit catalog is installed by `a9c64e280fb1`: approximately 10 × 6.7 × 4.1 cm, one pre-cut sticker sheet, six printed body parts, one long joint and four short joints. It uses no PTFE tubes. Existing order specifications and sticker snapshots retain the model purchased.
 
-### US DDP shipping with Stripe Checkout
+### DDP shipping with Stripe Checkout
 
-Figure orders ship from Shanghai, China under Delivered Duty Paid (DDP — customs clearance and US import duties included) exclusively to United States (`US`) destinations (`SUPPORTED_SHIPPING_COUNTRIES=US`). The physical Checkout Session collects a shipping address and telephone number. After verifying the paid session and its charge, the webhook, return handler and reconciliation job use the same code to freeze the recipient, destination and phone in `orders.address_snapshot`. Only shipping information from the verified Checkout Session can supply the destination.
+Figure orders ship from Shanghai, China. One flat shipping fee covers each order, including credit redemptions. Customs clearance, import duties and taxes are included for every offered destination (Delivered Duty Paid).
+
+`SUPPORTED_SHIPPING_COUNTRIES=*` (default) or blank offers the intersection of [Stripe Checkout shipping destinations](https://github.com/stripe/stripe-python/blob/master/stripe/params/checkout/_session_create_params.py) and local address rules. Confirm carrier coverage before enabling sales. Set a comma-separated subset such as `US,CA,GB,JP` to narrow delivery. Invalid settings block new physical Checkout sessions. When resuming an open session, the server expires and replaces it if the offered destinations have changed. Paid orders retain the scope of their original session.
+
+The physical Checkout Session collects a shipping address and telephone number. After verifying the paid session and its charge, the webhook, return handler and reconciliation job use the same code to freeze the recipient, destination and phone in `orders.address_snapshot`. Only shipping information from the verified Checkout Session can supply the destination.
 
 A missing or invalid destination leaves a paid order in `awaiting_address` and releases its inventory hold. Approval, production downloads, printing and shipping are blocked. Check Stripe for the issue and use the rejection and refund flow so the customer can place a corrected order. Do not edit the snapshot or substitute the account's current address.
 

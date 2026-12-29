@@ -1,8 +1,7 @@
 """Shipping address validation and Stripe shipping formatting.
 
-No customer address is sent to an external validation service. Physical figure
-fulfillment is scoped to countries listed in settings.SUPPORTED_SHIPPING_COUNTRIES
-(United States DDP at launch).
+The configured destination list controls new sessions. Fulfillment validates
+the destination agreed at checkout even when that list subsequently changes.
 """
 import json
 import re
@@ -12,6 +11,22 @@ from pathlib import Path
 from config import settings
 
 RULES = json.loads((Path(__file__).parent / 'data/shipping-address-rules.json').read_text())
+# Stripe Checkout SessionCreateParamsShippingAddressCollection.allowed_countries
+# https://github.com/stripe/stripe-python/blob/master/stripe/params/checkout/_session_create_params.py
+# ZZ is a placeholder, never a delivery destination.
+_STRIPE_DESTINATIONS = frozenset("""
+AC AD AE AF AG AI AL AM AO AQ AR AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL
+BM BN BO BQ BR BS BT BV BW BY BZ CA CD CF CG CH CI CK CL CM CN CO CR CV CW CY
+CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FO FR GA GB GD GE GF GG GH
+GI GL GM GN GP GQ GR GS GT GU GW GY HK HN HR HT HU ID IE IL IM IN IO IQ IS IT
+JE JM JO JP KE KG KH KI KM KN KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA
+MC MD ME MF MG MK ML MM MN MO MQ MR MS MT MU MV MW MX MY MZ NA NC NE NG NI NL
+NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PY QA RE RO RS RU RW SA
+SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SZ TA TC TD TF TG TH TJ
+TK TL TM TN TO TR TT TV TW TZ UA UG US UY UZ VA VC VE VG VN VU WF WS XK YE YT
+ZA ZM ZW
+""".split())
+_VALID_DESTINATIONS = _STRIPE_DESTINATIONS.intersection(RULES['countries'])
 ADDRESS_FIELDS = ('recipient_name', 'country', 'state', 'city', 'zip_code', 'detail_address', 'phone')
 
 
@@ -26,12 +41,22 @@ class ShippingAddressError(ValueError):
 
 
 def supported_shipping_countries() -> set[str]:
-    configured = {
-        code.strip().upper()
-        for code in (settings.SUPPORTED_SHIPPING_COUNTRIES or 'US').split(',')
-        if code.strip()
-    }
-    return configured or {'US'}
+    scope = (settings.SUPPORTED_SHIPPING_COUNTRIES or '').strip()
+    if scope in ('', '*'):
+        return set(_VALID_DESTINATIONS)
+    configured = {code.strip().upper() for code in scope.split(',')}
+    if not configured.issubset(_VALID_DESTINATIONS):
+        raise ValueError("Invalid SUPPORTED_SHIPPING_COUNTRIES")
+    return configured
+
+
+def session_destinations(session):
+    """Read the destination policy Stripe recorded when creating the session."""
+    collection = session.get('shipping_address_collection')
+    allowed = collection.get('allowed_countries') if isinstance(collection, dict) else None
+    if not isinstance(allowed, list) or not all(isinstance(code, str) for code in allowed):
+        return set()
+    return set(allowed)
 
 
 def normalize_address(data):
@@ -76,7 +101,7 @@ def validate_address(data):
             errors[field] = 'required'
     if result['country'] and not rule:
         errors['country'] = 'country_invalid'
-    elif result['country'] and result['country'] not in supported_shipping_countries():
+    elif result['country'] and result['country'] not in _VALID_DESTINATIONS:
         errors['country'] = 'country_unsupported'
     for field, limit in RULES['limits'].items():
         if len(result[field]) > limit:
@@ -116,7 +141,7 @@ def checkout_address(session):
     line1, line2 = address.get('line1'), address.get('line2')
     if not isinstance(line1, str) or not line1.strip() or (line2 is not None and not isinstance(line2, str)):
         raise ShippingAddressError({'detail_address': 'invalid'})
-    return validate_address({
+    snapshot = validate_address({
         'recipient_name': shipping.get('name'),
         'country': address.get('country'),
         'state': address.get('state'),
@@ -125,6 +150,9 @@ def checkout_address(session):
         'detail_address': '\n'.join(line.strip() for line in (line1, line2) if line and line.strip()),
         'phone': customer.get('phone'),
     })
+    if 'shipping_address_collection' in session and snapshot['country'] not in session_destinations(session):
+        raise ShippingAddressError({'country': 'country_unsupported'})
+    return snapshot
 
 
 def stripe_shipping_address(snapshot):

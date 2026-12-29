@@ -3,16 +3,19 @@ from unittest.mock import Mock
 import pytest
 
 from auth import get_current_user
+from config import settings
 from main import app
 from models import User, Order, OrderItem, ModelSalesLimit
 import payment_utils
 from routers import order as orders
+from shipping_address_rules import supported_shipping_countries
 
 RETURN_URL = "http://localhost:5173/skin/orders"
 
 
 @pytest.fixture
 def checkout(db, monkeypatch):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "*")
     user = User(id="checkout-user", email="checkout@example.test", username="Checkout")
     db.add(user)
     product = ModelSalesLimit(model_type="Checkout Kit", order_type="print", stock=10, price=40)
@@ -34,7 +37,7 @@ def checkout(db, monkeypatch):
         "id": "cs_test_checkout_1",
         "status": "open",
         "payment_status": "unpaid",
-        "shipping_address_collection": {"allowed_countries": ["US"]},
+        "shipping_address_collection": {"allowed_countries": sorted(supported_shipping_countries(), reverse=True)},
         "phone_number_collection": {"enabled": True},
         "url": "https://checkout.stripe.com/c/pay/cs_test_checkout_1",
     }
@@ -58,7 +61,8 @@ def test_same_tab_checkout_returns_stripe_url_and_locks_server_amount_and_shippi
     kwargs = create.call_args.kwargs
     assert kwargs["client_reference_id"] == order.id
     assert sum(li["price_data"]["unit_amount"] for li in kwargs["line_items"]) == 8000
-    assert kwargs["shipping_address_collection"] == {"allowed_countries": ["US"]}
+    assert kwargs["shipping_address_collection"] == {"allowed_countries": sorted(supported_shipping_countries())}
+    assert len(kwargs["shipping_address_collection"]["allowed_countries"]) == 237
     assert kwargs["phone_number_collection"] == {"enabled": True}
     assert "shipping" not in kwargs["payment_intent_data"]
     assert kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "FIGURE"
@@ -67,6 +71,29 @@ def test_same_tab_checkout_returns_stripe_url_and_locks_server_amount_and_shippi
     assert order.stripe_checkout_session_id == "cs_test_checkout_1"
     assert product.stock == 8 and order.inventory_reserved
     assert order.status == "pending_payment"
+
+
+@pytest.mark.parametrize("method,amounts", [("usd", [8000, 1290]), ("credits", [1290])])
+def test_stripe_line_items_show_ddp_without_a_fixed_destination(db, checkout, method, amounts):
+    order, _, _, _ = checkout
+    # Older redeemed orders still have a shipping-only charge.
+    order.payment_method = method
+    order.shipping_fee = 12.90
+    if method == "credits":
+        order.credits_charged = 600
+        order.price = 0
+    order.total_price = order.price + order.shipping_fee
+    lines = orders._build_order_stripe_line_items(db, order)
+    assert [line["price_data"]["unit_amount"] for line in lines] == amounts
+    assert all(line["quantity"] == 1 and line["price_data"]["currency"] == "usd" for line in lines)
+    for line in lines:
+        product = line["price_data"]["product_data"]
+        copy = f"{product['name']} {product['description']}"
+        assert "US DDP" not in copy and "United States" not in copy and "to US" not in copy
+    shipping = lines[-1]["price_data"]["product_data"]
+    assert "DDP" in shipping["name"] + shipping["description"]
+    assert "per order" in shipping["description"].lower()
+    assert "duties and taxes included" in shipping["description"].lower()
 
 
 def test_empty_or_unavailable_store_closes_all_checkout_paths(client, db, checkout, monkeypatch):
@@ -150,7 +177,13 @@ def test_expired_checkout_session_is_replaced_without_double_reserving_stock(cli
     assert order.inventory_reserved and product.stock == 8
 
 
-def test_open_checkout_without_shipping_is_safely_replaced(client, db, checkout, monkeypatch):
+@pytest.mark.parametrize("configured,previous", [
+    ("*", None),
+    ("*", ["US"]),
+    ("CA,GB", ["CA", "GB", "US"]),
+])
+def test_open_checkout_with_outdated_destinations_is_safely_replaced(client, db, checkout, monkeypatch, configured, previous):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", configured)
     order, product, create, get = checkout
     orders.reserve_inventory(db, order)
     order.stripe_checkout_session_id = "cs_old"
@@ -158,16 +191,56 @@ def test_open_checkout_without_shipping_is_safely_replaced(client, db, checkout,
     db.commit()
     get.return_value = {"id": "cs_old", "status": "open", "payment_status": "unpaid",
                         "url": "https://checkout.stripe.com/c/pay/cs_old"}
+    if previous is not None:
+        get.return_value.update(shipping_address_collection={"allowed_countries": previous},
+                                phone_number_collection={"enabled": True})
     expire = Mock(return_value={"id": "cs_old", "status": "expired", "payment_status": "unpaid"})
     monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
     response = client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL})
     assert response.status_code == 200 and response.json()["id"] == "cs_test_checkout_1"
     expire.assert_called_once_with("cs_old")
     create.assert_called_once()
+    assert create.call_args.kwargs["shipping_address_collection"]["allowed_countries"] == sorted(supported_shipping_countries())
     db.refresh(order)
     db.refresh(product)
     assert order.address_snapshot is None
     assert order.inventory_reserved and product.stock == 8
+
+
+@pytest.mark.parametrize("payment_status", ["paid", "unpaid"])
+def test_replacing_old_destinations_cannot_double_charge_an_unclosed_session(client, db, checkout, monkeypatch, payment_status):
+    order, product, create, get = checkout
+    orders.reserve_inventory(db, order)
+    order.stripe_checkout_session_id = "cs_old"
+    db.commit()
+    get.return_value = {
+        **get.return_value, "id": "cs_old", "shipping_address_collection": {"allowed_countries": ["US"]},
+    }
+    expire = Mock(return_value={"id": "cs_old", "status": "complete", "payment_status": payment_status})
+    monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
+    response = client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL})
+    if payment_status == "paid":
+        assert response.status_code == 200 and response.json()["status"] == "PAID"
+    else:
+        assert response.status_code == 409
+    expire.assert_called_once_with("cs_old")
+    create.assert_not_called()
+    db.refresh(order)
+    db.refresh(product)
+    assert order.stripe_checkout_session_id == "cs_old"
+    assert order.inventory_reserved and product.stock == 8
+
+
+def test_bad_destination_configuration_does_not_reserve_inventory_or_open_checkout(client, db, checkout, monkeypatch):
+    order, product, create, _ = checkout
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "US,ZZ")
+    response = client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL})
+    assert response.status_code == 503, response.text
+    create.assert_not_called()
+    db.refresh(order)
+    db.refresh(product)
+    assert not order.inventory_reserved and product.stock == 10
+    assert order.stripe_checkout_session_id is None and order.checkout_attempt_id is None
 
 
 def test_existing_paid_session_returns_paid_status_for_confirmation(client, db, checkout):
@@ -227,7 +300,8 @@ def test_uncertain_capture_resumes_the_existing_session(client, db, checkout):
     assert client.post(f"/api/orders/{order.id}/create-checkout-session").status_code == 409
 
 
-def test_checkout_ignores_client_shipping_and_country_overrides(client, db, checkout):
+def test_checkout_ignores_client_shipping_and_country_overrides(client, db, checkout, monkeypatch):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "JP,GB")
     order, _, create, _ = checkout
     response = client.post(
         f"/api/orders/{order.id}/create-checkout-session",
@@ -240,7 +314,7 @@ def test_checkout_ignores_client_shipping_and_country_overrides(client, db, chec
     )
     assert response.status_code == 200
     kwargs = create.call_args.kwargs
-    assert kwargs["shipping_address_collection"] == {"allowed_countries": ["US"]}
+    assert kwargs["shipping_address_collection"] == {"allowed_countries": ["GB", "JP"]}
     assert kwargs["phone_number_collection"] == {"enabled": True}
     assert "shipping" not in kwargs["payment_intent_data"]
     db.refresh(order)
@@ -248,6 +322,8 @@ def test_checkout_ignores_client_shipping_and_country_overrides(client, db, chec
 
 
 def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkeypatch):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "*")
+    countries = sorted(supported_shipping_countries())
     api_cred = "_".join(["sk", "test", "unit"])
     monkeypatch.setattr(payment_utils.settings, "STRIPE_SECRET_KEY", api_cred)
     response = Mock()
@@ -262,7 +338,7 @@ def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkey
         client_reference_id="checkout-order",
         line_items=[{"quantity": 1, "price_data": {"currency": "usd", "unit_amount": 8000, "product_data": {"name": "Kit"}}}],
         payment_intent_data={"statement_descriptor_suffix": "FIGURE"},
-        shipping_address_collection={"allowed_countries": ["US"]},
+        shipping_address_collection={"allowed_countries": countries},
         phone_number_collection={"enabled": True},
         idempotency_key="idem-1",
     )
@@ -270,7 +346,7 @@ def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkey
     assert encoded["mode"] == "payment"
     assert encoded["line_items[0][price_data][unit_amount]"] == "8000"
     assert encoded["payment_intent_data[statement_descriptor_suffix]"] == "FIGURE"
-    assert encoded["shipping_address_collection[allowed_countries][0]"] == "US"
+    assert [encoded[f"shipping_address_collection[allowed_countries][{i}]"] for i in range(237)] == countries
     assert encoded["phone_number_collection[enabled]"] == "true"
     assert not any(k.startswith("payment_intent_data[shipping]") for k in encoded)
     assert post.call_args.kwargs["headers"]["Idempotency-Key"] == "idem-1"

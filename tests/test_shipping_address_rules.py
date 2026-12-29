@@ -1,10 +1,12 @@
-"""US DDP shipping validation for Stripe Checkout and fulfillment."""
+"""Destination and postal validation for Stripe Checkout and fulfillment."""
 import re
 
 import pytest
 
+from config import Settings, settings
 from shipping_address_rules import (
-    RULES, ShippingAddressError, checkout_address, stripe_shipping_address, validate_address,
+    RULES, ShippingAddressError, checkout_address, stripe_shipping_address,
+    supported_shipping_countries, validate_address,
 )
 
 VALID = {
@@ -18,6 +20,55 @@ VALID = {
 }
 
 
+@pytest.mark.parametrize("configuration", [
+    pytest.param(Settings.model_fields["SUPPORTED_SHIPPING_COUNTRIES"].default, id="default"),
+    pytest.param("", id="empty"),
+    pytest.param("*", id="all"),
+])
+def test_default_countries_intersect_stripe_and_local_address_rules(monkeypatch, configuration):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", configuration)
+    # These postal territories have local rules but lack Checkout destinations.
+    excluded = {"AS", "CC", "CX", "FM", "HM", "MH", "MP", "NF", "PW", "UM", "VI"}
+    countries = supported_shipping_countries()
+    assert countries == set(RULES["countries"]) - excluded
+    assert len(countries) == 237
+    assert {"US", "CA", "CN", "GB", "HK", "IE", "JP", "KR", "TW", "AU", "AE", "BR"} <= countries
+    assert countries.isdisjoint({"CU", "IR", "KP", "SY", "ZZ"})
+
+
+def test_configured_destinations_are_normalized_and_deduplicated(monkeypatch):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", " ca,GB , CA ")
+    assert supported_shipping_countries() == {"CA", "GB"}
+
+
+def test_all_offered_destinations_have_a_valid_shipping_round_trip(monkeypatch):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "*")
+    # Some rules have patterns but no recorded sample postcode.
+    samples = {"CK": "1234", "HN": "12345", "IQ": "12345", "PF": "98701"}
+    for country in sorted(supported_shipping_countries()):
+        rule = RULES["countries"][country]
+        address = {"country": country, "line1": "1 Main St"}
+        if rule["city_required"]:
+            address["city"] = "Test City"
+        if rule["state_required"]:
+            address["state"] = next(iter(rule.get("states", {})), "Test Region")
+        if rule["postal_required"]:
+            address["postal_code"] = rule["postal_example"] or samples[country]
+        session = {
+            "customer_details": {"phone": VALID["phone"]},
+            "collected_information": {"shipping_details": {"name": "Test Recipient", "address": address}},
+        }
+        saved = checkout_address(session)
+        assert stripe_shipping_address(saved)["address"]["country"] == country
+
+
+@pytest.mark.parametrize("configuration", ["US,ZZ", "CA,AS", "US,IR", "JP,USA", "*,US", "bad"])
+def test_unavailable_or_mixed_country_configuration_is_not_silently_accepted(monkeypatch, configuration):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", configuration)
+    with pytest.raises(ValueError):
+        supported_shipping_countries()
+
+
 @pytest.mark.parametrize(
     "field,value,error",
     [
@@ -28,11 +79,6 @@ VALID = {
         ("country", "IR", "country_invalid"),
         ("country", "KP", "country_invalid"),
         ("country", "SY", "country_invalid"),
-        ("country", "CA", "country_unsupported"),
-        ("country", "CN", "country_unsupported"),
-        ("country", "GB", "country_unsupported"),
-        ("country", "JP", "country_unsupported"),
-        ("country", "AE", "country_unsupported"),
         ("country", "", "required"),
         ("state", " ", "required"),
         ("state", "Not a state", "state_invalid"),
@@ -44,7 +90,7 @@ VALID = {
         ("phone", " ", "required"),
     ],
 )
-def test_invalid_or_non_us_shipping_is_rejected(field, value, error):
+def test_invalid_shipping_is_rejected(field, value, error):
     with pytest.raises(ShippingAddressError) as exc:
         validate_address({**VALID, field: value})
     assert exc.value.fields[field] == error
@@ -82,7 +128,7 @@ def test_address_length_limits(field):
     assert field in exc.value.fields
 
 
-def test_stripe_shipping_payload_splits_lines_and_enforces_us_ddp():
+def test_stripe_shipping_payload_splits_lines_and_uses_the_actual_destination():
     payload = stripe_shipping_address({**VALID, "state": "california", "zip_code": "９５１３１"})
     assert payload == {
         "name": "Test Recipient",
@@ -96,9 +142,49 @@ def test_stripe_shipping_payload_splits_lines_and_enforces_us_ddp():
             "line2": "Building 17",
         },
     }
-    with pytest.raises(ShippingAddressError) as err:
-        stripe_shipping_address({**VALID, "country": "CA", "state": "ON", "zip_code": "K1A 0B1"})
-    assert err.value.fields["country"] == "country_unsupported"
+    with pytest.raises(ShippingAddressError):
+        stripe_shipping_address({**VALID, "country": "AS", "state": "AS", "zip_code": "96799"})
+
+
+@pytest.mark.parametrize("country,state,city,postal", [
+    ("CA", "ON", "Ottawa", "K1A 0B1"),
+    ("CN", "上海市", "上海市", "200000"),
+    ("JP", "東京都", "千代田区", "100-0001"),
+    ("KR", "서울특별시", "종로구", "03154"),
+    ("TW", "臺北市", "中正區", "100006"),
+    ("IE", None, "Dublin", "D02 X285"),
+    ("GB", None, "London", "SW1A 1AA"),
+    ("FR", None, "Paris", "75001"),
+    ("AE", None, "Dubai", None),
+    ("SG", None, None, "018956"),
+    ("HK", "Hong Kong Island", None, None),
+    ("MO", None, None, None),
+    ("VN", None, "Hanoi", "11517"),
+    ("TZ", None, "Msasani", "14111"),
+    ("PY", None, "Asunción", "001218"),
+    ("KH", None, "Phnom Penh", "120209"),
+    ("KZ", None, "Astana", "Z00Y5M7"),
+    ("KZ", None, "Astana", "010013"),
+])
+def test_international_checkout_roundtrip_uses_local_address_fields(country, state, city, postal):
+    stripe_address = {"country": country, "state": state, "city": city, "postal_code": postal, "line1": "1 Main St"}
+    session = {
+        "customer_details": {"phone": "+35315550100"},
+        "collected_information": {"shipping_details": {"name": "José 林", "address": stripe_address}},
+    }
+    snapshot = checkout_address(session)
+    assert snapshot == {
+        "recipient_name": "José 林", "country": country, "state": state or "", "city": city or "",
+        "zip_code": postal or "", "detail_address": "1 Main St", "phone": "+35315550100",
+    }
+    outgoing = stripe_shipping_address(snapshot)
+    assert outgoing["address"] == {k: v for k, v in stripe_address.items() if v is not None}
+
+
+def test_country_specific_postal_and_state_validation_remains_enforced():
+    for country, state, postal in [("CA", "ON", "95131"), ("AU", "ZZZ", "2000"), ("JP", "東京都", "")]:
+        with pytest.raises(ShippingAddressError):
+            validate_address({**VALID, "country": country, "state": state, "zip_code": postal})
 
 
 def test_all_documented_postal_examples():
@@ -132,6 +218,19 @@ def test_checkout_address_requires_explicit_shipping_even_when_billing_is_comple
     with pytest.raises(ShippingAddressError):
         checkout_address(session)
     session["shipping_address_collection"] = {"allowed_countries": ["US"]}
+    with pytest.raises(ShippingAddressError):
+        checkout_address(session)
+
+
+@pytest.mark.parametrize("collection", [
+    {"allowed_countries": ["FR"]}, {"allowed_countries": []}, {"allowed_countries": "US"}, {},
+])
+def test_checkout_honors_the_actual_session_destination_list(collection):
+    session = {
+        "customer_details": {"phone": VALID["phone"]},
+        "collected_information": {"shipping_details": stripe_shipping_address(VALID)},
+        "shipping_address_collection": collection,
+    }
     with pytest.raises(ShippingAddressError):
         checkout_address(session)
 

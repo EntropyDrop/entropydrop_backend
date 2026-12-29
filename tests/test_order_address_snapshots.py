@@ -5,6 +5,7 @@ import pytest
 
 import auth
 import models
+from config import settings
 from main import app
 from test_billing_review_fixes import _post_webhook
 from test_order import mock_auth, quantity_order, stripe_order_session_payload
@@ -24,6 +25,7 @@ SHIPPING = {
 
 @pytest.fixture
 def physical_checkout(client, db, quantity_order, monkeypatch):
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "*")
     created = client.post("/api/orders", json=quantity_order)
     assert created.status_code == 200, created.text
     assert created.json()["address"] is None
@@ -39,6 +41,7 @@ def physical_checkout(client, db, quantity_order, monkeypatch):
     assert order.inventory_reserved and product.stock == 299
     assert order.address_snapshot is None
     session = stripe_order_session_payload(order)
+    session["shipping_address_collection"] = create.call_args.kwargs["shipping_address_collection"]
     monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", Mock(return_value=session))
     app.dependency_overrides[auth.get_current_admin] = lambda: db.get(models.User, "1")
     return order, product, session
@@ -102,6 +105,47 @@ def test_paid_webhook_stores_shipping_once_without_browser_return(client, db, ph
     assert admin.json()["items"][0]["address"] == SHIPPING
 
 
+def test_international_paid_session_can_be_fulfilled_after_destination_change(client, db, physical_checkout, monkeypatch):
+    order, product, session = physical_checkout
+    assert "AE" in session["shipping_address_collection"]["allowed_countries"]
+    session["collected_information"]["shipping_details"] = {
+        "name": "Fatima Ali", "address": {"country": "AE", "city": "Dubai", "line1": "1 Main Street"},
+    }
+    session["customer_details"]["phone"] = "+971501234567"
+    # A later change affects new checkouts only, including while an async payment settles.
+    monkeypatch.setattr(settings, "SUPPORTED_SHIPPING_COUNTRIES", "US")
+    event = {"type": "checkout.session.async_payment_succeeded", "data": {"object": session}}
+    result = _post_webhook(client, monkeypatch, event)
+    assert result.status_code == 200, result.text
+    db.refresh(order)
+    db.refresh(product)
+    assert order.status == "paid" and order.goods_status == "awaiting_review"
+    assert order.inventory_consumed and product.stock == 299
+    assert order.shipping_fee == 10 and order.total_price == 40
+    assert order.address_snapshot == {
+        "recipient_name": "Fatima Ali", "country": "AE", "state": "", "city": "Dubai",
+        "zip_code": "", "detail_address": "1 Main Street", "phone": "+971501234567",
+    }
+    assert client.get(f"/api/orders/{order.id}").json()["address"] == order.address_snapshot
+    admin = f"/api/figure/orders/{order.id}"
+    approval = client.post(f"{admin}/review", json={"decision": "approve"})
+    assert approval.status_code == 200 and approval.json()["address"] == order.address_snapshot
+    item_id = approval.json()["items"][0]["id"]
+    assert client.get(f"{admin}/items/{item_id}/production-source").status_code == 200
+    assert client.post(f"{admin}/fulfillment", json={"stage": "printing"}).status_code == 200
+    sync = Mock()
+    monkeypatch.setattr("routers.figure_admin.update_stripe_payment_intent_shipping_api", sync)
+    shipment = client.post(f"{admin}/fulfillment", json={
+        "stage": "shipping", "shipping_carrier": "Tracked Air", "tracking_number": "AE123",
+    })
+    assert shipment.status_code == 200, shipment.text
+    sync.assert_called_once()
+    assert sync.call_args.kwargs["shipping"] == {
+        **session["collected_information"]["shipping_details"],
+        "phone": "+971501234567", "tracking_number": "AE123", "carrier": "Tracked Air",
+    }
+
+
 def test_paid_checkout_is_the_only_source_of_the_shipping_destination(client, db, physical_checkout):
     order, _, session = physical_checkout
     order.address_snapshot = {**SHIPPING, "recipient_name": "Former Recipient", "detail_address": "Old destination"}
@@ -125,7 +169,9 @@ def test_late_cart_expiration_cannot_replace_settled_address_or_consume_again(cl
     assert order.inventory_consumed and not order.inventory_reserved and product.stock == 299
 
 
-@pytest.mark.parametrize("problem", ["no_address", "no_phone", "invalid_zip", "unsupported_country", "no_recipient"])
+@pytest.mark.parametrize("problem", [
+    "no_address", "no_phone", "invalid_zip", "unsupported_country", "outside_session", "no_recipient",
+])
 def test_invalid_paid_shipping_records_payment_but_releases_hold(client, db, physical_checkout, problem):
     order, product, session = physical_checkout
     details = session["collected_information"]["shipping_details"]
@@ -140,7 +186,11 @@ def test_invalid_paid_shipping_records_payment_but_releases_hold(client, db, phy
     elif problem == "invalid_zip":
         details["address"]["postal_code"] = "123"
     elif problem == "unsupported_country":
-        details["address"]["country"] = "CA"
+        details["address"].update(country="AS", state="AS", postal_code="96799")
+    elif problem == "outside_session":
+        # Canada is offered today, but this particular session allowed only the United States.
+        session["shipping_address_collection"] = {"allowed_countries": ["US"]}
+        details["address"].update(country="CA", state="ON", city="Ottawa", postal_code="K1A 0B1")
     elif problem == "no_recipient":
         details["name"] = ""
     path = f"/api/orders/{order.id}/pay"
