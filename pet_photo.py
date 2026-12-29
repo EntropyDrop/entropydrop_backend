@@ -245,7 +245,8 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
                      auto_save: Annotated[bool, Form(description="Save the generated pet to My Pets")] = False,
                      retain_reference: Annotated[bool, Form(description="Keep the processed reference with the pet")] = False,
                      public_license_consent: Annotated[bool, Form(
-                         description="Consent to display the pet and any retained reference publicly. "
+                         description="Consent to publish the pet design and any retained reference image "
+                                     "and allow EntropyDrop to use both for model training. "
                                      "CC BY-NC 4.0 applies to the pet design only."
                      )] = False):
     # Validate/decode before taking the balance lock. Never enqueue original metadata.

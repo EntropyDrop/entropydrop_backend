@@ -219,7 +219,11 @@ def test_photo_request_requires_id_and_file_with_optional_visibility():
     form = schema["components"]["schemas"][name]
     assert set(form["properties"]) == {"request_id", "file", "is_public", "auto_save", "retain_reference",
                                        "public_license_consent"}
-    assert form["properties"]["public_license_consent"]["default"] is False
+    consent = form["properties"]["public_license_consent"]
+    assert consent["default"] is False
+    assert "retained reference image" in consent["description"]
+    assert "both for model training" in consent["description"]
+    assert "CC BY-NC 4.0 applies to the pet design only" in consent["description"]
     assert form["properties"]["retain_reference"]["default"] is False
     assert form["properties"]["auto_save"]["default"] is False
     assert set(form["required"]) == {"request_id", "file"}

@@ -795,7 +795,11 @@ async def generate_image(
     mode: Optional[str] = Form(None, max_length=50),
     parent: Optional[str] = Form(None),
     source_rights: Optional[Literal["original", "external"]] = Form(None),
-    public_license_consent: bool = Form(False),
+    public_license_consent: bool = Form(
+        False, description="Consent to publish the generation, share the skin under CC BY-NC 4.0 "
+                           "and allow EntropyDrop to use any public reference image for model training. "
+                           "The skin license does not cover the reference image.",
+    ),
     seed: Optional[int] = Form(None, ge=0, le=2147483647),
     n_step: Optional[int] = Form(None),
     guidance: Optional[float] = Form(None),

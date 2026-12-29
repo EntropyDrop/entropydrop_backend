@@ -65,6 +65,7 @@ List items, details and save responses include `source_type`, `parent_id` and th
 - For a new copy, supply `parent_id` of a pet of the same species. Owners inherit their source's rights and may copy their own private work. Reusing another creator's work requires a public source with a CC BY-NC 4.0 grant. Copies inherit that grant even if the original creator holds a commercial license. A missing or inaccessible source returns 404 `pet_unavailable`, a public source without a grant returns 403 `pet_remix_forbidden`, and a species mismatch returns 422 `invalid_pet`.
 - For a photo result, supply `photo_job_id` instead of `parent_id`. The server checks the job against the owner and species, takes the job license and records `source_type: "image-to-pet"`. The job ID stays private. Combining the two IDs returns 422.
 - Explicit `is_public: true` confirms the public CC BY-NC 4.0 grant. Existing clients omitting visibility on POST retain public visibility without granting reuse. An edit omitting visibility preserves the existing grant. For a legacy public work without a grant, the owner can explicitly confirm publication to allow re-edits.
+- The workshop explains that saving publicly authorizes EntropyDrop to use the public design for model training. The CC license for other users only covers the design. Neither a CC license nor visibility alone establishes training permission.
 - Setting `is_public: false` removes the current public grant and hides the pet from discovery and liked lists. The pet retains its likes and other users' previous copies keep their license snapshots. The API reports `parent_id: null` whenever the source has been deleted or is inaccessible to the viewer.
 
 ### Cat face controls in schema version 1
@@ -182,8 +183,12 @@ the pet foreign key.
 With `auto_save=true`, a successful job creates one design in My Pets. A public
 choice also publishes the design to Discover with the CC BY-NC 4.0 grant described
 above. A new public auto-save requires `public_license_consent=true`. The
-client explains that the reference image will also be public and that the
-license applies only to the pet design. Missing or declined consent returns
+client explains that the saved reference image will also be public and asks
+permission for EntropyDrop to use both the public design and its published
+reference image for model training. CC BY-NC 4.0 only covers the design.
+Private pets, private images and personal generation histories are excluded.
+Deleted designs and their images are excluded from new training runs.
+Missing or declined consent returns
 400 `pet_public_consent_required` before any charge or queue operation.
 Retries preserve the original choices.
 The API rejects missing visibility with 422 `invalid_pet` and a full library

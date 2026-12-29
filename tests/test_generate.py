@@ -5,7 +5,7 @@ from PIL import Image
 import io
 import base64
 from unittest.mock import patch, MagicMock, AsyncMock
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, FastAPI
 
 from main import app
 from auth import get_current_user, get_current_user_optional
@@ -58,6 +58,18 @@ def get_dummy_base64_image():
     return base64.b64encode(img_io.getvalue()).decode('utf-8')
 
 # ----------------- API Layer Tests -----------------
+
+def test_public_skin_consent_distinguishes_reference_training_from_skin_license():
+    api = FastAPI()
+    api.include_router(routers.generate.router)
+    schema = api.openapi()
+    content = schema["paths"]["/api/generate"]["post"]["requestBody"]["content"]
+    name = content["multipart/form-data"]["schema"]["$ref"].split("/")[-1]
+    consent = schema["components"]["schemas"][name]["properties"]["public_license_consent"]
+    assert consent["default"] is False
+    assert "public reference image for model training" in consent["description"]
+    assert "skin license does not cover the reference image" in consent["description"]
+
 
 def test_get_models(client):
     response = client.get("/skin/api/models")
