@@ -331,7 +331,6 @@ def award_subscription_credits(
     # SessionLocal disables autoflush. A subsequent lock_balance() refresh
     # must see this grant and its idempotency key within the same transaction.
     db.flush()
-    print(f"Awarded {granted_credits} Pro credits to user {user.id} ({pro_level}) for {subscription_id}")
     return True
 
 

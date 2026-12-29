@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import re
 
 from fastapi import HTTPException
 
@@ -74,7 +75,12 @@ def verified_charge(session: dict, total: int):
     _require(isinstance(intent_id, str) and intent_id.startswith("pi_"))
     charge = intent.get("latest_charge")
     _require(isinstance(charge, dict) and charge.get("payment_intent") == intent_id)
-    _require(isinstance(charge.get("id"), str) and charge["id"].startswith("ch_"))
+    # Stripe can return a py_ Charge for non-card methods such as WeChat Pay.
+    # Keep the original ID for refund lookups and order reconciliation.
+    charge_id = charge.get("id")
+    _require(isinstance(charge_id, str) and re.fullmatch(r"(?:ch|py)_[A-Za-z0-9_-]{1,117}", charge_id))
+    _require(charge.get("object", "charge") == "charge")
+    _require(charge.get("paid", True) is True and charge.get("captured", True) is True)
     _require(charge.get("status") == "succeeded" and charge.get("currency") == "usd")
     _require(_positive_cents(charge.get("amount_captured")) == total)
     _require(intent.get("currency", "usd") == "usd")

@@ -14,7 +14,7 @@ from config import settings
 from main import app
 import models
 import payment_utils
-from test_digital_checkout import buyer, create, paid_session, sweep
+from test_digital_checkout import buyer, create, paid_session, send_capture, sweep
 
 CREDITS = "/api/credits/purchase"
 PRO = "/api/orders/subscription/create"
@@ -277,6 +277,74 @@ def send_event(client, monkeypatch, name, resource, *, identifier="evt_one", pre
     return client.post(prefix + "/webhooks/stripe", content=raw.encode(), headers={
         "Content-Type": "application/json", "Stripe-Signature": signature,
     })
+
+
+def wechat_session(metadata):
+    session = paid_session(metadata)
+    total = session["amount_total"]
+    intent = session["payment_intent"]
+    intent.update(object="payment_intent", currency="usd", amount=total, amount_received=total)
+    intent["latest_charge"].update(
+        object="charge", id="py_wechat", amount=total, paid=True, captured=True, refunded=False,
+        payment_method_details={"type": "wechat_pay"},
+    )
+    return session
+
+
+@pytest.mark.parametrize("kind,grant", [("initial", 100), ("credits", 50)])
+@pytest.mark.parametrize("first", ["webhook", "return", "worker", "review"])
+def test_wechat_payment_is_fulfilled_once_and_verifiable(db, buyer, client, monkeypatch, kind, grant, first):
+    checkout = create(client, monkeypatch, kind)
+    session = wechat_session(checkout.call_args.kwargs["metadata"])
+    event = dict(session, payment_intent="pi_recovery")
+    lookup = Mock(return_value=session)
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lookup)
+    monkeypatch.setattr("routers.credit.get_stripe_checkout_session_api", lookup)
+    monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", lookup)
+    history = Mock(return_value={"has_more": False, "data": []})
+    monkeypatch.setattr(payment_utils, "get_stripe_charge_items_api", history)
+    if first == "return":
+        assert send_capture(client, kind).status_code == 200
+    elif first == "worker":
+        assert sweep(db).state == "fulfilled"
+        monkeypatch.setitem(app.dependency_overrides, auth.get_current_user, lambda: db.get(models.User, "digital-buyer"))
+    elif first == "review":
+        row = db.query(models.DigitalCheckout).one()
+        row.state, row.last_error = "manual_review", "fulfillment_conflict"
+        db.commit()
+        url = f"/api/monitor/digital-checkouts/{row.id}/resolve"
+        decision = {"action": "retry", "note": "Verified WeChat Pay charge"}
+        assert client.post(url, json=decision).status_code == 200
+        assert client.post(url, json=decision).status_code == 409
+    for prefix in ("/api", "/skin/api"):
+        result = send_event(client, monkeypatch, "checkout.session.completed", event, prefix=prefix)
+        assert result.status_code == 200 and result.json()["status"] == "success"
+    assert send_capture(client, kind).status_code == 200
+    db.expire_all()
+    assert db.query(models.DigitalCheckout).one().state == "fulfilled"
+    assert db.query(models.StripeWebhookEvent).one().state == "success"
+    assert db.query(models.CreditLog).one().amount == db.get(models.User, "digital-buyer").credits == grant
+    order = db.query(models.Order).one()
+    assert order.stripe_charge_id == "py_wechat" and order.status == "paid"
+    order_id = ("credit:" if kind == "credits" else "") + order.id
+    assert client.get(f"/api/orders/{order_id}/payment-status").json()["status"] == "paid"
+    history.assert_called_with("py_wechat", "refunds")
+
+
+@pytest.mark.parametrize("change", [
+    {"id": "py_"}, {"id": "py_bad/id"}, {"id": "pi_other"}, {"object": "refund"},
+    {"payment_intent": "pi_other"}, {"currency": "eur"}, {"amount_captured": 799},
+    {"paid": False}, {"captured": False},
+])
+def test_invalid_wechat_charge_never_grants(db, buyer, client, monkeypatch, change):
+    checkout = create(client, monkeypatch, "initial")
+    session = wechat_session(checkout.call_args.kwargs["metadata"])
+    session["payment_intent"]["latest_charge"].update(change)
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", Mock(return_value=session))
+    event = dict(session, payment_intent="pi_recovery")
+    assert send_event(client, monkeypatch, "checkout.session.completed", event).status_code == 409
+    assert db.query(models.Order).count() == db.query(models.CreditLog).count() == 0
+    assert not db.get(models.User, "digital-buyer").is_pro
 
 
 @pytest.mark.parametrize("kind", ["credits", "initial"])
