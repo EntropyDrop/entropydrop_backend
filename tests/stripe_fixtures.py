@@ -13,3 +13,11 @@ def paid_intent(intent_id, charge_id, amount, *, created=None, refunded=0):
             "refunded": refunded >= amount > 0, "disputed": False,
         },
     }
+
+
+def refunded_charge(charge_id, amount, *, total=None):
+    """A complete Charge snapshot with an individually settled refund."""
+    refund = {"object": "refund", "id": f"refund_{charge_id}", "charge": charge_id,
+              "currency": "usd", "status": "succeeded", "amount": amount}
+    return {"id": charge_id, "amount_refunded": amount, "refunded": amount == (total or amount),
+            "refunds": {"data": [refund], "has_more": False}}

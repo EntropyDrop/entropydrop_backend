@@ -16,6 +16,7 @@ from main import app
 import models
 import order_inventory
 import payment_utils
+from stripe_fixtures import refunded_charge
 from routers import figure_admin
 from routers import ledger as ledger_router
 from routers import order as order_router
@@ -60,6 +61,8 @@ def _paid_order_session(
             "refunded": refunded,
             "disputed": disputed,
         }
+        if amount_refunded:
+            charge_obj.update(refunded_charge(charge_obj["id"], amount_refunded, total=total_cents))
     else:
         charge_obj = latest_charge
     return {

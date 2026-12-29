@@ -25,7 +25,7 @@ import subscription_billing
 from database import Base
 from order_inventory import lock_order
 from routers import order as orders
-from stripe_fixtures import paid_intent
+from stripe_fixtures import paid_intent, refunded_charge
 
 pytestmark = pytest.mark.skipif(not os.environ.get("REVIEW_POSTGRES_URL"), reason="Requires disposable PostgreSQL")
 ROOT = Path(__file__).resolve().parents[1]
@@ -178,7 +178,7 @@ def test_concurrent_old_pass_reversal_and_renewal_keep_only_new_grants(postgres,
         with Session(engine) as db:
             barrier.wait(timeout=5)
             if reverse:
-                webhooks._handle_charge_refunded(db, {"id": "ch_pass_1", "refunded": True})
+                webhooks._handle_charge_refunded(db, refunded_charge("ch_pass_1", first["amount_total"]))
             else:
                 subscription_billing.fulfill_stripe_pro_session(db, renewal)
 

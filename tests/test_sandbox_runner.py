@@ -97,3 +97,59 @@ def test_sandbox_requires_both_real_entry_points_and_checks_grant_once(
         case.verify()
     case.close()
     assert db.query(models.Order).count() == db.query(models.CreditLog).count() == 1
+
+
+@pytest.mark.parametrize("mutation", ["live", "another_buyer", "intent", "charge", "amount", "already_refunded",
+                                     "disputed", "disabled", "not_verified"])
+def test_sandbox_refund_never_accepts_other_payments(monkeypatch, mutation):
+    key = "sk_test_" + "x" * 24
+    monkeypatch.setenv("STRIPE_TEST_SECRET_KEY", key)
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", key)
+    case = object.__new__(runner.Checkout)
+    case.args = SimpleNamespace(refunds=mutation != "disabled")
+    case.buyer, case.amount = SimpleNamespace(id="mine"), 500
+    case.verified_payment = ("my_intent", "my_charge", "my_order") if mutation != "not_verified" else None
+    intent = paid_intent("my_intent", "my_charge", 500)
+    intent.update(livemode=False)
+    charge = intent["latest_charge"]
+    charge.update(livemode=mutation == "live")
+    if mutation == "intent":
+        intent["id"] = "other"
+    if mutation == "charge":
+        charge["id"] = "other"
+    if mutation == "amount":
+        charge["amount_captured"] = 1000
+    if mutation == "already_refunded":
+        charge["amount_refunded"] = 100
+    if mutation == "disputed":
+        charge["disputed"] = True
+    owner = "other" if mutation == "another_buyer" else "mine"
+    case.lookup = lambda: dict(metadata={"user_id": owner}, payment_status="paid", payment_intent=intent)
+    post = Mock()
+    monkeypatch.setattr(payment_utils, "create_stripe_refund_api", post)
+    with pytest.raises(runner.CheckFailed):
+        case.start_refund(0, 100)
+    post.assert_not_called()
+    assert runner._refund_request.get() is None
+
+
+def test_refund_transport_is_scoped_to_one_exact_test_intent_amount_and_retry_key(monkeypatch):
+    key = "sk_test_" + "x" * 24
+    monkeypatch.setattr(settings, "STRIPE_SECRET_KEY", key)
+    monkeypatch.setattr(settings, "STRIPE_API_BASE", "https://api.stripe.com")
+    request = Mock(return_value=Mock(status_code=200))
+    request.return_value.json.return_value = {"object": "refund", "id": "pyr_test"}
+    monkeypatch.setattr(payment_utils.requests.Session, "request", runner.sandbox_transport(request, key))
+    kwargs = dict(payment_intent_id="intent_test", amount_cents=100, idempotency_key="only-this-retry")
+    with pytest.raises(runner.CheckFailed):
+        payment_utils.create_stripe_refund_api(**kwargs)
+    token = runner._refund_request.set(("intent_test", 100, "only-this-retry"))
+    try:
+        assert payment_utils.create_stripe_refund_api(**kwargs)["id"] == "pyr_test"
+        for change in (dict(payment_intent_id="other"), dict(amount_cents=200),
+                       dict(idempotency_key="other"), dict(metadata={"extra": "not permitted"})):
+            with pytest.raises(runner.CheckFailed):
+                payment_utils.create_stripe_refund_api(**(kwargs | change))
+    finally:
+        runner._refund_request.reset(token)
+    request.assert_called_once()

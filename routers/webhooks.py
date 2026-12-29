@@ -21,7 +21,9 @@ from figure_orders import notify_order, settle_figure_refund
 from order_inventory import lock_order, release_stock_hold, restore_unshipped_inventory
 from rate_limit import limiter
 from stripe_events import AwaitingOrder, handle_delivery
-from payment_review import apply_payment_holds, observe_charge_refunds, record_dispute, record_refund
+from payment_review import (
+    apply_payment_holds, charge_refund_details, observe_charge_refunds, record_dispute, record_refund, refund_totals,
+)
 from subscription_billing import fulfill_stripe_pro_session, reverse_pro_cycles
 from payment_alerts import observe_paid_checkout
 from stripe_ids import valid_stripe_id
@@ -159,6 +161,8 @@ def _handle_charge_refunded(db: Session, resource: dict) -> None:
     if not order_ids:
         raise AwaitingOrder()
 
+    # Fetch missing details before locking the user and order for settlement.
+    details = charge_refund_details(resource)
     for order_id in order_ids:
         order, user = _lock_order_and_optional_user(db, order_id, pi_id, charge_id)
         if not order:
@@ -169,7 +173,7 @@ def _handle_charge_refunded(db: Session, resource: dict) -> None:
         if charge_id and not order.stripe_charge_id:
             order.stripe_charge_id = charge_id
         order_cents = _order_cents(order)
-        amount_refunded, pending = observe_charge_refunds(order, resource, order_cents)
+        amount_refunded, pending = observe_charge_refunds(order, details, order_cents)
         if order_cents > 0 and amount_refunded >= order_cents:
             history = (order.payment_review_state or {}).get("refunds", {})
             succeeded_ids = [key for key, item in history.items() if item["status"] == "succeeded"]
@@ -191,10 +195,9 @@ def _handle_refund_updated(db: Session, resource: dict) -> None:
     pi_id = _extract_id(resource.get("payment_intent"))
     meta = resource.get("metadata") or {}
     status = str(resource.get("status") or "").lower()
-    try:
-        refund_amount = int(resource.get("amount") or 0)
-    except (TypeError, ValueError):
-        refund_amount = 0
+    refund_amount = resource.get("amount")
+    if not refund_id or type(refund_amount) is not int or refund_amount <= 0:
+        raise HTTPException(503, "Incomplete Stripe refund event")
 
     order_ids = _find_matching_order_ids(
         db,
@@ -218,11 +221,11 @@ def _handle_refund_updated(db: Session, resource: dict) -> None:
         if order.status == "refunded" or not record_refund(order, refund_id, status, refund_amount):
             db.rollback()
             continue
+        total = _order_cents(order)
+        succeeded, _ = refund_totals(order, total)
         _set_order_refund_id_if_safe(db, order, refund_id)
         if status == "succeeded":
-            refunds = order.payment_review_state["refunds"].values()
-            succeeded = sum(row["amount"] for row in refunds if row["status"] == "succeeded")
-            if 0 < _order_cents(order) <= succeeded:
+            if total == succeeded:
                 _apply_full_refund(db, order, user, refund_id=refund_id)
             elif succeeded > 0:
                 _apply_partial_refund(db, order)

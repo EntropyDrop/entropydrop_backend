@@ -1,6 +1,9 @@
 """Compose independent payment holds while the caller owns the order row lock."""
 
+from fastapi import HTTPException
+
 import models
+from digital_payment_status import verified_refunds
 from stripe_ids import valid_stripe_id
 
 
@@ -21,12 +24,15 @@ def record_dispute(order: models.Order, dispute_id: str, outcome: str) -> bool:
 
 
 def record_refund(order: models.Order, refund_id: str | None, status: str, amount: int) -> bool:
-    if (not valid_stripe_id(refund_id)
-            or status not in _REFUND_STATUSES or (status == "succeeded" and amount <= 0)):
+    if not valid_stripe_id(refund_id):
         return False
+    if status not in _REFUND_STATUSES or type(amount) is not int or amount <= 0:
+        raise HTTPException(503, "Invalid Stripe refund details")
     state = dict(order.payment_review_state or {})
     refunds = dict(state.get("refunds", {}))
     previous = refunds.get(refund_id, {})
+    if previous.get("amount") not in (None, 0, amount):
+        raise HTTPException(503, "Stripe refund amount changed")
     if previous.get("status") in ("succeeded", "failed", "canceled"):
         return False
     refunds[refund_id] = {"status": status, "amount": amount}
@@ -34,26 +40,40 @@ def record_refund(order: models.Order, refund_id: str | None, status: str, amoun
     return True
 
 
-def observe_charge_refunds(order: models.Order, charge: dict, total: int) -> tuple[int, bool]:
-    """An aggregate charge amount may include pending money. Prefer refund states."""
-    listing = charge.get("refunds") or {}
-    details = listing.get("data") if isinstance(listing, dict) else None
-    for item in details or []:
-        if not isinstance(item, dict) or str(item.get("currency", "usd")).lower() != "usd":
-            continue
-        amount = item.get("amount")
-        if type(amount) is int and amount > 0:
-            record_refund(order, item.get("id"), str(item.get("status") or "").lower(), amount)
+def charge_refund_details(charge: dict) -> list[dict]:
+    """A charge.refunded event can precede refund.created and include pending money."""
+    listing = charge.get("refunds")
+    if not isinstance(listing, dict) or listing.get("has_more") is not False or not listing.get("data"):
+        listing = None  # Stripe normally omits the list. Fetch it by the exact charge ID.
+    try:
+        items = verified_refunds(charge, listing)
+    except HTTPException as exc:
+        raise HTTPException(503, "Refund details are unavailable") from exc
+    # A stale aggregate can include a refund which has since failed. Require
+    # evidence for the reported amount, but only count individual successes.
+    reported = charge.get("amount_refunded", 0)
+    if not items or type(reported) is not int or not 0 <= reported <= sum(item["amount"] for item in items):
+        raise HTTPException(503, "Incomplete Stripe refund history")
+    return items
 
+
+def observe_charge_refunds(order: models.Order, details: list[dict], total: int) -> tuple[int, bool]:
+    for item in details:
+        intent = item.get("payment_intent")
+        if item["amount"] > total or (intent and order.stripe_payment_intent_id not in (None, intent)):
+            raise HTTPException(503, "Refund does not match the payment")
+        record_refund(order, item["id"], item["status"], item["amount"])
+    return refund_totals(order, total)
+
+
+def refund_totals(order: models.Order, total: int) -> tuple[int, bool]:
+    """Apply the same limits to refund events and Charge snapshots."""
     history = (order.payment_review_state or {}).get("refunds", {})
-    pending = any(r["status"] in ("pending", "requires_action") for r in history.values())
+    pending = sum(r["amount"] for r in history.values() if r["status"] in ("pending", "requires_action"))
     succeeded = sum(r["amount"] for r in history.values() if r["status"] == "succeeded")
-    if pending or (details and history):
-        return succeeded, pending
-    reported = charge.get("amount_refunded")
-    if charge.get("refunded") is True:
-        reported = total
-    return max(succeeded, reported if type(reported) is int else 0), False
+    if succeeded + pending > total:
+        raise HTTPException(503, "Inconsistent Stripe refund history")
+    return succeeded, pending > 0
 
 
 def apply_payment_holds(order: models.Order) -> None:

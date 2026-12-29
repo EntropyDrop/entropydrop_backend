@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from account_deletion import ensure_user_writable
 from credit_balance import lock_balance
 from digital_amounts import digital_amounts, requested_invoice_id
+from digital_payment_status import refund_summary
 from digital_checkout import lock_purchase, mark_fulfilled
 import models
 import schemas
@@ -49,16 +50,15 @@ def _extract_payment_intent(session_payload: dict) -> tuple[str | None, dict | N
 
 
 def _session_refund_status(session_payload: dict) -> str:
-    _, pi_obj = _extract_payment_intent(session_payload)
-    if isinstance(pi_obj, dict):
-        latest_charge = pi_obj.get("latest_charge")
-        if isinstance(latest_charge, dict):
-            amount = int(latest_charge.get("amount") or 0)
-            refunded = int(latest_charge.get("amount_refunded") or 0)
-            if amount > 0 and refunded >= amount:
-                return "refunded"
-            if refunded > 0:
-                return "partially_refunded"
+    _, intent = _extract_payment_intent(session_payload)
+    charge = intent.get("latest_charge") if intent else None
+    if isinstance(charge, dict) and (charge.get("amount_refunded") or charge.get("refunded")):
+        total = session_payload["amount_total"]
+        refunded, pending = refund_summary(charge, total)
+        if pending:
+            return "refund_pending"
+        if refunded:
+            return "refunded" if refunded == total else "partially_refunded"
     return "paid"
 
 

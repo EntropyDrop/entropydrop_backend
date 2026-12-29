@@ -69,6 +69,14 @@ and a fully captured, paid charge. The expected gross amount must match the requ
 received and captured amounts. A conflicting refund or dispute reference must never
 update another order. Keep composed credit sources and idempotency keys intact.
 
+Stripe can deliver [events out of order](https://docs.stripe.com/webhooks#event-ordering).
+WeChat Pay can report `charge.refunded` while a `pyr_` refund is still pending.
+Verify [individual refunds](https://docs.stripe.com/refunds) for that charge before
+changing paid benefits. An unexpanded Charge requires a separate lookup. Missing,
+truncated or inconsistent evidence leaves the event retryable. Only successful
+refund amounts count toward a full reversal. A failed attempt must release its
+temporary hold without clearing any independent dispute or settled partial refund.
+
 ## Retry and reconciliation
 
 The browser sends a fresh `Idempotency-Key` for each new purchase and retains it for
@@ -130,6 +138,8 @@ own process and open its one-time local URL in a browser on the same machine.
 .venv/bin/python scripts/stripe_sandbox.py pro --method wechat_pay
 .venv/bin/python scripts/stripe_sandbox.py credits --method wechat_pay --first return
 .venv/bin/python scripts/stripe_sandbox.py pro --method card --first worker
+.venv/bin/python scripts/stripe_sandbox.py credits --method card --refunds
+.venv/bin/python scripts/stripe_sandbox.py pro --method wechat_pay --refunds
 ```
 
 Use the [Stripe test card](https://docs.stripe.com/testing) for the first purchase.
@@ -155,6 +165,15 @@ the signed paid event in memory until the return handler has granted the purchas
 With `--first worker`, the runner advances the isolated reconciliation sweep's clock
 by two minutes and verifies the grant before either HTTP handler runs. Both scenarios
 still require Stripe's signed delivery, the browser return and replay checks.
+
+Use `--refunds` for a sandbox payment that supports partial refunds. After the paid
+receipt passes, the runner pauses simulated sales and refunds USD 1, then the
+remaining balance of this run's own purchase. It checks each request twice with its
+original key, replays signed notifications, verifies cumulative refund amounts and
+checks a single grant. The runner accepts no existing payment ID. Keep it running
+through both stages. Each stage allows 900 seconds by default for asynchronous
+settlement. A Charge notification alone cannot complete the test. The default
+payment run never requests a refund.
 
 ## Additional sandbox acceptance checks
 

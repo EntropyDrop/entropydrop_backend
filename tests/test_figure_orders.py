@@ -194,13 +194,15 @@ def test_legacy_failed_external_refund_requires_manual_stage_check(client, db, c
 
 
 @pytest.mark.parametrize("inline", [False, True])
-def test_charge_total_including_pending_refund_does_not_settle_it(client, db, context, inline):
+def test_charge_total_including_pending_refund_does_not_settle_it(client, db, context, inline, monkeypatch):
     _start_printing(client)
     order = context["order"]
-    pending = {**context["refund"], "status": "pending"}
+    pending = {**context["refund"], "status": "pending", "charge": order.stripe_charge_id}
+    listing = {"data": [pending], "has_more": False}
+    monkeypatch.setattr("payment_utils.get_stripe_charge_items_api", lambda *_: listing)
     charge = {"id": order.stripe_charge_id, "amount_refunded": 6000, "refunded": True}
     if inline:
-        charge["refunds"] = {"data": [pending], "has_more": False}
+        charge["refunds"] = listing
     else:
         webhooks._handle_refund_updated(db, pending)
     webhooks._handle_charge_refunded(db, charge)

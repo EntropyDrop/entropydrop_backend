@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from fastapi import HTTPException
+from requests import RequestException
 
 import models
 from digital_amounts import digital_amounts, requested_invoice_id, verified_paid_invoice
@@ -22,8 +23,13 @@ def _positive_cents(value):
     return value
 
 
-def _charge_items(charge_id, resource):
-    data = payment_utils.get_stripe_charge_items_api(charge_id, resource)
+def _charge_items(charge_id, resource, data=None):
+    _require(valid_stripe_id(charge_id))
+    if data is None:
+        try:
+            data = payment_utils.get_stripe_charge_items_api(charge_id, resource)
+        except RequestException as exc:
+            raise HTTPException(503, "Unable to retrieve payment details") from exc
     # Never treat a truncated or mismatched history as a final amount.
     _require(isinstance(data, dict) and data.get("has_more") is False and isinstance(data.get("data"), list))
     seen = set()
@@ -35,18 +41,29 @@ def _charge_items(charge_id, resource):
         yield item
 
 
+def verified_refunds(charge: dict, listing=None) -> list[dict]:
+    """Verify the complete list before applying any individual refund."""
+    items = list(_charge_items(charge.get("id"), "refunds", listing))
+    for refund in items:
+        _require(refund.get("object", "refund") == "refund")
+        _require(refund.get("currency") == "usd")
+        _positive_cents(refund.get("amount"))
+        _require(refund.get("status") in ("succeeded", "pending", "requires_action", "failed", "canceled"))
+        intent = refund.get("payment_intent")
+        if intent is not None:
+            _require(valid_stripe_id(intent) and charge.get("payment_intent") in (None, intent))
+    return items
+
+
 def refund_summary(charge: dict, total: int):
     refunded = pending = 0
-    for refund in _charge_items(charge["id"], "refunds"):
-        _require(refund.get("currency") == "usd")
-        cents = _positive_cents(refund.get("amount"))
+    for refund in verified_refunds(charge):
+        cents = refund["amount"]
         status = refund.get("status")
         if status == "succeeded":
             refunded += cents
         elif status in ("pending", "requires_action"):
             pending += cents
-        else:
-            _require(status in ("failed", "canceled"))
     reported = charge.get("amount_refunded")
     _require(type(reported) is int and refunded <= reported <= refunded + pending <= total)
     return refunded, pending

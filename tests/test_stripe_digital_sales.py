@@ -14,6 +14,7 @@ from config import settings
 from main import app
 import models
 import payment_utils
+from stripe_fixtures import refunded_charge
 from test_digital_checkout import buyer, create, paid_session, send_capture, sweep
 
 CREDITS = "/api/credits/purchase"
@@ -231,8 +232,7 @@ def test_reconcile_grants_only_quoted_credits_and_verifies_the_gross_receipt(
         assert client.get(verify).status_code == 409
     if behavior == "exclusive":
         from routers import webhooks
-        webhooks._handle_charge_refunded(db, {"id": "ch_recovery", "currency": "usd",
-                                            "amount": total, "amount_refunded": quoted})
+        webhooks._handle_charge_refunded(db, refunded_charge("ch_recovery", quoted, total=total))
         db.refresh(order)
         assert order.status == "partially_refunded"
 

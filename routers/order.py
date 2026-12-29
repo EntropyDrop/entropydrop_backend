@@ -47,7 +47,7 @@ from order_inventory import (
     reserve_inventory,
 )
 from order_stickers import sticker_snapshot, visible_publisher_snapshot
-from payment_review import apply_payment_holds, observe_charge_refunds
+from payment_review import apply_payment_holds, charge_refund_details, observe_charge_refunds
 from payment_utils import (
     StripeNotConfiguredError,
     append_checkout_return_params,
@@ -267,7 +267,8 @@ def _record_order_payment(db, order, payload):
     pi_id, charge = fulfillment_charge(payload)
     charge_id = charge["id"]
     total_cents = _order_cents(order.total_price)
-    amount_refunded, pending_refund = observe_charge_refunds(order, charge, total_cents)
+    details = charge_refund_details(charge) if charge["amount_refunded"] or charge.get("refunded") else []
+    amount_refunded, pending_refund = observe_charge_refunds(order, details, total_cents)
     is_full_refund = total_cents > 0 and amount_refunded >= total_cents
     is_partial_refund = (not is_full_refund) and amount_refunded > 0
     is_disputed = bool(charge.get("disputed"))

@@ -232,3 +232,114 @@ def test_late_unpaid_snapshot_never_hides_a_paid_observation(db, buyer, client, 
     assert row.state == "manual_review" and row.last_error == "paid_status_conflict"
     assert payment_alerts.alert_paid_checkouts(now=datetime.now(timezone.utc) + timedelta(minutes=6)) == 1
     assert not db.query(models.Order).count()
+
+
+@pytest.fixture
+def refundable_pass(db, buyer, client, monkeypatch):
+    # A quarterly pass makes an accidental reversal of unissued credits visible.
+    checkout = mock_create(monkeypatch)
+    assert client.post(PRO, json={"tier": "pro_plus", "duration_days": 93}).status_code == 200
+    session = paid_session(checkout.call_args.kwargs["metadata"])
+    charge = session["payment_intent"]["latest_charge"]
+    charge.update(id="py_test", payment_method_details={"type": "wechat_pay"})
+    monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", lambda *a, **kw: session)
+    assert sweep(db).state == "fulfilled"
+    order = db.query(models.Order).one()
+    user = db.get(models.User, order.user_id)
+    assert user.pro_credit_grants_remaining == 2
+    refund = dict(id="pyr_test", object="refund", payment_intent=charge["payment_intent"],
+                  charge=charge["id"], status="pending", amount=charge["amount"], currency="usd")
+    listing = Mock(return_value={"has_more": False, "data": [refund]})
+    monkeypatch.setattr(payment_utils, "get_stripe_charge_items_api", listing)
+    return user, order, charge, refund, listing
+
+
+@pytest.mark.parametrize("charge_first", [True, False])
+@pytest.mark.parametrize("amount", [100, 2100])
+@pytest.mark.parametrize("final", ["succeeded", "failed"])
+def test_aggregate_refund_includes_pending_money_without_reversing_a_pass(
+    db, client, monkeypatch, refundable_pass, charge_first, amount, final,
+):
+    user, order, charge, refund, listing = refundable_pass
+    assert charge["amount"] == 2100
+    refund["amount"] = amount
+    charge.update(amount_refunded=amount, refunded=amount == 2100)
+    events = [("charge.refunded", charge), ("refund.created", refund)]
+    for name, resource in (events if charge_first else reversed(events)):
+        assert send_event(client, monkeypatch, name, resource, identifier=name.replace(".", "_")).status_code == 200
+        db.expire_all()
+        assert order.status == "refund_pending" and user.pro_credit_grants_remaining == 2
+        assert not order.payment_review_state.get("pro_reversed")
+    listing.assert_called_with(charge["id"], "refunds")
+    refund["status"] = final
+    result = send_event(client, monkeypatch, "refund.updated", refund, identifier="evt_final")
+    assert result.status_code == 200
+    # A separate old snapshot and a repeated event must not undo the final refund status.
+    for prefix in ("/api", "/skin/api"):
+        assert send_event(client, monkeypatch, "charge.refunded", charge, identifier="evt_late",
+                          prefix=prefix).status_code == 200
+    db.expire_all()
+    settled = final == "succeeded"
+    full = settled and amount == 2100
+    assert order.status == ("refunded" if full else "partially_refunded" if settled else "paid")
+    assert user.pro_credit_grants_remaining == (0 if full else 2)
+    assert db.query(models.CreditLog).count() == 1
+
+
+@pytest.mark.parametrize("issue", ["missing", "truncated", "wrong_charge", "wrong_intent", "duplicate",
+                                   "bad_amount", "overpaid", "wrong_currency", "unavailable"])
+def test_unverified_refund_snapshot_retries_without_reversing_grants(
+    db, client, monkeypatch, refundable_pass, issue,
+):
+    from requests import Timeout
+
+    user, order, charge, refund, listing = refundable_pass
+    charge.update(amount_refunded=charge["amount"], refunded=True)
+    refund["status"] = "succeeded"
+    valid = {"data": [refund], "has_more": False}
+    if issue == "unavailable":
+        listing.side_effect = Timeout()
+    else:
+        listing.return_value = {
+            "missing": dict(valid, data=[]), "truncated": dict(valid, has_more=True),
+            "wrong_charge": dict(valid, data=[dict(refund, charge="other")]),
+            "wrong_intent": dict(valid, data=[dict(refund, payment_intent="other")]),
+            "duplicate": dict(valid, data=[refund, refund]),
+            "bad_amount": dict(valid, data=[dict(refund, amount=True)]),
+            "overpaid": dict(valid, data=[dict(refund, amount=charge["amount"] + 1)]),
+            "wrong_currency": dict(valid, data=[dict(refund, currency="cad")]),
+        }[issue]
+    assert send_event(client, monkeypatch, "charge.refunded", charge).status_code == 503
+    db.expire_all()
+    assert order.status == "paid" and user.pro_credit_grants_remaining == 2
+    assert db.query(models.StripeWebhookEvent).one().state == "retry"
+    listing.side_effect = None
+    listing.return_value = valid
+    assert send_event(client, monkeypatch, "charge.refunded", charge).status_code == 200
+    db.expire_all()
+    assert order.status == "refunded" and user.pro_credit_grants_remaining == 0
+    assert db.query(models.StripeWebhookEvent).one().attempts == 2
+
+
+@pytest.mark.parametrize("amount", [True, 0, -1, "2100", 2100.5, 2101])
+def test_individual_refund_never_coerces_or_exceeds_payment(client, db, monkeypatch, refundable_pass, amount):
+    user, order, _, refund, _ = refundable_pass
+    invalid = dict(refund, status="succeeded", amount=amount)
+    assert send_event(client, monkeypatch, "refund.updated", invalid).status_code == 503
+    db.expire_all()
+    assert order.status == "paid" and user.pro_credit_grants_remaining == 2
+    assert db.query(models.StripeWebhookEvent).one().state == "retry"
+
+
+def test_refund_retry_cannot_replace_a_pending_amount_or_exceed_the_remaining_balance(
+    client, db, monkeypatch, refundable_pass,
+):
+    user, order, _, refund, _ = refundable_pass
+    partial = dict(refund, amount=100)
+    assert send_event(client, monkeypatch, "refund.created", partial, identifier="first").status_code == 200
+    for identifier in (refund["id"], "second"):
+        invalid = dict(refund, id=identifier, status="succeeded")
+        assert send_event(client, monkeypatch, "refund.updated", invalid, identifier=identifier).status_code == 503
+    db.expire_all()
+    assert order.status == "refund_pending" and user.pro_credit_grants_remaining == 2
+    assert order.payment_review_state["refunds"] == {refund["id"]: {"amount": 100, "status": "pending"}}

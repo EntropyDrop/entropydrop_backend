@@ -16,7 +16,7 @@ import models
 import payment_utils
 from routers import order as order_router, webhooks
 import subscription_billing
-from stripe_fixtures import paid_intent
+from stripe_fixtures import paid_intent, refunded_charge
 
 
 @pytest.fixture
@@ -126,7 +126,7 @@ def test_delayed_reversal_keeps_extension_dates_and_credit_grants(db, pro_user, 
         db.commit()
     for _ in range(2):
         if outcome == "refund":
-            webhooks._handle_charge_refunded(db, {"id": first.stripe_charge_id, "refunded": True})
+            webhooks._handle_charge_refunded(db, refunded_charge(first.stripe_charge_id, round(first.total_price * 100)))
         else:
             webhooks._handle_dispute_event(db, "charge.dispute.closed", {
                 "id": "dp_lost", "charge": first.stripe_charge_id, "status": "lost",
@@ -150,7 +150,7 @@ def test_refunded_extension_leaves_a_gap_and_does_not_advance_later_credits(db, 
     middle = _buy_pass(db, user, "middle", days=31)
     last = _buy_pass(db, user, "last", days=31)
     before = user.pro_credit_schedule
-    webhooks._handle_charge_refunded(db, {"id": middle.stripe_charge_id, "refunded": True})
+    webhooks._handle_charge_refunded(db, refunded_charge(middle.stripe_charge_id, round(middle.total_price * 100)))
     assert [g["order_id"] for g in user.pro_credit_schedule] == [base.id, base.id, last.id]
     assert user.pro_credit_schedule[-1]["at"] == before[-1]["at"]
     due = datetime.fromisoformat(before[-2]["at"])
@@ -171,7 +171,7 @@ def test_refunded_upgrade_restores_plus_amount_without_removing_new_max_pass(db,
     subscription_billing.fulfill_stripe_pro_session(db, upgrade)
     _buy_pass(db, user, "max", days=372, tier="pro_max")
     expiry = user.pro_expires_at
-    webhooks._handle_charge_refunded(db, {"id": "ch_upg_1", "refunded": True})
+    webhooks._handle_charge_refunded(db, refunded_charge("ch_upg_1", quote["amount_cents"]))
     assert user.pro_credit_grants_remaining == 14 and user.pro_expires_at == expiry
     due = datetime.fromisoformat(user.pro_credit_schedule[-1]["at"])
     assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 100 + 100 + 12 * 300
@@ -182,7 +182,7 @@ def test_old_refund_replay_after_new_max_annual_purchase(db, pro_user, monkeypat
     user, _ = pro_user
     monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", Mock())
     first = _buy_pass(db, user, "month", days=31)
-    reversal = {"id": first.stripe_charge_id, "refunded": True}
+    reversal = refunded_charge(first.stripe_charge_id, round(first.total_price * 100))
     webhooks._handle_charge_refunded(db, reversal)
     _buy_pass(db, user, "annual", days=372, tier="pro_max")
     schedule, expires = user.pro_credit_schedule, user.pro_expires_at
@@ -200,7 +200,7 @@ def test_unknown_historical_grant_ownership_is_retained_for_review(db, pro_user,
     first.pro_grant_snapshot = second.pro_grant_snapshot = None
     db.commit()
     next_grant = user.pro_credit_next_grant_at
-    webhooks._handle_charge_refunded(db, {"id": first.stripe_charge_id, "refunded": True})
+    webhooks._handle_charge_refunded(db, refunded_charge(first.stripe_charge_id, round(first.total_price * 100)))
     assert user.pro_credit_grants_remaining == 5
     assert user.pro_credit_next_grant_at == next_grant
     assert all(g["order_id"] is None for g in user.pro_credit_schedule)
@@ -572,7 +572,7 @@ def test_webhook_handles_dispute_and_refund_events_while_ignoring_radar_warnings
         json={
             "id": "evt_ref_1",
             "type": "charge.refunded",
-            "data": {"object": {"id": "ch_pro_noop", "payment_intent": "pi_pro_noop", "amount": 2100, "amount_refunded": 2100, "refunded": True}},
+            "data": {"object": dict(refunded_charge("ch_pro_noop", 2100), payment_intent="pi_pro_noop", amount=2100)},
         },
     )
     assert res_ref.status_code == 200

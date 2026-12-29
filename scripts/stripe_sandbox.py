@@ -5,6 +5,7 @@ development database. Stripe CLI forwards actual sandbox events to loopback.
 """
 import argparse
 import contextlib
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -27,6 +28,12 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded",
           "checkout.session.async_payment_failed", "checkout.session.expired")
+
+
+REFUND_EVENTS = ("charge.refunded", "refund.created", "refund.updated", "refund.failed", "charge.refund.updated")
+# Only the two exact, synchronous requests of a verified, in-process sandbox
+# purchase may initiate refunds. No resource identifiers come from the CLI.
+_refund_request = ContextVar("sandbox_refund_request", default=None)
 
 
 class CheckFailed(Exception):
@@ -73,7 +80,7 @@ def isolate(key):
 
 
 def sandbox_transport(original, key):
-    """Restrict the test process to the application's real Checkout requests."""
+    """Restrict provider traffic to Checkout and explicitly scoped sandbox tests."""
     def sandbox_request(client, method, url, **kwargs):
         path = url.removeprefix("https://api.stripe.com")
         allowed = (
@@ -82,6 +89,13 @@ def sandbox_transport(original, key):
             or method.upper() == "GET" and (path in ("/v1/refunds", "/v1/disputes")
                                           or re.fullmatch(r"/v1/checkout/sessions/[A-Za-z0-9_-]+", path))
         )
+        scope = _refund_request.get()
+        if method.upper() == "POST" and path == "/v1/refunds" and scope:
+            intent, amount, retry = scope
+            allowed = (key.startswith(("sk_test_", "rk_test_"))
+                       and kwargs.get("headers", {}).get("Idempotency-Key") == retry
+                       and kwargs.get("data") == [("payment_intent", intent), ("amount", str(amount)),
+                                                  ("reason", "requested_by_customer")])
         check(url == "https://api.stripe.com" + path and allowed
               and kwargs.get("headers", {}).get("Authorization") == "Bearer " + key, "Unexpected network request")
         kwargs["allow_redirects"] = False
@@ -96,7 +110,7 @@ def sandbox_transport(original, key):
 
 
 @contextlib.contextmanager
-def listener(key, target):
+def listener(key, target, *, refunds=False):
     """Keep the ephemeral endpoint signing secret and CLI output in memory."""
     from config import settings
 
@@ -111,8 +125,9 @@ def listener(key, target):
 
     with tempfile.TemporaryDirectory() as home:
         env = dict(HOME=home, XDG_CONFIG_HOME=home, PATH=os.environ["PATH"], STRIPE_API_KEY=key)
+        events = EVENTS + REFUND_EVENTS if refunds else EVENTS
         proc = subprocess.Popen(
-            ["stripe", "listen", "--color", "off", "--events", ",".join(EVENTS), "--forward-to", target],
+            ["stripe", "listen", "--color", "off", "--events", ",".join(events), "--forward-to", target],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         worker = threading.Thread(target=drain, args=(proc.stdout,), daemon=True)
@@ -142,6 +157,9 @@ class Checkout:
         self.sid = self.checkout_url = self.failure = None
         self.hook = self.returned = False
         self.first = self.deferred_event = None
+        self.verified_payment = None
+        self.refund_id = None
+        self.refund_events = set()
         self.pack = args.product == "credits"
         self.amount, self.grant = (500, 50) if self.pack else (800, 100)
         self.buyer = models.User(id=secrets.token_hex(8), email="sandbox-" + secrets.token_hex(5) + "@example.com", credits=0)
@@ -211,6 +229,8 @@ class Checkout:
             return 400
         payload = json.loads(body)
         resource = payload["data"]["object"]
+        if payload.get("livemode") is False and payload.get("type") in REFUND_EVENTS:
+            return self.refund_event(payload["type"], resource, headers, body)
         if (payload.get("livemode") is not False or payload.get("type") not in EVENTS
                 or resource.get("id") != self.sid):
             return 204
@@ -275,11 +295,102 @@ class Checkout:
         receipt = self.client.get("/api/orders/" + order_id + "/payment-status")
         check(receipt.status_code == 200 and receipt.json()["status"] == "paid" and
               receipt.json()["total_cents"] == self.amount, "Receipt verification failed")
+        self.verified_payment = (intent["id"], charge["id"], order_id)
         family = charge["id"].partition("_")[0]
         report(json.dumps(dict(product=self.args.product, method=method, livemode=False, usd_cents=self.amount,
                                charge_family=family if family in ("py", "ch") else "other",
                                credits=self.grant, orders=1, grants=1, first=self.first, signed_webhook=True, replay=True,
                                returned=True, receipt="paid", physical=False)))
+
+    def refund_event(self, kind, resource, headers, body):
+        if not self.refund_id or not self.verified_payment:
+            return 204
+        intent, charge, _ = self.verified_payment
+        aggregate = kind == "charge.refunded"
+        if (resource.get("payment_intent") != intent or
+                resource.get("id") != (charge if aggregate else self.refund_id)):
+            return 204
+        if not aggregate:
+            check(resource.get("charge") == charge, "Refund charge mismatch")
+        for prefix in ("/api", "/skin/api"):
+            response = self.client.post(prefix + "/webhooks/stripe", headers=headers, content=body)
+            check(response.status_code == 200 and response.json()["status"] == "success",
+                  "Refund event or replay failed")
+        if aggregate:
+            self.refund_events.add(("charge", resource["amount_refunded"]))
+        else:
+            status = resource["status"]
+            check(status not in ("failed", "canceled"), "Sandbox refund did not settle")
+            self.refund_events.add(("refund", status))
+        return 200
+
+    def start_refund(self, previous, target):
+        import payment_utils
+        from config import settings
+
+        check(self.args.refunds and self.verified_payment and settings.STRIPE_SECRET_KEY == test_key(),
+              "Verified sandbox checkout required")
+        check((previous, target) in ((0, 100), (100, self.amount)), "Unexpected refund amount")
+        intent, charge, _ = self.verified_payment
+        session = self.lookup()
+        pi = session["payment_intent"]
+        debit = pi["latest_charge"]
+        check(session["metadata"]["user_id"] == self.buyer.id and session["payment_status"] == "paid"
+              and pi["livemode"] is False and debit["livemode"] is False
+              and pi["id"] == debit["payment_intent"] == intent and debit["id"] == charge
+              and debit["amount_captured"] == self.amount and debit["amount_refunded"] == previous
+              and debit["disputed"] is False, "Unexpected sandbox refund target")
+        amount = target - previous
+        retry = "sandbox-" + secrets.token_hex(16)
+        token = _refund_request.set((intent, amount, retry))
+        try:
+            def refund():
+                return payment_utils.create_stripe_refund_api(
+                    payment_intent_id=intent, amount_cents=amount, idempotency_key=retry,
+                )
+
+            result = refund()
+            check(result["charge"] == charge and result["payment_intent"] == intent
+                  and result["amount"] == amount and result["currency"] == "usd"
+                  and result["status"] in ("pending", "succeeded"), "Unexpected sandbox refund")
+            check(refund()["id"] == result["id"], "Duplicate refund request")
+        finally:
+            _refund_request.reset(token)
+        self.refund_id = result["id"]
+        self.refund_events.clear()
+        report(f"Test refund requested and replayed ({amount} cents), awaiting signed events")
+
+    def verify_refund(self, target):
+        import models
+        self.db.expire_all()
+        order = self.db.query(models.Order).one()
+        full = target == self.amount
+        expected = "refunded" if full else "partially_refunded"
+        response = self.client.get("/api/orders/" + self.verified_payment[2] + "/payment-status")
+        check(response.status_code == 200 and response.json()["status"] == order.status == expected
+              and response.json()["refunded_cents"] == target and response.json()["pending_cents"] == 0
+              and self.db.query(models.CreditLog).count() == 1 and self.buyer.credits == self.grant,
+              "Incorrect refund state, receipt or grant count")
+        if not self.pack:
+            check(bool(order.payment_review_state.get("pro_reversed")) == full, "Wrong Pro reversal")
+        report(f"Verified {expected} ({target} cents), signed events, replay and single grant")
+
+    def exercise_refunds(self, server, proc):
+        import backend_utils
+        backend_utils.redis_conn.set("config:payment_enabled", "0")
+        check(self.client.get("/api/orders/payment/status").json() == {
+            "payment_enabled": False, "figure_orders_enabled": False,
+        }, "Sandbox sales did not pause")
+        for previous, target in ((0, 100), (100, self.amount)):
+            self.start_refund(previous, target)
+            deadline = time.monotonic() + self.args.timeout
+            while not {("charge", target), ("refund", "succeeded")} <= self.refund_events:
+                check(time.monotonic() < deadline, "Timed out awaiting signed sandbox refund events")
+                check(proc.poll() is None, "Stripe CLI stopped")
+                server.handle_request()
+                if self.failure:
+                    raise self.failure
+            self.verify_refund(target)
 
     def close(self):
         import payment_utils
@@ -337,7 +448,7 @@ def serve(case, key):
         origin = f"http://127.0.0.1:{server.server_port}"
         os.environ["CORS_ORIGINS"] = origin
         base = origin + token
-        with listener(key, base + "/hook") as proc:
+        with listener(key, base + "/hook", refunds=case.args.refunds) as proc:
             try:
                 case.create(base + "/return")
                 report("Open local test link " + base)
@@ -349,6 +460,8 @@ def serve(case, key):
                     if case.failure:
                         raise case.failure
                 case.verify()
+                if case.args.refunds:
+                    case.exercise_refunds(server, proc)
             finally:
                 case.close()
 
@@ -359,6 +472,8 @@ def main():
     parser.add_argument("--method", default="auto", help="Assert the actual payment method without changing Checkout")
     parser.add_argument("--first", choices=("auto", "return", "worker"), default="auto",
                         help="Exercise normal delivery, browser-first or worker-first fulfillment")
+    parser.add_argument("--refunds", action="store_true",
+                        help="Refund only this new sandbox purchase in two steps and check both signed updates")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     key = test_key()

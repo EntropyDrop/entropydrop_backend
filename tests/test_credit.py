@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from auth import get_current_user
 from models import CreditLog, Order, User
-from stripe_fixtures import paid_intent
+from stripe_fixtures import paid_intent, refunded_charge
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +124,7 @@ def test_capture_credits_success_and_idempotency(mock_get_session, client, db):
 
 
 @patch("routers.order.get_stripe_checkout_session_api")
-def test_historical_purchase_orders_verify_stripe_on_download(mock_get_session, client, db):
+def test_historical_purchase_orders_verify_stripe_on_download(mock_get_session, client, db, monkeypatch):
     db.add_all(
         [
             CreditLog(id="old-credit", user_id="user123", amount=100, action="purchase", source="Stripe: cs_test_old_111"),
@@ -153,9 +153,13 @@ def test_historical_purchase_orders_verify_stripe_on_download(mock_get_session, 
     mock_get_session.return_value = stripe_credit_session("cs_test_old_111", user_id="other-user")
     assert client.get(url).status_code == 409
     mock_get_session.return_value = stripe_credit_session("cs_test_old_111", amount_refunded=400)
+    listing = refunded_charge("ch_credit_111", 400, total=1000)["refunds"]
+    monkeypatch.setattr("payment_utils.get_stripe_charge_items_api", lambda *_: listing)
     paid = client.get(url).json()
     assert paid["total_price"] == 10.0
     assert paid["status"] == "partially_refunded"
+    listing["data"][0]["status"] = "pending"
+    assert client.get(url).json()["status"] == "refund_pending"
     assert db.query(Order).count() == 1
 
 
