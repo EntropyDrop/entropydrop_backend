@@ -33,9 +33,9 @@ from database import get_db
 from digital_review import ReviewDecision, resolve_checkout
 from rate_limit import limiter, get_authenticated_or_remote_address
 from instance_monitor import list_backend_instance_history, list_backend_instance_metrics
-from subscription_billing import PRO_PASS_CATALOG, utc
+from subscription_billing import PRO_CYCLE_CREDITS, PRO_PASS_CATALOG, utc
 
-PASS_MODELS = {plan["model_type"] for plan in PRO_PASS_CATALOG.values()}
+PASS_CREDITS = {plan["model_type"]: plan["bonus_credits_per_cycle"] for plan in PRO_PASS_CATALOG.values()}
 
 router = APIRouter(
     prefix="/api/monitor",
@@ -1437,8 +1437,10 @@ def _subscription_grant_audit(order, item, logs, ambiguous_times):
     if expected is None and not ambiguous:
         # Without a snapshot, a modern pass with no initial grant may be
         # an extension. Never infer an upgrade quote from the current tier.
-        if legacy or (originals and model in PASS_MODELS):
-            expected = 280 if model.startswith("pro-max") else 90
+        if legacy:
+            expected = PRO_CYCLE_CREDITS[model]
+        elif originals:
+            expected = PASS_CREDITS.get(model)
     granted = sum(log.amount for log in originals + supplements)
     if expected is None or ambiguous:
         status, message = "manual_review", "Historical grant cannot be determined. Manual review required."

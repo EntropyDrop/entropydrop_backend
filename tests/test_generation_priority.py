@@ -213,7 +213,7 @@ def test_paid_subscription_upgrades_queue_without_changing_rights_or_charges(cli
     assert log.is_pro is False and log.license == "cc-by-nc-4.0"
     assert log.license_granted_at == granted_at
     assert log.credits_charged == 3 and not log.credits_refunded
-    assert user.credits == 102
+    assert user.credits == 12 + 100
     assert db.query(models.CreditLog).count() == 1
     assert redis_conn.lrange("rq:queue:high_queue_text_to_image", 0, -1) == [job.id.encode()]
     history = client.get("/skin/api/history").json()

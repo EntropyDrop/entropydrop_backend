@@ -109,7 +109,7 @@ def test_stripe_webhook_dual_route_pro_pass_fulfillment_and_idempotency(monkeypa
     db.refresh(user)
     assert user.pro_level == "pro-plus"
     assert user.is_pro is True
-    assert user.credits == 90
+    assert user.credits == 100
     assert db.query(models.Order).filter_by(stripe_checkout_session_id="cs_wh_pro_1").count() == 1
     assert db.query(models.CreditLog).filter_by(action="subscription_grant").count() == 1
 
@@ -132,8 +132,8 @@ def test_stripe_webhook_rejects_unknown_pro_pass_owner(monkeypatch, client, db):
 @pytest.mark.parametrize(("product", "days", "dollars", "grant"), [
     ("credits", None, 5, 50), ("credits", None, 10, 100),
     ("credits", None, 20, 200), ("credits", None, 50, 500),
-    ("pro_plus", 31, 8, 90), ("pro_plus", 93, 21, 90), ("pro_plus", 372, 76, 90),
-    ("pro_max", 31, 20, 280), ("pro_max", 93, 54, 280), ("pro_max", 372, 192, 280),
+    ("pro_plus", 31, 8, 100), ("pro_plus", 93, 21, 100), ("pro_plus", 372, 76, 100),
+    ("pro_max", 31, 20, 300), ("pro_max", 93, 54, 300), ("pro_max", 372, 192, 300),
 ])
 def test_digital_catalog_checkout_to_receipt_while_paused(
     client, db, monkeypatch, product, days, dollars, grant,
@@ -168,6 +168,11 @@ def test_digital_catalog_checkout_to_receipt_while_paused(
     assert line["quantity"] == 1
     assert line["price_data"]["currency"] == "usd"
     assert line["price_data"]["unit_amount"] == dollars * 100
+    if not pack:
+        description = line["price_data"]["product_data"]["description"]
+        assert f"{grant} Credits" in description
+        if days > 31:
+            assert f"{grant * (days // 31):,} total" in description
     assert db.query(models.CreditLog).count() == 0
 
     backend_utils.redis_conn.set("config:payment_enabled", 0)

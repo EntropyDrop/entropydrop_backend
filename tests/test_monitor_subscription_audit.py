@@ -28,21 +28,21 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
     try:
         now = datetime.now(timezone.utc)
 
-        # 1. Normal Pro Plus user: paid order + 80 credit grant
+        # 1. Normal Pro Plus user: paid order + 100 credit grant
         user_plus = models.User(
             id="USERPLUS00000001",
             email="plus_ok@example.com",
             username="plus_user",
             pro_level="pro-plus",
-            credits=80,
+            credits=100,
         )
-        # 2. Normal Pro Max user: paid order + 200 credit grant
+        # 2. Normal Pro Max user: paid order + 300 credit grant
         user_max = models.User(
             id="USERMAX000000001",
             email="max_ok@example.com",
             username="max_user",
             pro_level="pro-max",
-            credits=200,
+            credits=300,
         )
         # 3. Anomaly user: paid order BUT NO credit grant
         user_missing = models.User(
@@ -52,13 +52,13 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
             pro_level="pro-plus",
             credits=0,
         )
-        # 4. Mismatch user: paid for Pro Max (200 credits expected), but only received 80 credits
+        # 4. Mismatch user: paid for Pro Max (300 credits expected), but only received 100 credits
         user_mismatch = models.User(
             id="USERMISMATCH0001",
             email="mismatch@example.com",
             username="mismatch_user",
             pro_level="pro-max",
-            credits=80,
+            credits=100,
         )
         db.add_all([user_plus, user_max, user_missing, user_mismatch])
         db.commit()
@@ -113,7 +113,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
         # Credit logs
         log_plus = models.CreditLog(
             user_id=user_plus.id,
-            amount=90,
+            amount=100,
             action="subscription_grant",
             source="Subscription Webhook Grant: SUB-PLUS-OK",
             idempotency_key=f"subscription:SUB-PLUS-OK:{(now - timedelta(days=2)).isoformat()}",
@@ -121,7 +121,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
         )
         log_max = models.CreditLog(
             user_id=user_max.id,
-            amount=280,
+            amount=300,
             action="subscription_grant",
             source="Subscription Webhook Grant: SUB-MAX-OK",
             idempotency_key=f"subscription:SUB-MAX-OK:{(now - timedelta(days=1)).isoformat()}",
@@ -129,7 +129,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
         )
         log_mismatch = models.CreditLog(
             user_id=user_mismatch.id,
-            amount=90,  # Should have been 280
+            amount=100,  # Should have been 300
             action="subscription_grant",
             source="Subscription Webhook Grant: SUB-MISMATCH",
             idempotency_key=f"subscription:SUB-MISMATCH:{(now - timedelta(hours=2)).isoformat()}",
@@ -148,7 +148,7 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
         assert summary["total_orders"] == 4
         assert summary["success_count"] == 2
         assert summary["anomaly_count"] == 2
-        assert summary["total_credits_granted"] == 460  # 90 + 280 + 90
+        assert summary["total_credits_granted"] == 500  # 100 + 300 + 100
         assert summary["total_revenue"] == 140.0
 
         # Check items
@@ -157,20 +157,20 @@ def test_subscription_credit_audit_success_and_anomalies(client, db, admin_user)
 
         item_by_id = {item["order_id"]: item for item in items}
         assert item_by_id["ORDPLUS000000001"]["grant_status"] == "success"
-        assert item_by_id["ORDPLUS000000001"]["expected_credits"] == 90
-        assert item_by_id["ORDPLUS000000001"]["granted_credits"] == 90
+        assert item_by_id["ORDPLUS000000001"]["expected_credits"] == 100
+        assert item_by_id["ORDPLUS000000001"]["granted_credits"] == 100
 
         assert item_by_id["ORDMAX0000000001"]["grant_status"] == "success"
-        assert item_by_id["ORDMAX0000000001"]["expected_credits"] == 280
-        assert item_by_id["ORDMAX0000000001"]["granted_credits"] == 280
+        assert item_by_id["ORDMAX0000000001"]["expected_credits"] == 300
+        assert item_by_id["ORDMAX0000000001"]["granted_credits"] == 300
 
         assert item_by_id["ORDMISS000000001"]["grant_status"] == "missing"
-        assert item_by_id["ORDMISS000000001"]["expected_credits"] == 90
+        assert item_by_id["ORDMISS000000001"]["expected_credits"] == 100
         assert item_by_id["ORDMISS000000001"]["granted_credits"] == 0
 
         assert item_by_id["ORDMISMATCH00001"]["grant_status"] == "mismatch"
-        assert item_by_id["ORDMISMATCH00001"]["expected_credits"] == 280
-        assert item_by_id["ORDMISMATCH00001"]["granted_credits"] == 90
+        assert item_by_id["ORDMISMATCH00001"]["expected_credits"] == 300
+        assert item_by_id["ORDMISMATCH00001"]["granted_credits"] == 100
 
         # 2. Dual route verification: /skin/api/monitor/subscription-credit-audits
         legacy_resp = client.get("/skin/api/monitor/subscription-credit-audits")
@@ -246,16 +246,16 @@ def test_compensate_subscription_credits(client, db, admin_user):
         assert comp_resp.status_code == 200
         comp_data = comp_resp.json()
         assert comp_data["status"] == "success"
-        assert comp_data["compensated_credits"] == 90
-        assert comp_data["new_user_credits"] == 100  # 10 + 90
+        assert comp_data["compensated_credits"] == 100
+        assert comp_data["new_user_credits"] == 110  # 10 + 100
 
         db.refresh(user)
-        assert user.credits == 100
+        assert user.credits == 110
 
         # Verified credit log was recorded
         comp_log = db.query(models.CreditLog).filter(models.CreditLog.id == comp_data["credit_log_id"]).first()
         assert comp_log is not None
-        assert comp_log.amount == 90
+        assert comp_log.amount == 100
         assert comp_log.action == "subscription_grant"
         assert f"Order {order.id}" in comp_log.source
 
@@ -266,7 +266,7 @@ def test_compensate_subscription_credits(client, db, admin_user):
         # After compensation, audit reports success
         audit_after = client.get(f"/api/monitor/subscription-credit-audits?search={order.id}").json()
         assert audit_after["items"][0]["grant_status"] == "success"
-        assert audit_after["items"][0]["granted_credits"] == 90
+        assert audit_after["items"][0]["granted_credits"] == 100
 
     finally:
         if get_current_admin in app.dependency_overrides:
@@ -283,7 +283,7 @@ def test_no_guess_for_historical_pass_or_upgrade(client, db, admin_user, monkeyp
     db.add(models.OrderItem(order_id=order.id, model_type=model, price=20))
     for key in (f"subscription:cs_pass_extra:{paid_at.isoformat()}", f"pro_cycle:{admin_user.id}:{paid_at.isoformat()}",
                 "compensation:historical2:1234"):
-        db.add(models.CreditLog(user_id=admin_user.id, action="subscription_grant", amount=90, idempotency_key=key))
+        db.add(models.CreditLog(user_id=admin_user.id, action="subscription_grant", amount=100, idempotency_key=key))
     db.commit()
     path = "/api/monitor/subscription-credit-audits"
     row, = client.get(path + "?status_filter=anomaly").json()["items"]
@@ -301,7 +301,7 @@ def test_identical_legacy_payment_times_remain_ambiguous_under_search(client, db
                              paid_at=now, price=20, total_price=20, stripe_checkout_session_id=f"in_legacy_{i}")
         db.add(order)
         db.add(models.OrderItem(order_id=order.id, model_type="pro-max", price=20))
-    db.add(models.CreditLog(user_id=admin_user.id, action="subscription_grant", amount=90,
+    db.add(models.CreditLog(user_id=admin_user.id, action="subscription_grant", amount=100,
                             idempotency_key=f"subscription:SUB-OLD:{now.isoformat()}"))
     db.commit()
     path = "/api/monitor/subscription-credit-audits"

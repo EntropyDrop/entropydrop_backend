@@ -1,4 +1,4 @@
-"""AI Generation Pack (AI Credits) checkout endpoints via Stripe Checkout."""
+"""Credit Pack checkout endpoints via Stripe Checkout."""
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 import uuid
@@ -23,7 +23,7 @@ from rate_limit import get_authenticated_or_remote_address, limiter
 
 router = APIRouter(prefix="/api/credits", tags=["credits"])
 
-CREDIT_RATE = 10   # 10 AI Credits per $1 USD pack tier
+CREDIT_RATE = 10   # 10 Credits per $1 USD pack tier
 CREDIT_PACKAGES = (
     {"dollars": 5, "credits": 50},
     {"dollars": 10, "credits": 100},
@@ -44,28 +44,28 @@ class CreditCaptureRequest(BaseModel):
 
 def _parse_whole_usd_amount(raw_amount: float) -> int:
     if isinstance(raw_amount, bool):
-        raise HTTPException(status_code=400, detail="Invalid AI Generation Pack amount")
+        raise HTTPException(status_code=400, detail="Invalid Credit Pack amount")
     try:
         dec = Decimal(str(raw_amount))
     except (InvalidOperation, TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Invalid AI Generation Pack amount")
+        raise HTTPException(status_code=400, detail="Invalid Credit Pack amount")
     if not dec.is_finite() or dec != dec.to_integral_value():
         raise HTTPException(
             status_code=400,
-            detail="Invalid AI Generation Pack. Choose one of the available packs ($5, $10, $20, or $50 USD).",
+            detail="Invalid Credit Pack. Choose one of the available packs ($5, $10, $20, or $50 USD).",
         )
     dollars = int(dec)
     if dollars not in ALLOWED_PACK_DOLLARS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid AI Generation Pack. Choose one of the available packs ($5, $10, $20, or $50 USD).",
+            detail="Invalid Credit Pack. Choose one of the available packs ($5, $10, $20, or $50 USD).",
         )
     return dollars
 
 
 @router.get("/packages")
 def get_credit_packages():
-    """Return fixed AI Generation Packs in USD for the frontend."""
+    """Return fixed Credit Packs in USD for the frontend."""
     return [dict(pkg) for pkg in CREDIT_PACKAGES]
 
 
@@ -114,8 +114,8 @@ def purchase_credits(
                         "currency": "usd",
                         "unit_amount": amount_cents,
                         "product_data": {
-                            "name": f"EntropyDrop AI Generation Pack ({credits} AI Credits)",
-                            "description": f"One-time AI skin generation usage pack ({credits} AI Credits for in-platform AI generation)",
+                            "name": f"EntropyDrop Credit Pack ({credits} Credits)",
+                            "description": f"One-time purchase of {credits} Credits for eligible EntropyDrop digital features, including AI generation.",
                         },
                     },
                 }
@@ -127,7 +127,7 @@ def purchase_credits(
                 "amount_cents": str(amount_cents),
             },
             payment_intent_data={
-                "statement_descriptor_suffix": "AI PACK",
+                "statement_descriptor_suffix": "CREDITS",
                 "metadata": {
                     "kind": "credits",
                     "user_id": current_user.id,

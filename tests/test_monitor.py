@@ -631,39 +631,22 @@ def test_daily_login_credits_tier_rewards(client, db):
     db.add(expired_promax_user)
     db.commit()
 
-    # Daily login credit rewards are disabled; rolling 30-day (+10) login reward remains active.
+    # Only Free accounts receive the rolling 31-day login reward.
     assert get_daily_login_credits(free_user) == 0
     assert get_daily_login_credits(pro_plus_user) == 0
     assert get_daily_login_credits(pro_max_user) == 0
     assert get_daily_login_credits(expired_promax_user) == 0
 
-    # Test award_daily_login_credits execution
-    award_daily_login_credits(db, free_user)
-    award_daily_login_credits(db, pro_max_user)
-
-    # Re-fetch users
-    db.refresh(free_user)
-    db.refresh(pro_max_user)
-
-    assert free_user.credits == 10
-    assert pro_max_user.credits == 10
-    assert free_user.last_login_date == now.date()
-    assert pro_max_user.last_login_date == now.date()
-
-    assert db.query(models.CreditLog).filter(
-        models.CreditLog.user_id == free_user.id,
-        models.CreditLog.action == "daily_login",
-    ).first() is None
-    assert db.query(models.CreditLog).filter(
-        models.CreditLog.user_id == pro_max_user.id,
-        models.CreditLog.action == "daily_login",
-    ).first() is None
-    assert db.query(models.CreditLog).filter(
-        models.CreditLog.user_id == free_user.id,
-        models.CreditLog.action == "monthly_login",
-    ).first().amount == 10
-
-
+    for user, reward in [(free_user, 10), (pro_plus_user, 0), (pro_max_user, 0), (expired_promax_user, 10)]:
+        award_daily_login_credits(db, user)
+        award_daily_login_credits(db, user)
+        db.refresh(user)
+        assert user.credits == reward
+        assert user.last_login_date == now.date()
+        logs = db.query(models.CreditLog).filter_by(user_id=user.id).all()
+        assert [(log.action, log.amount) for log in logs] == ([("monthly_login", 10)] if reward else [])
+        notices = db.query(models.ForumNotification).filter_by(user_id=user.id, type="monthly_login")
+        assert notices.count() == (1 if reward else 0)
 
 
 @patch("routers.generate.BackgroundTasks.add_task")

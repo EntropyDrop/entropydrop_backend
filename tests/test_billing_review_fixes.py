@@ -417,8 +417,8 @@ def test_be_bill_4_late_processed_earned_pro_cycles_are_not_wiped_after_expiry(d
     granted = subscription_billing.award_due_pro_cycle_credits(db, user, now=now)
     db.commit()
     db.refresh(user)
-    assert granted == 560  # 2 * 280 earned cycles awarded
-    assert user.credits == 660
+    assert granted == 600  # 2 * 300 earned cycles awarded
+    assert user.credits == 700
     assert user.pro_credit_grants_remaining == 0
     assert user.pro_credit_next_grant_at is None
 

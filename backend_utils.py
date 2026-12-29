@@ -67,7 +67,7 @@ def is_figure_ordering_enabled() -> bool:
 
 
 def get_daily_login_credits(user: models.User) -> int:
-    """Daily login credit reward is disabled; users receive rolling 31-day login credits only."""
+    """Daily rewards are disabled. Only Free accounts earn the 31-day sign-in reward."""
     return 0
 
 
@@ -136,9 +136,7 @@ def is_model_under_maintenance(model_name: str) -> bool:
     return False
 
 
-
-
-
+FREE_LOGIN_CREDITS = 10
 MONTHLY_LOGIN_INTERVAL_DAYS = 31
 
 
@@ -148,30 +146,34 @@ def _to_utc(dt: datetime.datetime | None) -> datetime.datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def get_next_monthly_login_info(db: Session, user: models.User) -> tuple[datetime.datetime, int]:
-    """Return (next_claim_at_utc, days_remaining) for the rolling 31-day +10 credit login reward."""
+def get_next_monthly_login_info(db: Session, user: models.User) -> tuple[datetime.datetime | None, int]:
+    """Free accounts earn a rolling sign-in reward. Active Pro accounts have no claim date."""
     import math
 
+    if user.is_pro:
+        return None, 0
+
     now_utc = datetime.datetime.now(timezone.utc)
-    last_monthly = (
-        db.query(models.CreditLog)
+    last_claim_at = (
+        db.query(models.CreditLog.created_at)
         .filter(
             models.CreditLog.user_id == user.id,
             models.CreditLog.action == "monthly_login",
         )
         .order_by(models.CreditLog.created_at.desc())
-        .first()
+        .limit(1)
+        .scalar()
     )
-    if not last_monthly or not last_monthly.created_at:
+    if not last_claim_at:
         return now_utc, 0
-    next_at = _to_utc(last_monthly.created_at) + timedelta(days=MONTHLY_LOGIN_INTERVAL_DAYS)
+    next_at = _to_utc(last_claim_at) + timedelta(days=MONTHLY_LOGIN_INTERVAL_DAYS)
     if next_at <= now_utc:
         return now_utc, 0
     days_remaining = max(1, math.ceil((next_at - now_utc).total_seconds() / 86400.0))
     return next_at, days_remaining
 
 
-def award_daily_login_credits(db: Session, user: models.User):
+def award_daily_login_credits(db: Session, user: models.User, *, recheck_monthly: bool = True):
     import time
     from subscription_billing import award_due_pro_cycle_credits
 
@@ -187,11 +189,19 @@ def award_daily_login_credits(db: Session, user: models.User):
         and _to_utc(user.pro_credit_next_grant_at) <= now_utc
     )
 
-    # 1. Fast path check: if today's daily login is already granted and no Pro cycle grant is due, skip
+    # A 31-day deadline can pass between two visits on the same UTC date.
+    # Only sign-in and profile requests need to recheck it on ordinary days.
     if user.last_login_date == today_utc and not pro_grant_due:
-        return
+        if user.is_pro:
+            return
+        expiry = _to_utc(user.pro_expires_at)
+        expired_today = expiry and expiry.date() == today_utc and expiry <= now_utc
+        if not recheck_monthly and not expired_today:
+            return
+        if get_next_monthly_login_info(db, user)[1] > 0:
+            return
 
-    # 2. Acquire lock with retry (blocking lock)
+    # Acquire the lock with retry.
     lock_key = f"lock:award_credits:{user.id}"
     acquired = False
     try:
@@ -217,52 +227,34 @@ def award_daily_login_credits(db: Session, user: models.User):
             return
         changed = False
 
-        # 0. Due Pro cycle credit grant (personal 31-day rolling anchor)
+        # Settle due Pro cycles even when the user has already visited today.
         previous_remaining = user.pro_credit_grants_remaining
         award_due_pro_cycle_credits(db, user, now=now_utc)
         if user.pro_credit_grants_remaining != previous_remaining:
             changed = True
 
+        # Recheck eligibility under the user row lock, including concurrent purchases.
+        claim_at, days_remaining = get_next_monthly_login_info(db, user)
+        if claim_at is not None and days_remaining == 0:
+            user.credits = (user.credits or 0) + FREE_LOGIN_CREDITS
+            db.add(models.CreditLog(
+                user_id=user.id,
+                amount=FREE_LOGIN_CREDITS,
+                action="monthly_login",
+                source="31-Day Login Reward",
+            ))
+            db.add(models.ForumNotification(
+                user_id=user.id,
+                sender_id=None,
+                type="monthly_login",
+                post_id=None,
+                comment_id=str(FREE_LOGIN_CREDITS),
+                is_read=False,
+            ))
+            changed = True
+
+        # Track visits independently of credit eligibility.
         if user.last_login_date != today_utc:
-            # 1. Rolling 31-day login reward (+10 credits, aligned with 31-day Pro cycles)
-            last_monthly = (
-                db.query(models.CreditLog)
-                .filter(
-                    models.CreditLog.user_id == user.id,
-                    models.CreditLog.action == "monthly_login",
-                )
-                .order_by(models.CreditLog.created_at.desc())
-                .first()
-            )
-            eligible_monthly = (
-                last_monthly is None
-                or not last_monthly.created_at
-                or now_utc >= _to_utc(last_monthly.created_at) + timedelta(days=MONTHLY_LOGIN_INTERVAL_DAYS)
-            )
-
-            if eligible_monthly:
-                monthly_awarded = 10
-                user.credits = (user.credits or 0) + monthly_awarded
-
-                monthly_log = models.CreditLog(
-                    user_id=user.id,
-                    amount=monthly_awarded,
-                    action="monthly_login",
-                    source="31-Day Login Reward",
-                )
-                db.add(monthly_log)
-
-                monthly_notif = models.ForumNotification(
-                    user_id=user.id,
-                    sender_id=None,
-                    type="monthly_login",
-                    post_id=None,
-                    comment_id=str(monthly_awarded),
-                    is_read=False,
-                )
-                db.add(monthly_notif)
-
-            # 2. Record daily visit date (no daily credit reward granted)
             user.last_login_date = today_utc
             changed = True
 
@@ -289,6 +281,8 @@ def award_subscription_credits(
     idempotency_key: str | None = None,
 ):
     """Grant Pro pass / cycle / upgrade bonus credits idempotently."""
+    from subscription_billing import credits_per_cycle_for_level
+
     paid_at = _to_utc(paid_at) or datetime.datetime.now(timezone.utc)
     key = idempotency_key or f"subscription:{subscription_id}:{paid_at.isoformat()}"
     lock_balance(db, user)
@@ -298,7 +292,7 @@ def award_subscription_credits(
     granted_credits = (
         int(custom_credits)
         if custom_credits is not None
-        else (280 if pro_level == "pro-max" else 90)
+        else credits_per_cycle_for_level(pro_level)
     )
     if granted_credits <= 0:
         return False

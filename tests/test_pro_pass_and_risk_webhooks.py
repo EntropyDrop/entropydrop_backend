@@ -144,9 +144,9 @@ def test_delayed_reversal_keeps_extension_dates_and_credit_grants(db, pro_user, 
         assert all(grant["order_id"] == extension.id for grant in surviving)
     first_due = datetime.fromisoformat(surviving[0]["at"])
     assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due - timedelta(seconds=1)) == 0
-    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due) == 90
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due) == 100
     assert subscription_billing.award_due_pro_cycle_credits(db, user, now=first_due) == 0
-    assert user.credits == balance + 90
+    assert user.credits == balance + 100
     assert user.pro_credit_schedule == surviving[1:]
 
 
@@ -161,9 +161,9 @@ def test_refunded_extension_leaves_a_gap_and_does_not_advance_later_credits(db, 
     assert [g["order_id"] for g in user.pro_credit_schedule] == [base.id, base.id, last.id]
     assert user.pro_credit_schedule[-1]["at"] == before[-1]["at"]
     due = datetime.fromisoformat(before[-2]["at"])
-    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 180
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 200
     assert user.pro_credit_schedule == [before[-1]]
-    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due + timedelta(days=31)) == 90
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due + timedelta(days=31)) == 100
 
 
 def test_refunded_upgrade_restores_plus_amount_without_removing_new_max_pass(db, pro_user, monkeypatch):
@@ -181,7 +181,7 @@ def test_refunded_upgrade_restores_plus_amount_without_removing_new_max_pass(db,
     webhooks._handle_charge_refunded(db, {"id": "ch_upg_1", "refunded": True})
     assert user.pro_credit_grants_remaining == 14 and user.pro_expires_at == expiry
     due = datetime.fromisoformat(user.pro_credit_schedule[-1]["at"])
-    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 90 + 90 + 12 * 280
+    assert subscription_billing.award_due_pro_cycle_credits(db, user, now=due) == 100 + 100 + 12 * 300
     assert user.pro_credit_schedule is None
 
 
@@ -226,6 +226,10 @@ def test_pro_pass_catalog_and_cancel_endpoint_removed(client):
         ("pro_max", 93): 5400,
         ("pro_max", 372): 19200,
     }
+    for plan in res.json():
+        credits = {"pro_plus": 100, "pro_max": 300}[plan["tier"]]
+        assert plan["bonus_credits_per_cycle"] == credits
+        assert plan["total_bonus_credits"] == credits * (plan["duration_days"] // 31)
     # Auto-renewal cancel endpoint is completely removed
     assert client.post("/api/users/me/cancel_subscription").status_code == 404
 
@@ -273,12 +277,12 @@ def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db
     )
     monkeypatch.setattr(order_router, "get_stripe_checkout_session_api", lambda sid, **kw: {"cs_plus_90d": s_90d}[sid])
 
-    # 1. Activate 3-month (93-day) Pro-Plus -> Cycle 1 (+90) immediate, 2 cycles scheduled at +31d anchor
+    # 1. Activate 3-month (93-day) Pro-Plus -> Cycle 1 (+100) immediate, 2 cycles scheduled at +31d anchor
     r1 = client.post("/api/orders/subscription/activate", json={"session_id": "cs_plus_90d"})
     assert r1.status_code == 200
     db.refresh(user)
     assert user.pro_level == "pro-plus"
-    assert user.credits == 100  # 10 + 90
+    assert user.credits == 10 + 100  # Existing balance plus first Pro grant
     assert user.pro_credit_grants_remaining == 2
     assert user.pro_credit_next_grant_at is not None
     orig_exp = subscription_billing.utc(user.pro_expires_at)
@@ -290,14 +294,16 @@ def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db
     )
     assert r_direct.status_code == 409
 
-    # 3. Get prorated upgrade quote for ~93 remaining days -> exact $33.00 (54 - 21) & +190 immediate delta
+    # 3. Get prorated upgrade quote for ~93 remaining days -> exact $33.00 (54 - 21) & +200 immediate delta
     quote_res = client.get("/api/orders/pro/upgrade-quote")
     assert quote_res.status_code == 200
     quote = quote_res.json()
     assert quote["eligible"] is True
     assert 3200 <= quote["amount_cents"] <= 3400
-    assert 185 <= quote["immediate_bonus_credits"] <= 190
+    assert quote["immediate_bonus_credits"] == 200
     assert quote["future_cycles"] == 2
+    halfway = subscription_billing.utc(user.pro_credit_next_grant_at) - timedelta(days=15, hours=12)
+    assert subscription_billing.compute_pro_upgrade_quote(user, now=halfway)["immediate_bonus_credits"] == 100
 
     # 4. Fulfill prorated upgrade -> expiration unchanged, immediately Pro-Max, +delta credits granted
     upg_session = _paid_upgrade_session(
@@ -313,7 +319,7 @@ def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db
     db.refresh(user)
     assert user.pro_level == "pro-max"
     assert subscription_billing.utc(user.pro_expires_at) == orig_exp
-    assert user.credits == 100 + quote["immediate_bonus_credits"]
+    assert user.credits == 10 + 100 + quote["immediate_bonus_credits"]
     assert user.pro_credit_grants_remaining == 2
 
     # 5. Downgrading back to Pro-Plus is blocked (409)
@@ -323,7 +329,7 @@ def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db
     )
     assert r_down.status_code == 409
 
-    # 6. Simulate personal 31-day cycle anchor arriving -> Cycle 2 grants +280 (Pro-Max rate!), 1 cycle left
+    # 6. Simulate personal 31-day cycle anchor arriving -> Cycle 2 grants +300 (Pro-Max rate!), 1 cycle left
     credits_before_cycle2 = user.credits
     granted_c2 = subscription_billing.award_due_pro_cycle_credits(
         db,
@@ -332,11 +338,11 @@ def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db
     )
     db.commit()
     db.refresh(user)
-    assert granted_c2 == 280
-    assert user.credits == credits_before_cycle2 + 280
+    assert granted_c2 == 300
+    assert user.credits == credits_before_cycle2 + 300
     assert user.pro_credit_grants_remaining == 1
 
-    # 7. Simulate Cycle 3 anchor arriving -> grants +280, schedule cleared
+    # 7. Simulate Cycle 3 anchor arriving -> grants +300, schedule cleared
     granted_c3 = subscription_billing.award_due_pro_cycle_credits(
         db,
         user,
@@ -344,8 +350,8 @@ def test_90d_staggered_rolling_grants_and_prorated_upgrade_to_pro_max(client, db
     )
     db.commit()
     db.refresh(user)
-    assert granted_c3 == 280
-    assert user.credits == credits_before_cycle2 + 560
+    assert granted_c3 == 300
+    assert user.credits == credits_before_cycle2 + 600
     assert user.pro_credit_grants_remaining == 0
     assert user.pro_credit_next_grant_at is None
 
@@ -367,9 +373,77 @@ def test_short_remaining_pro_plus_falls_back_to_new_pro_max_pass(client, db, pro
     assert res.status_code == 200
     db.refresh(user)
     assert user.pro_level == "pro-max"
-    assert user.credits == 290  # 10 + 280
+    assert user.credits == 10 + 300  # Existing balance plus first Pro grant
     remaining = subscription_billing.utc(user.pro_expires_at) - datetime.now(timezone.utc)
     assert timedelta(days=33, hours=20) <= remaining <= timedelta(days=34, hours=1)
+
+
+@pytest.mark.parametrize("level,credits", [("pro-plus", 100), ("pro-max", 300)])
+def test_active_pro_login_processes_due_grant_without_free_reward(client, db, pro_user, level, credits):
+    user, _ = pro_user
+    now = datetime.now(timezone.utc)
+    user.pro_level = level
+    user.pro_expires_at = now + timedelta(days=30)
+    user.pro_credit_next_grant_at = now - timedelta(days=1)
+    user.pro_credit_grants_remaining = 1
+    prior_reward = models.CreditLog(
+        user_id=user.id, action="monthly_login", amount=10, created_at=now - timedelta(days=32),
+    )
+    db.add(prior_reward)
+    db.commit()
+
+    backend_utils.award_daily_login_credits(db, user)
+    backend_utils.award_daily_login_credits(db, user)
+    me = client.get("/api/users/me").json()
+    assert me["credits"] == 10 + credits
+    assert me["pro_credit_grants_remaining"] == 0
+    assert me["next_monthly_login_at"] is None
+    assert me["next_monthly_login_days"] == 0
+    logs = db.query(models.CreditLog).filter_by(user_id=user.id)
+    assert logs.filter_by(action="subscription_grant").one().amount == credits
+    assert logs.filter_by(action="monthly_login").one() == prior_reward
+
+    # A Pro visit earlier today must not block the Free reward after expiration.
+    assert user.last_login_date == now.date()
+    user.pro_expires_at = now
+    db.commit()
+    backend_utils.award_daily_login_credits(db, user)
+    backend_utils.award_daily_login_credits(db, user)
+    me = client.get("/api/users/me").json()
+    assert me["credits"] == 10 + credits + 10
+    assert me["next_monthly_login_days"] == 31
+    assert logs.filter_by(action="monthly_login").count() == 2
+
+
+def test_free_login_on_same_day_after_rolling_deadline(db, pro_user, monkeypatch):
+    """An early visit cannot block the reward when 31 full days elapse later that day."""
+    user, _ = pro_user
+    noon = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+
+    class Clock(datetime):
+        when = noon - timedelta(minutes=1)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.when.astimezone(tz) if tz else cls.when.replace(tzinfo=None)
+
+    monkeypatch.setattr(backend_utils, "datetime", Mock(datetime=Clock))
+    db.add(models.CreditLog(
+        user_id=user.id, action="monthly_login", amount=10, created_at=noon - timedelta(days=31),
+    ))
+    db.commit()
+    assert backend_utils.get_next_monthly_login_info(db, user)[1] == 1
+    backend_utils.award_daily_login_credits(db, user)
+    assert user.last_login_date == noon.date() and user.credits == 10
+
+    Clock.when = noon
+    backend_utils.award_daily_login_credits(db, user, recheck_monthly=False)
+    assert user.credits == 10
+    backend_utils.award_daily_login_credits(db, user)
+    backend_utils.award_daily_login_credits(db, user)
+    assert user.credits == 20
+    assert db.query(models.CreditLog).filter_by(user_id=user.id, action="monthly_login").count() == 2
+    assert db.query(models.ForumNotification).filter_by(user_id=user.id, type="monthly_login").count() == 1
 
 
 def test_rolling_31_day_monthly_login_countdown_in_profile(client, db, pro_user):
@@ -628,7 +702,8 @@ def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, d
     db.commit()
     r_pro_disabled = client.post("/api/orders", json=base_payload)
     assert r_pro_disabled.status_code == 400
-    assert "digital AI generation" in r_pro_disabled.json()["detail"]
+    assert "eligible EntropyDrop digital features" in r_pro_disabled.json()["detail"]
+    assert "cannot be redeemed for physical products" in r_pro_disabled.json()["detail"]
     db.refresh(user)
     assert user.credits == 650
 

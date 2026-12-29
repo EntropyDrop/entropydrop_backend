@@ -81,7 +81,7 @@ def test_subscription_repeated_activation_and_webhook_share_cycle(client, db, ac
     for _ in range(2):
         assert client.post("/skin/api/webhooks/stripe", json=event).status_code == 200
     db.refresh(account)
-    assert account.credits == 90
+    assert account.credits == 100
     assert db.query(models.CreditLog).filter_by(action="subscription_grant").count() == 1
 
 
@@ -100,7 +100,7 @@ def test_activation_requires_payment_before_granting_credits(client, db, account
     for _ in range(3):
         assert client.post("/skin/api/orders/subscription/activate", json={"session_id": "cs_rev_unpaid"}).status_code == 200
     db.refresh(account)
-    assert account.credits == 90
+    assert account.credits == 100
     assert account.pro_level == "pro-plus"
 
 
@@ -108,10 +108,10 @@ def test_credit_log_idempotency_key_is_unique(db, account):
     paid_at = datetime.now(timezone.utc) - timedelta(days=10)
     backend_utils.award_subscription_credits(db, account, "pro-plus", "cs_dup", False, paid_at=paid_at)
     db.commit()
-    assert account.credits == 90
+    assert account.credits == 100
     first_log = db.query(models.CreditLog).filter_by(user_id=account.id, action="subscription_grant").one()
     assert first_log.idempotency_key
-    db.add(models.CreditLog(user_id=account.id, amount=90, action="subscription_grant", idempotency_key=first_log.idempotency_key))
+    db.add(models.CreditLog(user_id=account.id, amount=100, action="subscription_grant", idempotency_key=first_log.idempotency_key))
     with pytest.raises(IntegrityError):
         db.commit()
     db.rollback()

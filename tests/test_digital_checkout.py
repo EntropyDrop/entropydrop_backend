@@ -63,7 +63,7 @@ def sweep(db, minutes=2):
     return db.query(models.DigitalCheckout).one()
 
 
-@pytest.mark.parametrize("kind,grant", [("credits", 50), ("initial", 90), ("extension", 0), ("upgrade", 190)])
+@pytest.mark.parametrize("kind,grant", [("credits", 50), ("initial", 100), ("extension", 0), ("upgrade", 200)])
 def test_missing_webhook_and_no_return_recover_once_while_sales_paused(
     client, db, buyer, monkeypatch, kind, grant,
 ):
@@ -225,20 +225,39 @@ def test_late_plus_purchase_does_not_extend_a_new_max_pass(client, db, buyer, mo
     assert buyer.credits == 0 and not db.query(models.Order).count()
 
 
+@pytest.mark.parametrize("level,grant", [("pro-plus", 100), ("pro-max", 300)])
+def test_background_worker_grants_pro_credits_without_login(db, buyer, level, grant):
+    due = datetime.now(timezone.utc) - timedelta(days=1)
+    buyer.pro_level = level
+    buyer.pro_expires_at = due + timedelta(days=31)
+    buyer.pro_credit_next_grant_at = due
+    buyer.pro_credit_grants_remaining = 1
+    db.commit()
+
+    assert subscription_billing.process_due_pro_credit_grants() == 1
+    assert subscription_billing.process_due_pro_credit_grants() == 0
+    db.expire_all()
+    assert buyer.last_login_date is None
+    assert buyer.credits == grant
+    log = db.query(models.CreditLog).one()
+    assert (log.action, log.amount) == ("subscription_grant", grant)
+    assert buyer.pro_credit_grants_remaining == 0 and buyer.pro_credit_next_grant_at is None
+
+
 def test_due_cycle_already_recorded_advances_schedule_on_worker_retry(db, buyer, monkeypatch):
     first = datetime.now(timezone.utc) - timedelta(days=1)
     buyer.pro_level = "pro-plus"
     buyer.pro_expires_at = first + timedelta(days=62)
     buyer.pro_credit_next_grant_at = first
     buyer.pro_credit_grants_remaining = 2
-    buyer.credits = 90
-    db.add(models.CreditLog(user_id=buyer.id, amount=90, action="subscription_grant",
+    buyer.credits = 100
+    db.add(models.CreditLog(user_id=buyer.id, amount=100, action="subscription_grant",
                             idempotency_key=f"pro_cycle:{buyer.id}:{first.isoformat()}"))
     db.commit()
     assert subscription_billing.process_due_pro_credit_grants() == 1
     assert subscription_billing.process_due_pro_credit_grants() == 0
     db.expire_all()
-    assert buyer.credits == 90 and db.query(models.CreditLog).count() == 1
+    assert buyer.credits == 100 and db.query(models.CreditLog).count() == 1
     assert buyer.pro_credit_grants_remaining == 1
     assert subscription_billing.utc(buyer.pro_credit_next_grant_at) == first + timedelta(days=31)
 

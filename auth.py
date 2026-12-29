@@ -227,7 +227,9 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Could not validate credentials")
     
     import backend_utils
-    backend_utils.award_daily_login_credits(db, user)
+    backend_utils.award_daily_login_credits(
+        db, user, recheck_monthly=request.url.path.rstrip("/").endswith("/api/users/me"),
+    )
     request.state.rate_limit_principal = f"user:{user.id}"
     return user
 
@@ -254,7 +256,7 @@ def get_current_user_optional(
             return None
         if user:
             import backend_utils
-            backend_utils.award_daily_login_credits(db, user)
+            backend_utils.award_daily_login_credits(db, user, recheck_monthly=False)
             request.state.rate_limit_principal = f"user:{user.id}"
         return user
     except Exception:

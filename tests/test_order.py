@@ -553,7 +553,7 @@ def test_activate_subscription_success_and_deduplication(mock_get_session, clien
     assert response1.status_code == 200
     user = db.query(User).filter(User.id == "1").first()
     assert user.pro_level == "pro-plus"
-    assert user.credits == 90
+    assert user.credits == 100
 
     import backend_utils
 
@@ -561,12 +561,12 @@ def test_activate_subscription_success_and_deduplication(mock_get_session, clien
     backend_utils.award_subscription_credits(db, user, "pro-plus", "cs_pass_3", is_webhook=True, paid_at=paid_dt)
     db.commit()
     db.refresh(user)
-    assert user.credits == 90
+    assert user.credits == 100
 
     backend_utils.award_subscription_credits(db, user, "pro-plus", "cs_pass_diff", is_webhook=True, paid_at=paid_dt)
     db.commit()
     db.refresh(user)
-    assert user.credits == 180
+    assert user.credits == 200
 
 
 def seed_cute_figure_kit(db, monkeypatch):

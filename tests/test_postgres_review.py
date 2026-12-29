@@ -188,7 +188,7 @@ def test_concurrent_old_pass_reversal_and_renewal_keep_only_new_grants(postgres,
     with Session(engine) as db:
         user = db.get(models.User, "race-user")
         new_order = db.query(models.Order).filter_by(stripe_checkout_session_id="cs_new").one()
-        assert user.pro_credit_grants_remaining == 3 and user.credits == 90
+        assert user.pro_credit_grants_remaining == 3 and user.credits == 100
         assert user.pro_expires_at == expiry + timedelta(days=93)
         assert [g["order_id"] for g in user.pro_credit_schedule] == [new_order.id] * 3
         assert db.query(models.Order).filter_by(status="refunded").count() == 1
@@ -245,7 +245,7 @@ def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypa
         assert db.query(models.Order).filter_by(status="paid").count() == (1 if same_order else 2)
 
 
-@pytest.mark.parametrize(("level", "amount"), [("pro-plus", 90), ("pro-max", 280)])
+@pytest.mark.parametrize(("level", "amount"), [("pro-plus", 100), ("pro-max", 300)])
 def test_concurrent_subscription_grants_share_database_idempotency(postgres, level, amount):
     engine, _ = postgres
     seed_orders(engine, 0)
@@ -306,7 +306,7 @@ def test_concurrent_checkout_return_and_webhook_fulfill_once(postgres, monkeypat
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(fulfill, [False, True]))
     assert sum(r.get("duplicate", False) for r in results) == 1
-    expected = {"credits": 50, "pro_pass": 90, "extension": 0}[product]
+    expected = {"credits": 50, "pro_pass": 100, "extension": 0}[product]
     with Session(engine) as db:
         assert db.query(models.Order).one().stripe_checkout_session_id == session["id"]
         assert db.get(models.User, "race-user").credits == expected
@@ -336,8 +336,8 @@ def test_catchup_rollback_replay_and_login_keep_ledger_in_sync(postgres, cycles)
         user.pro_credit_next_grant_at = user.pro_expires_at - timedelta(days=31 * cycles)
         db.commit()
         db.refresh(user, with_for_update=True)
-        assert subscription_billing.award_due_pro_cycle_credits(db, user, now=now) == 90 * cycles
-        assert user.credits == 90 * cycles
+        assert subscription_billing.award_due_pro_cycle_credits(db, user, now=now) == 100 * cycles
+        assert user.credits == 100 * cycles
         db.rollback()
         assert user.credits == 0 and user.pro_credit_grants_remaining == cycles
         assert db.query(models.CreditLog).count() == db.query(models.ForumNotification).count() == 0
@@ -345,7 +345,7 @@ def test_catchup_rollback_replay_and_login_keep_ledger_in_sync(postgres, cycles)
         backend_utils.award_daily_login_credits(db, user)
         db.expire_all()
         assert user.pro_credit_grants_remaining == 0 and user.pro_credit_next_grant_at is None
-        assert user.credits == 90 * cycles + 10 == sum(log.amount for log in db.query(models.CreditLog))
+        assert user.credits == 100 * cycles == sum(log.amount for log in db.query(models.CreditLog))
         assert db.query(models.ForumNotification).filter_by(type="subscription_grant").count() == cycles
 
 
@@ -394,11 +394,11 @@ def test_concurrent_compensation_recalculates_remaining_amount_inside_lock(postg
     engine, _ = postgres
     seed_orders(engine, 0)
     with Session(engine) as db:
-        db.get(models.User, "race-user").credits = 110
+        db.get(models.User, "race-user").credits = 120
         db.add(models.Order(id="partial", user_id="race-user", order_type="subscription", status="paid",
                             price=20, total_price=20, stripe_checkout_session_id="cs_partial"))
         db.add(models.OrderItem(order_id="partial", model_type="pro-max-1m", price=20))
-        for amount, key in [(90, "subscription:cs_partial:old"), (20, "compensation:partial:1234")]:
+        for amount, key in [(100, "subscription:cs_partial:old"), (20, "compensation:partial:1234")]:
             db.add(models.CreditLog(user_id="race-user", amount=amount, action="subscription_grant",
                                     idempotency_key=key))
         db.commit()
@@ -415,13 +415,13 @@ def test_concurrent_compensation_recalculates_remaining_amount_inside_lock(postg
                 return 0
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(compensate, range(2))) == [0, 170]
+        assert sorted(pool.map(compensate, range(2))) == [0, 180]
     with Session(engine) as db:
         audit = asyncio.run(inspect.unwrap(monitor.get_subscription_credit_audits)(None, db=db))
         row, = audit["items"]
         assert row["grant_status"] == "success" and not row["can_compensate"]
-        assert row["granted_credits"] == db.get(models.User, "race-user").credits == 280
-        assert db.query(models.CreditLog).filter_by(idempotency_key="compensation:partial:initial").one().amount == 170
+        assert row["granted_credits"] == db.get(models.User, "race-user").credits == 300
+        assert db.query(models.CreditLog).filter_by(idempotency_key="compensation:partial:initial").one().amount == 180
 
 
 def test_credit_reconciliation_and_webhook_race_fulfill_once(postgres, monkeypatch):

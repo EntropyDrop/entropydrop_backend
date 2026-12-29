@@ -572,7 +572,7 @@ def create_order(
     if use_credits and not FIGURE_CREDITS_REDEMPTION_ENABLED:
         raise HTTPException(
             status_code=400,
-            detail="AI Credits are for digital AI generation only and cannot be redeemed for physical products",
+            detail="Credits are for eligible EntropyDrop digital features only and cannot be redeemed for physical products",
         )
     if use_credits and not current_user.is_pro_active:
         raise HTTPException(

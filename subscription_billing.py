@@ -23,79 +23,45 @@ _STRIPE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,120}$")
 PRO_CYCLE_DAYS = 31
 UPGRADE_MIN_CENTS = 200  # Minimum $2.00 USD prorated upgrade charge
 
+PRO_CYCLE_CREDITS = {"pro-plus": 100, "pro-max": 300}
+UPGRADE_CYCLE_CREDITS = PRO_CYCLE_CREDITS["pro-max"] - PRO_CYCLE_CREDITS["pro-plus"]
+
+
+def credits_per_cycle_for_level(pro_level: str | None) -> int:
+    """Only paid tiers have an automatic cycle grant."""
+    return PRO_CYCLE_CREDITS.get(pro_level, 0)
+
+
+def _pro_pass(tier: str, days: int, amount_cents: int) -> dict:
+    level = tier.replace("_", "-")
+    title = level.title()
+    period, suffix = {31: ("1 Month", "1m"), 93: ("3 Months", "3m"), 372: ("1 Year", "1y")}[days]
+    credits = PRO_CYCLE_CREDITS[level]
+    cycles = days // PRO_CYCLE_DAYS
+    grant = f"{credits} Credits automatically every {PRO_CYCLE_DAYS} days"
+    if cycles > 1:
+        grant += f" ({credits * cycles:,} total)"
+    return {
+        "tier": tier,
+        "pro_level": level,
+        "model_type": f"{level}-{suffix}",
+        "period_label": period,
+        "duration_days": days,
+        "cycles": cycles,
+        "amount_cents": amount_cents,
+        "bonus_credits_per_cycle": credits,
+        "name": f"EntropyDrop {title} Membership ({period})",
+        "description": f"{days} days of {title} (one-time USD payment, no auto-renewal) · {grant}",
+    }
+
+
 PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
-    ("pro_plus", 31): {
-        "tier": "pro_plus",
-        "pro_level": "pro-plus",
-        "model_type": "pro-plus-1m",
-        "period_label": "1 Month",
-        "duration_days": 31,
-        "cycles": 1,
-        "amount_cents": 800,
-        "bonus_credits_per_cycle": 90,
-        "name": "EntropyDrop Pro-Plus Membership (1 Month)",
-        "description": "1-month (31 days) Pro-Plus membership (one-time USD payment, no auto-renewal) + 90 bonus AI Credits",
-    },
-    ("pro_plus", 93): {
-        "tier": "pro_plus",
-        "pro_level": "pro-plus",
-        "model_type": "pro-plus-3m",
-        "period_label": "3 Months",
-        "duration_days": 93,
-        "cycles": 3,
-        "amount_cents": 2100,
-        "bonus_credits_per_cycle": 90,
-        "name": "EntropyDrop Pro-Plus Membership (3 Months)",
-        "description": "3-month (93 days) Pro-Plus membership (one-time USD payment, no auto-renewal) · 90 bonus AI Credits every 31 days (270 total)",
-    },
-    ("pro_plus", 372): {
-        "tier": "pro_plus",
-        "pro_level": "pro-plus",
-        "model_type": "pro-plus-1y",
-        "period_label": "1 Year",
-        "duration_days": 372,
-        "cycles": 12,
-        "amount_cents": 7600,
-        "bonus_credits_per_cycle": 90,
-        "name": "EntropyDrop Pro-Plus Membership (1 Year)",
-        "description": "1-year (372 days) Pro-Plus membership (one-time USD payment, no auto-renewal) · 90 bonus AI Credits every 31 days (1,080 total)",
-    },
-    ("pro_max", 31): {
-        "tier": "pro_max",
-        "pro_level": "pro-max",
-        "model_type": "pro-max-1m",
-        "period_label": "1 Month",
-        "duration_days": 31,
-        "cycles": 1,
-        "amount_cents": 2000,
-        "bonus_credits_per_cycle": 280,
-        "name": "EntropyDrop Pro-Max Membership (1 Month)",
-        "description": "1-month (31 days) Pro-Max membership (one-time USD payment, no auto-renewal) + 280 bonus AI Credits",
-    },
-    ("pro_max", 93): {
-        "tier": "pro_max",
-        "pro_level": "pro-max",
-        "model_type": "pro-max-3m",
-        "period_label": "3 Months",
-        "duration_days": 93,
-        "cycles": 3,
-        "amount_cents": 5400,
-        "bonus_credits_per_cycle": 280,
-        "name": "EntropyDrop Pro-Max Membership (3 Months)",
-        "description": "3-month (93 days) Pro-Max membership (one-time USD payment, no auto-renewal) · 280 bonus AI Credits every 31 days (840 total)",
-    },
-    ("pro_max", 372): {
-        "tier": "pro_max",
-        "pro_level": "pro-max",
-        "model_type": "pro-max-1y",
-        "period_label": "1 Year",
-        "duration_days": 372,
-        "cycles": 12,
-        "amount_cents": 19200,
-        "bonus_credits_per_cycle": 280,
-        "name": "EntropyDrop Pro-Max Membership (1 Year)",
-        "description": "1-year (372 days) Pro-Max membership (one-time USD payment, no auto-renewal) · 280 bonus AI Credits every 31 days (3,360 total)",
-    },
+    (tier, days): _pro_pass(tier, days, amount_cents)
+    for tier, prices in {
+        "pro_plus": {31: 800, 93: 2100, 372: 7600},
+        "pro_max": {31: 2000, 93: 5400, 372: 19200},
+    }.items()
+    for days, amount_cents in prices.items()
 }
 
 
@@ -103,10 +69,6 @@ def utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
-def credits_per_cycle_for_level(pro_level: str | None) -> int:
-    return 280 if pro_level == "pro-max" else 90
 
 
 def pro_pass_catalog_response() -> list[dict]:
@@ -177,8 +139,7 @@ def compute_pro_upgrade_quote(user: models.User, *, now: datetime | None = None)
     else:
         current_cycle_remaining_days = min(float(PRO_CYCLE_DAYS), remaining_days_exact)
 
-    # Pro-Max minus Pro-Plus cycle delta: 280 - 90 = 190 credits
-    immediate_bonus_credits = max(1, int(round(190.0 * current_cycle_remaining_days / float(PRO_CYCLE_DAYS))))
+    immediate_bonus_credits = max(1, round(UPGRADE_CYCLE_CREDITS * current_cycle_remaining_days / PRO_CYCLE_DAYS))
     amount_usd = float((Decimal(amount_cents) / Decimal(100)).quantize(Decimal("0.01")))
     return {
         "eligible": True,
@@ -440,7 +401,7 @@ def create_pro_pass_checkout(
                                 "name": f"EntropyDrop Upgrade to Pro-Max ({remaining_days} Days Remaining)",
                                 "description": (
                                     f"Prorated one-time upgrade for your remaining {remaining_days} Pro-Plus days "
-                                    f"(expiration unchanged) + {upgrade_credits} immediate bonus AI Credits"
+                                    f"(expiration unchanged) + {upgrade_credits} immediate bonus Credits"
                                 ),
                             },
                         },
@@ -725,7 +686,7 @@ def fulfill_stripe_pro_session(
             upgrade_credits = int(metadata.get("upgrade_credits") or 0)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="Invalid upgrade credit metadata")
-        if upgrade_credits < 0 or upgrade_credits > 190:
+        if upgrade_credits < 0 or upgrade_credits > UPGRADE_CYCLE_CREDITS:
             raise HTTPException(status_code=400, detail="Invalid upgrade credit metadata")
 
         order = models.Order(
@@ -758,7 +719,7 @@ def fulfill_stripe_pro_session(
             )
         )
 
-        # Expiration date & personal 31-day cycle schedule remain untouched; future cycles yield 280 credits!
+        # Keep the existing dates and apply the Pro-Max grant to pending cycles.
         _save_cycles(user, [{**g, "upgrade_id": order.id, "level": None} for g in pending_cycles])
         user.pro_level = "pro-max"
         if upgrade_credits > 0:
