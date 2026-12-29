@@ -1,5 +1,4 @@
-"""Order shipping snapshots stay independent of mutable US address-book entries."""
-from copy import deepcopy
+"""Stripe Checkout is the source of shipping data for physical orders."""
 from unittest.mock import Mock
 
 import pytest
@@ -7,136 +6,168 @@ import pytest
 import auth
 import models
 from main import app
-from shipping_address_rules import ADDRESS_FIELDS
-from test_order import mock_auth, quantity_order
+from test_billing_review_fixes import _post_webhook
+from test_order import mock_auth, quantity_order, stripe_order_session_payload
 
 pytestmark = pytest.mark.usefixtures("mock_auth")
 
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"recipient_name": "New Recipient"},
-        {"state": "CA", "city": "San Jose", "zip_code": "95131"},
-        {"state": "WY", "zip_code": "82801"},
-        {"city": "Albany"},
-        {"zip_code": "10002"},
-        {"detail_address": "A different street"},
-        {"phone": "+1 555 0200"},
-    ],
-    ids=["recipient", "california", "wyoming", "city", "postal", "street", "phone"],
-)
-def test_changed_shipping_creates_separate_order_and_preserves_original_checkout(
-    client, db, quantity_order, monkeypatch, changes
-):
-    response = client.post("/api/orders", json=quantity_order)
-    assert response.status_code == 200, response.text
-    original = response.json()
-    order_id = original["id"]
-    create_payment = Mock(return_value={"id": "cs_test_orig_1", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_orig_1"})
-    monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create_payment)
-    assert client.post(f"/api/orders/{order_id}/create-checkout-session").status_code == 200
-    stored = db.query(models.Order).filter_by(id=order_id).one()
-    db.refresh(stored)
-    reserved_until = stored.inventory_reserved_until
-
-    updated = client.put(f"/api/addresses/{quantity_order['address_id']}", json=changes)
-    assert updated.status_code == 200, updated.text
-    added = client.post("/api/orders", json=quantity_order)
-    assert added.status_code == 200, added.text
-    new = added.json()
-    assert new["id"] != order_id
-    assert new["address"] == updated.json()
-    assert len(new["items"]) == 1 and new["total_price"] == 40
-
-    db.refresh(stored)
-    assert stored.address_snapshot == original["address"]
-    assert stored.total_price == 40
-    assert stored.stripe_checkout_session_id == "cs_test_orig_1"
-    assert stored.inventory_reserved and stored.inventory_reserved_until == reserved_until
-    assert db.query(models.OrderItem).filter_by(order_id=order_id).count() == 1
-
-    again = client.post("/api/orders", json=quantity_order)
-    assert again.status_code == 200, again.text
-    assert again.json()["id"] == new["id"]
-    assert len(again.json()["items"]) == 2 and again.json()["total_price"] == 70
-    assert db.query(models.Order).count() == 2
-    assert client.get(f"/api/orders/{order_id}").json()["address"] == original["address"]
+SHIPPING = {
+    "recipient_name": "Test Recipient",
+    "country": "US",
+    "state": "CA",
+    "city": "San Jose",
+    "zip_code": "95131",
+    "detail_address": "2211 N First Street\nBuilding 17",
+    "phone": "+14085550100",
+}
 
 
-def test_default_address_change_does_not_replace_snapshot_or_prevent_merging(client, db, quantity_order):
-    original = client.post("/api/orders", json=quantity_order).json()
-    response = client.put(f"/api/addresses/{quantity_order['address_id']}", json={"is_default": True})
-    assert response.status_code == 200
-    merged = client.post("/api/orders", json=quantity_order)
-    assert merged.status_code == 200
-    assert merged.json()["id"] == original["id"]
-    assert merged.json()["address"] == original["address"]
-    assert merged.json()["address"]["is_default"] is False
-    assert len(merged.json()["items"]) == 2
-
-
-@pytest.mark.parametrize("missing", ["snapshot", "recipient"])
-def test_adding_a_kit_does_not_overwrite_incomplete_legacy_snapshots(client, db, quantity_order, missing):
-    original = client.post("/api/orders", json=quantity_order).json()
-    order = db.query(models.Order).filter_by(id=original["id"]).one()
-    snapshot = None if missing == "snapshot" else {key: value for key, value in order.address_snapshot.items() if key != "recipient_name"}
-    order.address_snapshot = deepcopy(snapshot)
-    db.commit()
-    added = client.post("/api/orders", json=quantity_order)
-    assert added.status_code == 200
-    assert added.json()["id"] != order.id
+@pytest.fixture
+def physical_checkout(client, db, quantity_order, monkeypatch):
+    created = client.post("/api/orders", json=quantity_order)
+    assert created.status_code == 200, created.text
+    assert created.json()["address"] is None
+    order = db.get(models.Order, created.json()["id"])
+    product = db.query(models.ModelSalesLimit).filter_by(model_type=quantity_order["model_type"]).one()
+    session_id = "cs_test_collect_shipping"
+    create = Mock(return_value={"id": session_id, "status": "open", "url": f"https://checkout.stripe.com/c/pay/{session_id}"})
+    monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create)
+    opened = client.post(f"/api/orders/{order.id}/create-checkout-session")
+    assert opened.status_code == 200, opened.text
     db.refresh(order)
-    assert order.address_snapshot == snapshot
-    assert order.total_price == 40
+    db.refresh(product)
+    assert order.inventory_reserved and product.stock == 299
+    assert order.address_snapshot is None
+    session = stripe_order_session_payload(order)
+    monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", Mock(return_value=session))
+    app.dependency_overrides[auth.get_current_admin] = lambda: db.get(models.User, "1")
+    return order, product, session
 
 
-@pytest.mark.parametrize("status", ["pending_payment", "paid", "shipping", "completed"])
-def test_address_edit_and_delete_preserve_order_views_and_payment(client, db, quantity_order, monkeypatch, status):
-    original = client.post("/api/orders", json=quantity_order).json()
-    order_id = original["id"]
-    stored = db.query(models.Order).filter_by(id=order_id).one()
-    stored.status = status
-    db.commit()
-    address_url = f"/api/addresses/{quantity_order['address_id']}"
-    changed = {
-        "recipient_name": "Changed Recipient",
-        "country": "US",
-        "state": "CA",
-        "city": "Los Angeles",
-        "zip_code": "90001",
-        "detail_address": "A different street",
-        "phone": "+1 555 0200",
+def test_client_address_fields_cannot_set_or_split_a_cart(client, db, quantity_order):
+    original = client.post("/api/orders", json={
+        **quantity_order,
+        "address_id": "other-address",
+        "shipping_source": "address_book",
+        "address": SHIPPING,
+        "address_snapshot": SHIPPING,
+    })
+    assert original.status_code == 200, original.text
+    data = original.json()
+    assert data["address"] is None
+    assert {"address_id", "shipping_source", "address_snapshot"}.isdisjoint(data)
+    merged = client.post("/api/orders", json=quantity_order).json()
+    assert merged["id"] == data["id"]
+    assert merged["address"] is None and len(merged["items"]) == 2
+    assert db.get(models.Order, data["id"]).address_snapshot is None
+
+
+@pytest.mark.parametrize("legacy_api,delayed", [(False, False), (False, True), (True, False)])
+def test_paid_webhook_stores_shipping_once_without_browser_return(client, db, physical_checkout, monkeypatch, legacy_api, delayed):
+    order, product, session = physical_checkout
+    if legacy_api:
+        session["shipping_details"] = session.pop("collected_information")["shipping_details"]
+    # The webhook identifies the payment. Only the re-fetched session supplies the destination.
+    event = {
+        "type": "checkout.session.completed",
+        "data": {"object": {
+            "id": session["id"], "mode": "payment", "metadata": session["metadata"], "payment_status": "unpaid",
+            "collected_information": {"shipping_details": {"name": "Ignore webhook address"}},
+        }},
     }
-    assert set(changed) == set(ADDRESS_FIELDS)
-    assert client.put(address_url, json=changed).status_code == 200
-    assert client.get(f"/api/orders/{order_id}").json()["address"] == original["address"]
-    assert client.delete(address_url).status_code == 200
-    assert db.query(models.ShippingAddress).filter_by(id=quantity_order["address_id"]).first() is None
-    assert client.get(f"/api/orders/{order_id}").json()["address"] == original["address"]
-    orders = client.get("/api/orders").json()["items"]
-    assert next(order for order in orders if order["id"] == order_id)["address"] == original["address"]
-    app.dependency_overrides[auth.get_current_admin] = lambda: db.query(models.User).filter_by(id="1").one()
-    admin = client.get("/api/figure/orders", params={"stage": "all", "order_id": order_id})
-    assert admin.status_code == 200
-    assert admin.json()["items"][0]["address"] == original["address"]
-    assert client.post("/api/orders", json=quantity_order).status_code == 400
-    if status == "pending_payment":
-        create_payment = Mock(return_value={"id": "cs_test_after_delete", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_after_delete"})
-        monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create_payment)
-        checkout = client.post(f"/api/orders/{order_id}/create-checkout-session")
-        assert checkout.status_code == 200, checkout.text
-        shipping = create_payment.call_args.kwargs["payment_intent_data"]["shipping"]
-        assert shipping == {
-            "name": "Test Recipient",
-            "phone": "123456",
-            "address": {
-                "country": "US",
-                "state": "NY",
-                "city": "NYC",
-                "line1": "Test address",
-                "postal_code": "10001",
-            },
-        }
-    db.refresh(stored)
-    assert stored.address_snapshot == original["address"] and stored.status == status
+    if delayed:
+        assert _post_webhook(client, monkeypatch, event).status_code == 200
+        db.refresh(order)
+        assert order.status == "pending_payment" and order.address_snapshot is None
+        event["type"] = "checkout.session.async_payment_succeeded"
+    event["data"]["object"]["payment_status"] = "paid"
+    response = _post_webhook(client, monkeypatch, event)
+    assert response.status_code == 200, response.text
+    db.refresh(order)
+    assert order.address_snapshot == SHIPPING
+    assert order.status == "paid" and order.goods_status == "awaiting_review"
+    assert order.inventory_consumed and not order.inventory_reserved
+
+    # Neither a retry nor a subsequent return to the success page may change the shipping snapshot.
+    session["customer_details"]["phone"] = "+14085550999"
+    assert _post_webhook(client, monkeypatch, event).status_code == 200
+    confirmed = client.post(f"/api/orders/{order.id}/pay", json={"session_id": session["id"]})
+    assert confirmed.status_code == 200 and confirmed.json()["address"] == SHIPPING
+    db.refresh(product)
+    assert product.stock == 299
+    assert client.get(f"/api/orders/{order.id}").json()["address"] == SHIPPING
+    listing = client.get("/api/orders").json()["items"]
+    assert next(row for row in listing if row["id"] == order.id)["address"] == SHIPPING
+    admin = client.get("/api/figure/orders", params={"stage": "review", "order_id": order.id})
+    assert admin.json()["items"][0]["address"] == SHIPPING
+
+
+def test_paid_checkout_is_the_only_source_of_the_shipping_destination(client, db, physical_checkout):
+    order, _, session = physical_checkout
+    order.address_snapshot = {**SHIPPING, "recipient_name": "Former Recipient", "detail_address": "Old destination"}
+    db.commit()
+    response = client.post(f"/api/orders/{order.id}/pay", json={"session_id": session["id"]})
+    assert response.status_code == 200, response.text
+    assert response.json()["address"] == SHIPPING
+    db.refresh(order)
+    assert order.address_snapshot == SHIPPING
+
+
+def test_late_cart_expiration_cannot_replace_settled_address_or_consume_again(client, db, physical_checkout):
+    from routers.order import _record_order_payment, lock_order
+    order, product, session = physical_checkout
+    assert client.post(f"/api/orders/{order.id}/pay", json={"session_id": session["id"]}).status_code == 200
+    session["customer_details"]["phone"] = "+14085550999"
+    _record_order_payment(db, lock_order(db, order.id), session)
+    db.refresh(order)
+    db.refresh(product)
+    assert order.address_snapshot == SHIPPING
+    assert order.inventory_consumed and not order.inventory_reserved and product.stock == 299
+
+
+@pytest.mark.parametrize("problem", ["no_address", "no_phone", "invalid_zip", "unsupported_country", "no_recipient"])
+def test_invalid_paid_shipping_records_payment_but_releases_hold(client, db, physical_checkout, problem):
+    order, product, session = physical_checkout
+    details = session["collected_information"]["shipping_details"]
+    if problem == "no_address":
+        # Even if collection was not configured, a stored address cannot fill in for Stripe.
+        order.address_snapshot = {**SHIPPING, "detail_address": "Old destination"}
+        db.commit()
+        session["collected_information"] = None
+        session.pop("shipping_address_collection", None)
+    elif problem == "no_phone":
+        session["customer_details"]["phone"] = None
+    elif problem == "invalid_zip":
+        details["address"]["postal_code"] = "123"
+    elif problem == "unsupported_country":
+        details["address"]["country"] = "CA"
+    elif problem == "no_recipient":
+        details["name"] = ""
+    path = f"/api/orders/{order.id}/pay"
+    for _ in range(2):
+        response = client.post(path, json={"session_id": session["id"]})
+        assert response.status_code == 200, response.text
+        db.refresh(order)
+        db.refresh(product)
+        assert order.status == "paid" and order.paid_at
+        assert order.stripe_payment_intent_id == session["payment_intent"]["id"]
+        assert order.stripe_charge_id == session["payment_intent"]["latest_charge"]["id"]
+        assert order.goods_status == "awaiting_address" and order.figure_review_status == "pending"
+        assert order.address_snapshot is None
+        assert not order.inventory_reserved and not order.inventory_consumed and product.stock == 300
+    assert client.post(f"/api/figure/orders/{order.id}/review", json={"decision": "approve"}).status_code == 409
+    assert client.post(f"/api/figure/orders/{order.id}/fulfillment", json={"stage": "printing"}).status_code == 409
+    assert client.get("/api/figure/orders?stage=production").json()["items"] == []
+
+
+@pytest.mark.parametrize("status", ["paid", "shipping", "completed"])
+def test_legacy_order_views_keep_shipping_without_address_book_metadata(client, db, quantity_order, status):
+    created = client.post("/api/orders", json=quantity_order).json()
+    order = db.get(models.Order, created["id"])
+    order.address_snapshot = {**SHIPPING, "id": "old-address", "user_id": "1", "is_default": True}
+    order.status = status
+    db.commit()
+    assert client.get(f"/api/orders/{order.id}").json()["address"] == SHIPPING
+    app.dependency_overrides[auth.get_current_admin] = lambda: db.get(models.User, "1")
+    admin = client.get("/api/figure/orders", params={"stage": "all", "order_id": order.id})
+    assert admin.json()["items"][0]["address"] == SHIPPING

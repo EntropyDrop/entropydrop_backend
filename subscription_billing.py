@@ -813,7 +813,6 @@ def fulfill_stripe_pro_session(
             stripe_payment_intent_id=pi_id,
             stripe_charge_id=charge_id,
             goods_status=None,
-            address_id=None,
         )
         db.add(order)
         db.flush()
@@ -896,7 +895,6 @@ def fulfill_stripe_pro_session(
         stripe_payment_intent_id=pi_id,
         stripe_charge_id=charge_id,
         goods_status=None,
-        address_id=None,
     )
     db.add(order)
     db.flush()

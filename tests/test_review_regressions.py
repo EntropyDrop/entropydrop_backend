@@ -240,50 +240,31 @@ def test_private_skin_deletion_uses_private_storage(client, db, account, withdra
 
 def print_order(db, account, stock=1):
     cfg = models.ModelSalesLimit(model_type="review-print", order_type="print", stock=stock, price=20)
-    address = models.ShippingAddress(
-        recipient_name="Test Recipient",
-        user_id=account.id,
-        country="US",
-        phone="+12345678",
-        zip_code="12345",
-        state="CA",
-        city="City",
-        detail_address="Original address",
-        is_default=False,
-    )
-    db.add_all([cfg, address])
-    db.flush()
-    snapshot = {
-        "id": address.id,
-        "user_id": account.id,
-        "recipient_name": "Test Recipient",
-        "country": "US",
-        "phone": "+12345678",
-        "zip_code": "12345",
-        "state": "CA",
-        "city": "City",
-        "detail_address": "Original address",
-        "is_default": False,
-    }
+    db.add(cfg)
     order = models.Order(
         user_id=account.id,
         order_type="print",
         total_price=20,
         price=20,
-        address_id=address.id,
-        address_snapshot=snapshot,
         stripe_checkout_session_id="cs_test_rev_print",
     )
     db.add(order)
     db.flush()
     db.add(models.OrderItem(order_id=order.id, model_type=cfg.model_type, price=20))
     db.commit()
-    return order, cfg, address
+    return order, cfg
 
 
 def stripe_session(order, payment_status="paid"):
     return {
         "id": order.stripe_checkout_session_id,
+        "customer_details": {"phone": "+14085550100"},
+        "shipping_address_collection": {"allowed_countries": ["US"]},
+        "collected_information": {"shipping_details": {
+            "name": "Test Recipient",
+            "address": {"country": "US", "state": "CA", "city": "City",
+                        "postal_code": "95131", "line1": "Checkout address"},
+        }},
         "mode": "payment",
         "status": "complete" if payment_status == "paid" else "open",
         "payment_status": payment_status,
@@ -308,7 +289,7 @@ def stripe_session(order, payment_status="paid"):
 
 
 def test_no_stock_never_creates_checkout_session(client, db, account, monkeypatch):
-    order, cfg, _ = print_order(db, account, stock=0)
+    order, cfg = print_order(db, account, stock=0)
     order.stripe_checkout_session_id = None
     db.commit()
     create_sess = MagicMock()
@@ -324,7 +305,7 @@ def test_no_stock_never_creates_checkout_session(client, db, account, monkeypatc
 
 
 def test_multi_model_hold_rolls_back_all_stock_when_one_model_sells_out(db, account):
-    order, cfg, _ = print_order(db, account)
+    order, cfg = print_order(db, account)
     missing = models.ModelSalesLimit(model_type="z-last-model", order_type="print", stock=0, price=20)
     db.add_all([missing, models.OrderItem(order_id=order.id, model_type=missing.model_type, price=20)])
     db.commit()
@@ -338,7 +319,7 @@ def test_multi_model_hold_rolls_back_all_stock_when_one_model_sells_out(db, acco
 
 
 def test_paid_session_without_stock_enters_awaiting_stock_review(client, db, account, monkeypatch):
-    order, cfg, _ = print_order(db, account, stock=0)
+    order, cfg = print_order(db, account, stock=0)
     monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: stripe_session(order, "paid"))
     result = client.post(f"/skin/api/orders/{order.id}/pay", json={"session_id": order.stripe_checkout_session_id})
     assert result.status_code == 200 and result.json()["goods_status"] == "awaiting_stock"
@@ -347,7 +328,7 @@ def test_paid_session_without_stock_enters_awaiting_stock_review(client, db, acc
 
 
 def test_presigning_order_response_does_not_replace_stored_object_key(client, db, account, monkeypatch):
-    order, _, _ = print_order(db, account)
+    order, _ = print_order(db, account)
     item = db.query(models.OrderItem).filter_by(order_id=order.id).one()
     item.skin_url = "orders/owned/item.png"
     db.commit()
@@ -359,7 +340,7 @@ def test_presigning_order_response_does_not_replace_stored_object_key(client, db
 
 
 def test_timeout_then_background_repair_consumes_stock_once(client, db, account, monkeypatch):
-    order, cfg, address = print_order(db, account)
+    order, cfg = print_order(db, account)
     reserve_inventory(db, lock_order(db, order.id))
     order.capture_started = True
     db.commit()
@@ -376,16 +357,11 @@ def test_timeout_then_background_repair_consumes_stock_once(client, db, account,
     db.refresh(cfg)
     db.refresh(order)
     assert cfg.stock == 0 and order.status == "paid" and order.goods_status == "awaiting_review"
-    address.detail_address = "Changed address"
-    db.commit()
-    assert client.get(f"/skin/api/orders/{order.id}").json()["address"]["detail_address"] == "Original address"
-    db.delete(address)
-    db.commit()
-    assert client.get(f"/skin/api/orders/{order.id}").json()["address"]["detail_address"] == "Original address"
+    assert client.get(f"/skin/api/orders/{order.id}").json()["address"]["detail_address"] == "Checkout address"
 
 
 def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account, monkeypatch):
-    order, cfg, _ = print_order(db, account)
+    order, cfg = print_order(db, account)
     expire = MagicMock(return_value={"id": order.stripe_checkout_session_id, "status": "expired", "payment_status": "unpaid"})
     monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
     reserve_inventory(db, lock_order(db, order.id))
@@ -407,7 +383,7 @@ def test_uncaptured_holds_expire_but_uncertain_captures_do_not(db, account, monk
 
 def test_payment_winning_hold_expiry_on_an_old_cart_is_reconciled(db, account, monkeypatch):
     from requests import HTTPError
-    order, cfg, _ = print_order(db, account)
+    order, cfg = print_order(db, account)
     reserve_inventory(db, lock_order(db, order.id))
     order.created_at = datetime.now(timezone.utc) - timedelta(days=7)
     order.inventory_reserved_until = datetime.now(timezone.utc) - timedelta(minutes=1)
@@ -449,7 +425,7 @@ def test_payment_network_wait_does_not_block_other_requests(client, account, mon
     ("timeout", 503), ("processing", 409), ("mismatch", 409), ("expired", 200), ("paid", 409),
 ])
 def test_cancel_reconciles_checkout_before_releasing_hold(client, db, account, monkeypatch, outcome, code):
-    order, cfg, _ = print_order(db, account)
+    order, cfg = print_order(db, account)
     reserve_inventory(db, lock_order(db, order.id))
     db.commit()
     sid = order.stripe_checkout_session_id
@@ -480,14 +456,12 @@ def test_cancel_reconciles_checkout_before_releasing_hold(client, db, account, m
     fetch.assert_called_once()
 
 
-def test_address_conflict_is_not_treated_as_stock_shortage(db, account, monkeypatch):
-    order, cfg, _ = print_order(db, account)
-    order.address_snapshot = None
-    order.address_id = "deleted"
-    db.commit()
-    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: stripe_session(order))
-    with pytest.raises(HTTPException, match="address") as exc:
-        orders.complete_order_payment(db, lock_order(db, order.id), order.stripe_checkout_session_id)
-    assert exc.value.status_code == 409
-    db.rollback()
-    assert order.status == "pending_payment" and not order.inventory_consumed and cfg.stock == 1
+def test_missing_shipping_cannot_be_mistaken_for_a_paid_backorder(db, account, monkeypatch):
+    order, cfg = print_order(db, account, stock=0)
+    session = stripe_session(order)
+    session["collected_information"] = None
+    monkeypatch.setattr(orders, "get_stripe_checkout_session_api", lambda *a, **kw: session)
+    orders.complete_order_payment(db, lock_order(db, order.id), order.stripe_checkout_session_id)
+    db.refresh(order)
+    assert order.status == "paid" and order.goods_status == "awaiting_address"
+    assert not order.inventory_consumed and cfg.stock == 0

@@ -16,7 +16,7 @@ from datetime import datetime, timezone, timedelta
 from auth import get_current_admin
 from models import (
     User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback,
-    Collection, ShippingAddress, OrderItem, ForumPost, ForumComment,
+    Collection, OrderItem, ForumPost, ForumComment,
     ForumPostLike, ForumNotification, CreditLog, AuthSession, SpaceApiKey,
     SpaceAgentAuthorization, DigitalCheckout, PetPhotoJob,
 )
@@ -988,7 +988,7 @@ def admin_delete_user_by_email(
     # 4. Delete the generation logs
     db.query(GenerationLog).filter(GenerationLog.user_id == user_id).delete(synchronize_session=False)
 
-    # 5. Decrement likes_count on other users' logs liked by this user, then delete Likes/Feedbacks/Addresses
+    # 5. Decrement likes_count on other users' logs liked by this user, then delete Likes/Feedbacks
     liked_log_ids = [
         row[0]
         for row in db.query(UserLike.log_id).filter(UserLike.user_id == user_id).all()
@@ -999,7 +999,6 @@ def admin_delete_user_by_email(
             liked_log.likes_count = max(0, int(liked_log.likes_count or 0) - 1)
     db.query(UserLike).filter(UserLike.user_id == user_id).delete(synchronize_session=False)
     db.query(UserFeedback).filter(UserFeedback.user_id == user_id).delete(synchronize_session=False)
-    db.query(ShippingAddress).filter(ShippingAddress.user_id == user_id).delete(synchronize_session=False)
 
     # 6. Delete Orders, Order Items, and Credit Logs
     orders = db.query(Order).filter(Order.user_id == user_id).all()

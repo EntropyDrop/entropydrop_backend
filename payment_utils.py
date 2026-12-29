@@ -115,6 +115,8 @@ def create_stripe_checkout_session_api(
     customer_email: str | None = None,
     payment_intent_data: dict[str, Any] | None = None,
     billing_address_collection: str | None = "required",
+    shipping_address_collection: dict[str, Any] | None = None,
+    phone_number_collection: dict[str, Any] | None = None,
     consent_collection: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
@@ -133,6 +135,10 @@ def create_stripe_checkout_session_api(
         payload["customer_email"] = customer_email
     if billing_address_collection:
         payload["billing_address_collection"] = billing_address_collection
+    if shipping_address_collection:
+        payload["shipping_address_collection"] = shipping_address_collection
+    if phone_number_collection:
+        payload["phone_number_collection"] = phone_number_collection
     effective_consent = consent_collection
     if effective_consent is None and settings.STRIPE_REQUIRE_TOS_CONSENT:
         effective_consent = {"terms_of_service": "required"}

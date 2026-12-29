@@ -464,3 +464,28 @@ def test_backorder_refund_does_not_restock_unallocated_units(client, db, context
     db.expire_all()
     assert cfg.stock == 0
     context["post"].assert_called_once()
+
+
+def test_missing_address_allows_refund_without_restocking_unallocated_units(client, db, context):
+    order, cfg = context["order"], context["cfg"]
+    order.address_snapshot = None
+    order.inventory_consumed = False
+    order.goods_status = "awaiting_address"
+    db.commit()
+    assert review(client, decision="approve").status_code == 409
+    assert review(client, decision="reject", reason="Missing shipping details").json()["status"] == "refunded"
+    db.expire_all()
+    assert cfg.stock == 298
+    context["post"].assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["printing", "shipping"])
+def test_previous_approval_cannot_bypass_shipping_validation(client, db, context, stage):
+    order = context["order"]
+    order.figure_review_status = "approved"
+    order.goods_status = "preparing" if stage == "printing" else "printing"
+    order.address_snapshot = {**order.address_snapshot, "phone": ""}
+    db.commit()
+    payload = {"stage": stage, "tracking_number": "9400111899", "shipping_carrier": "USPS"}
+    assert client.post(f"/api/figure/orders/{order.id}/fulfillment", json=payload).status_code == 409
+    context["sync_shipping"].assert_not_called()

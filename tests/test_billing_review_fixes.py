@@ -1,4 +1,4 @@
-"""Focused regression tests for backend billing, orders, subscriptions, webhooks, addresses, ledger, and schemas."""
+"""Focused regression tests for backend billing, orders, subscriptions, webhooks, ledger, and schemas."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 import inspect
@@ -16,7 +16,6 @@ from main import app
 import models
 import order_inventory
 import payment_utils
-from routers import address as address_router
 from routers import figure_admin
 from routers import ledger as ledger_router
 from routers import order as order_router
@@ -103,7 +102,6 @@ def billing_env(db):
             "assembly_note": "Snap fit",
         },
     )
-    address = models.ShippingAddress(user_id=user.id, **VALID_US_ADDRESS)
     log = models.GenerationLog(
         id="BILLSKIN00000001",
         user_id=user.id,
@@ -112,12 +110,12 @@ def billing_env(db):
         is_public=True,
         result="generations/bill.png",
     )
-    db.add_all([user, admin, product, address, log])
+    db.add_all([user, admin, product, log])
     db.commit()
     app.dependency_overrides[auth.get_current_user] = lambda: user
     app.dependency_overrides[auth.get_current_admin] = lambda: admin
     try:
-        yield dict(user=user, admin=admin, product=product, address=address, log=log)
+        yield dict(user=user, admin=admin, product=product, log=log)
     finally:
         app.dependency_overrides.pop(auth.get_current_user, None)
         app.dependency_overrides.pop(auth.get_current_admin, None)
@@ -435,7 +433,7 @@ def test_be_bill_4_late_processed_earned_pro_cycles_are_not_wiped_after_expiry(d
 
 
 def test_be_bill_5_frozen_user_blocked_and_existing_paid_session_succeeds_at_zero_stock(client, db, billing_env, monkeypatch):
-    user, product, address, log = billing_env["user"], billing_env["product"], billing_env["address"], billing_env["log"]
+    user, product, log = billing_env["user"], billing_env["product"], billing_env["log"]
     monkeypatch.setattr(order_router, "clone_skin_for_order", lambda *a, **kw: "orders/x/y.png")
 
     # 1. Frozen user rejected with 403 on USD order creation
@@ -443,7 +441,7 @@ def test_be_bill_5_frozen_user_blocked_and_existing_paid_session_succeeds_at_zer
     db.commit()
     r_create = client.post(
         "/api/orders",
-        json={"order_type": "print", "model_type": product.model_type, "log_id": log.id, "address_id": address.id},
+        json={"order_type": "print", "model_type": product.model_type, "log_id": log.id},
     )
     assert r_create.status_code == 403
     assert r_create.json()["detail"]["code"] == "ACCOUNT_DELETION_FROZEN"
@@ -536,7 +534,10 @@ def test_be_bill_5_checkout_commits_hold_before_stripe_refreshes_expiry_and_pass
     monkeypatch.setattr(
         order_router,
         "get_stripe_checkout_session_api",
-        Mock(return_value={"id": "cs_hold_1", "status": "open", "payment_status": "unpaid", "url": "https://checkout.stripe.com/c/pay/cs_hold_1"}),
+        Mock(return_value={"id": "cs_hold_1", "status": "open", "payment_status": "unpaid",
+                          "shipping_address_collection": {"allowed_countries": ["US"]},
+                          "phone_number_collection": {"enabled": True},
+                          "url": "https://checkout.stripe.com/c/pay/cs_hold_1"}),
     )
     r2 = client.post(
         f"/api/orders/{order.id}/create-checkout-session",
@@ -578,6 +579,8 @@ def test_be_bill_5_open_session_resume_rejects_concurrent_session_change_and_pha
         return {
             "id": "cs_stale_open",
             "status": "open",
+            "shipping_address_collection": {"allowed_countries": ["US"]},
+            "phone_number_collection": {"enabled": True},
             "payment_status": "unpaid",
             "url": "https://checkout.stripe.com/c/pay/cs_stale_open",
         }
@@ -682,25 +685,11 @@ def test_contract_2_upgrade_quote_is_monotonic_continuous_and_pinned(client, db,
     assert body["immediate_bonus_credits"] == live["immediate_bonus_credits"]
 
 
-# --- CONTRACT-4 & CONTRACT-5 ---
+# --- CONTRACT-5 ---
 
 
-def test_contract_4_and_5_structured_409_error_details(client, db, billing_env, monkeypatch):
-    user, product, log = billing_env["user"], billing_env["product"], billing_env["log"]
-
-    # CONTRACT-4: POST /api/orders returns structured invalid_shipping_address detail
-    bad_addr = models.ShippingAddress(user_id=user.id, **{**VALID_US_ADDRESS, "country": "CA", "state": "ON", "zip_code": "K1A 0B1"})
-    db.add(bad_addr)
-    db.commit()
-    r_order = client.post(
-        "/api/orders",
-        json={"order_type": "print", "model_type": product.model_type, "log_id": log.id, "address_id": bad_addr.id},
-    )
-    assert r_order.status_code == 409
-    assert r_order.json()["detail"]["code"] == "invalid_shipping_address"
-    assert r_order.json()["detail"]["fields"]["country"] == "country_unsupported"
-
-    # CONTRACT-5a: invalid shipping address on /create-checkout-session
+def test_contract_5_structured_409_error_details(client, db, billing_env, monkeypatch):
+    user, product = billing_env["user"], billing_env["product"]
     order = models.Order(
         id="C5ORD00000000001",
         user_id=user.id,
@@ -709,34 +698,12 @@ def test_contract_4_and_5_structured_409_error_details(client, db, billing_env, 
         price=30.0,
         shipping_fee=0.0,
         total_price=30.0,
-        address_snapshot={**VALID_US_ADDRESS, "country": "CA", "state": "ON", "zip_code": "K1A 0B1"},
     )
     db.add(order)
     db.flush()
     db.add(models.OrderItem(order_id=order.id, model_type=product.model_type, price=30.0))
     db.commit()
-    r_addr = client.post(
-        f"/api/orders/{order.id}/create-checkout-session",
-        json={"return_url": "http://localhost:5173/skin/orders"},
-    )
-    assert r_addr.status_code == 409
-    assert r_addr.json()["detail"]["code"] == "invalid_shipping_address"
-    assert r_addr.json()["detail"]["message"]
-
-    # CONTRACT-5b: deleted shipping address (address_snapshot=None, missing address_id)
-    order.address_snapshot = None
-    order.address_id = "deleted-addr-id"
-    db.commit()
-    r_del = client.post(
-        f"/api/orders/{order.id}/create-checkout-session",
-        json={"return_url": "http://localhost:5173/skin/orders"},
-    )
-    assert r_del.status_code == 409
-    assert r_del.json()["detail"]["code"] == "invalid_shipping_address"
-
     # CONTRACT-5c: insufficient stock
-    order.address_snapshot = VALID_US_ADDRESS
-    order.address_id = None
     product.stock = 0
     db.commit()
     r_stock = client.post(
@@ -967,18 +934,8 @@ def test_be_bill_8_get_order_is_unlocked_and_hides_internal_credit_order_rows(cl
 # --- BE-BILL-9 & BE-CORE-11 ---
 
 
-def test_be_bill_9_sync_handlers_bounded_ledger_and_address_null_default_guards(client, db, billing_env):
-    user, existing_addr = billing_env["user"], billing_env["address"]
-
-    # Sync handlers (threadpool execution)
+def test_be_bill_9_sync_handler_and_bounded_ledger(client, db, billing_env):
     assert not inspect.iscoroutinefunction(ledger_router.get_public_ledger)
-    for fn in (
-        address_router.get_addresses,
-        address_router.create_address,
-        address_router.update_address,
-        address_router.delete_address,
-    ):
-        assert not inspect.iscoroutinefunction(fn)
 
     # Ledger pagination & SQL-aggregated summaries keep exact response shape
     base = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
@@ -1009,31 +966,6 @@ def test_be_bill_9_sync_handlers_bounded_ledger_and_address_null_default_guards(
     assert data["summaries"]["all"]["count"] == 4
     assert data["summaries"]["all"]["total"] == "-$10.00"
     assert client.get("/api/public/ledger", params={"limit": 5000}).status_code == 422
-
-    # Address rejects explicit is_default=None on create & update
-    assert client.post("/api/addresses", json={**VALID_US_ADDRESS, "is_default": None}).status_code == 422
-    assert client.put(f"/api/addresses/{existing_addr.id}", json={"is_default": None}).status_code == 422
-
-    # Legacy NULL is_default sorts LAST, below True and False
-    null_addr = models.ShippingAddress(user_id=user.id, **{**VALID_US_ADDRESS, "city": "NullCity", "is_default": False})
-    default_addr = models.ShippingAddress(user_id=user.id, **{**VALID_US_ADDRESS, "city": "DefaultCity", "is_default": True})
-    db.add_all([null_addr, default_addr])
-    db.commit()
-    db.query(models.ShippingAddress).filter_by(id=null_addr.id).update({"is_default": None})
-    db.commit()
-    db.refresh(null_addr)
-    assert null_addr.is_default is None
-
-    listed = client.get("/api/addresses").json()
-    assert listed[0]["id"] == default_addr.id
-    assert listed[-1]["id"] == null_addr.id
-
-    # Frozen user cannot mutate addresses
-    user.deletion_frozen_at = datetime.now(timezone.utc)
-    db.commit()
-    assert client.post("/api/addresses", json=VALID_US_ADDRESS).status_code == 403
-    assert client.put(f"/api/addresses/{existing_addr.id}", json={"city": "Austin"}).status_code == 403
-    assert client.delete(f"/api/addresses/{existing_addr.id}").status_code == 403
 
 
 def test_be_core_11_collection_create_rejects_explicit_null_is_public():

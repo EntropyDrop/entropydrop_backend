@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from requests import RequestException
 import models
 from payment_utils import StripeNotConfiguredError, expire_stripe_checkout_session_api, get_stripe_checkout_session_api
-import schemas
 
 logger = logging.getLogger(__name__)
 
@@ -30,26 +29,11 @@ def quantities(db, order):
     return Counter(item.model_type for item in db.query(models.OrderItem).filter_by(order_id=order.id))
 
 
-def snapshot_address(db, order):
-    if order.address_snapshot is None and order.address_id:
-        address = db.query(models.ShippingAddress).filter_by(id=order.address_id, user_id=order.user_id).with_for_update().first()
-        if not address:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "invalid_shipping_address",
-                    "message": "Shipping address is no longer available",
-                },
-            )
-        order.address_snapshot = schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json")
-
-
 class InsufficientStock(HTTPException):
     """Only inventory shortages may become paid backorders."""
 
 
 def reserve_inventory(db, order, *, refresh_hold: bool = False):
-    snapshot_address(db, order)
     if order.order_type != "print":
         return
     if order.inventory_reserved:

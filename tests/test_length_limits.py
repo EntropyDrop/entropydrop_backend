@@ -85,28 +85,6 @@ def test_get_log_name_truncation(client, db):
     assert len(data["name"]) == 100
     assert data["name"] == prompt[:100]
 
-def test_shipping_address_length_limits(client):
-    payload = {
-        "country": "a" * 101,
-        "phone": "1" * 51,
-        "zip_code": "z" * 21,
-        "state": "s" * 101,
-        "city": "c" * 101,
-        "detail_address": "d" * 1001
-    }
-    response = client.post("/skin/api/addresses", json=payload)
-    # router is /api/addresses
-    assert response.status_code == 422
-    errors = response.json()["detail"]
-    fields_with_errors = [e["loc"][-1] for e in errors]
-    assert "country" in fields_with_errors
-    assert "phone" in fields_with_errors
-    assert "zip_code" in fields_with_errors
-    assert "state" in fields_with_errors
-    assert "city" in fields_with_errors
-    assert "detail_address" in fields_with_errors
-
-
 def test_discovery_search_query_length_limit(client):
     # Under 3 characters (non-Chinese) should return 400
     response = client.get("/skin/api/discovery/search?q=ab")

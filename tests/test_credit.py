@@ -54,6 +54,8 @@ def test_purchase_credits_creates_stripe_session(mock_create_session, client):
     }
     kwargs = mock_create_session.call_args.kwargs
     assert kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "CREDITS"
+    assert "shipping_address_collection" not in kwargs
+    assert "phone_number_collection" not in kwargs
     product_data = kwargs["line_items"][0]["price_data"]["product_data"]
     assert product_data["name"] == "EntropyDrop Credit Pack (50 Credits)"
     assert "eligible EntropyDrop digital features" in product_data["description"]

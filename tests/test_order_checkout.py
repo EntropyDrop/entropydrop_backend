@@ -1,39 +1,14 @@
 """Same-tab checkout uses mocked Stripe Checkout calls and the isolated test DB."""
-from copy import deepcopy
 from unittest.mock import Mock
 import pytest
 
 from auth import get_current_user
 from main import app
-from models import User, Order, OrderItem, ModelSalesLimit, ShippingAddress
+from models import User, Order, OrderItem, ModelSalesLimit
 import payment_utils
 from routers import order as orders
 
 RETURN_URL = "http://localhost:5173/skin/orders"
-ADDRESS = {
-    "recipient_name": "Snapshot Recipient",
-    "id": "saved-address",
-    "user_id": "checkout-user",
-    "country": "US",
-    "state": "CA",
-    "city": "San Jose",
-    "detail_address": "2211 N First Street\nBuilding 17",
-    "zip_code": "95131",
-    "phone": "+1 555 0100",
-    "is_default": False,
-}
-STRIPE_SHIPPING = {
-    "name": "Snapshot Recipient",
-    "phone": "+1 555 0100",
-    "address": {
-        "country": "US",
-        "state": "CA",
-        "city": "San Jose",
-        "line1": "2211 N First Street",
-        "line2": "Building 17",
-        "postal_code": "95131",
-    },
-}
 
 
 @pytest.fixture
@@ -49,7 +24,6 @@ def checkout(db, monkeypatch):
         price=80,
         shipping_fee=0,
         total_price=80,
-        address_snapshot=deepcopy(ADDRESS),
     )
     db.add_all([product, order])
     db.flush()
@@ -60,6 +34,8 @@ def checkout(db, monkeypatch):
         "id": "cs_test_checkout_1",
         "status": "open",
         "payment_status": "unpaid",
+        "shipping_address_collection": {"allowed_countries": ["US"]},
+        "phone_number_collection": {"enabled": True},
         "url": "https://checkout.stripe.com/c/pay/cs_test_checkout_1",
     }
     create = Mock(return_value=payload)
@@ -82,7 +58,9 @@ def test_same_tab_checkout_returns_stripe_url_and_locks_server_amount_and_shippi
     kwargs = create.call_args.kwargs
     assert kwargs["client_reference_id"] == order.id
     assert sum(li["price_data"]["unit_amount"] for li in kwargs["line_items"]) == 8000
-    assert kwargs["payment_intent_data"]["shipping"] == STRIPE_SHIPPING
+    assert kwargs["shipping_address_collection"] == {"allowed_countries": ["US"]}
+    assert kwargs["phone_number_collection"] == {"enabled": True}
+    assert "shipping" not in kwargs["payment_intent_data"]
     assert kwargs["payment_intent_data"]["statement_descriptor_suffix"] == "FIGURE"
     db.refresh(order)
     db.refresh(product)
@@ -172,6 +150,26 @@ def test_expired_checkout_session_is_replaced_without_double_reserving_stock(cli
     assert order.inventory_reserved and product.stock == 8
 
 
+def test_open_checkout_without_shipping_is_safely_replaced(client, db, checkout, monkeypatch):
+    order, product, create, get = checkout
+    orders.reserve_inventory(db, order)
+    order.stripe_checkout_session_id = "cs_old"
+    order.address_snapshot = {"detail_address": "Old destination"}
+    db.commit()
+    get.return_value = {"id": "cs_old", "status": "open", "payment_status": "unpaid",
+                        "url": "https://checkout.stripe.com/c/pay/cs_old"}
+    expire = Mock(return_value={"id": "cs_old", "status": "expired", "payment_status": "unpaid"})
+    monkeypatch.setattr("order_inventory.expire_stripe_checkout_session_api", expire)
+    response = client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL})
+    assert response.status_code == 200 and response.json()["id"] == "cs_test_checkout_1"
+    expire.assert_called_once_with("cs_old")
+    create.assert_called_once()
+    db.refresh(order)
+    db.refresh(product)
+    assert order.address_snapshot is None
+    assert order.inventory_reserved and product.stock == 8
+
+
 def test_existing_paid_session_returns_paid_status_for_confirmation(client, db, checkout):
     order, _, create, get = checkout
     order.stripe_checkout_session_id = "cs_test_paid"
@@ -229,45 +227,24 @@ def test_uncertain_capture_resumes_the_existing_session(client, db, checkout):
     assert client.post(f"/api/orders/{order.id}/create-checkout-session").status_code == 409
 
 
-def test_checkout_uses_order_snapshot_and_ignores_client_or_address_book_changes(client, db, checkout):
+def test_checkout_ignores_client_shipping_and_country_overrides(client, db, checkout):
     order, _, create, _ = checkout
-    saved = ShippingAddress(**{**ADDRESS, "recipient_name": "Different Recipient", "detail_address": "A different address"})
-    db.add(saved)
-    order.address_id = saved.id
-    db.commit()
     response = client.post(
         f"/api/orders/{order.id}/create-checkout-session",
-        json={"return_url": RETURN_URL, "shipping_address": {"country": "CA"}, "shipping_name": "Client replacement"},
+        json={
+            "return_url": RETURN_URL,
+            "shipping_address": {"country": "CA"}, "shipping_name": "Client replacement",
+            "shipping_address_collection": {"allowed_countries": ["CA"]},
+            "phone_number_collection": {"enabled": False},
+        },
     )
     assert response.status_code == 200
-    assert create.call_args.kwargs["payment_intent_data"]["shipping"] == STRIPE_SHIPPING
+    kwargs = create.call_args.kwargs
+    assert kwargs["shipping_address_collection"] == {"allowed_countries": ["US"]}
+    assert kwargs["phone_number_collection"] == {"enabled": True}
+    assert "shipping" not in kwargs["payment_intent_data"]
     db.refresh(order)
-    assert order.address_snapshot == ADDRESS
-
-
-@pytest.mark.parametrize(
-    "address",
-    [
-        None,
-        {**ADDRESS, "country": ""},
-        {**ADDRESS, "country": "CA", "state": "ON", "zip_code": "K1A 0B1"},
-        {**ADDRESS, "city": " "},
-        {**ADDRESS, "detail_address": "x" * 601},
-        {**ADDRESS, "recipient_name": ""},
-    ],
-)
-def test_incomplete_or_non_us_shipping_never_opens_checkout(client, db, checkout, address):
-    order, product, create, _ = checkout
-    order.address_snapshot = address
-    db.commit()
-    db.connection().exec_driver_sql("BEGIN")
-    response = client.post(f"/api/orders/{order.id}/create-checkout-session", json={"return_url": RETURN_URL})
-    assert response.status_code == 409
-    create.assert_not_called()
-    db.refresh(order)
-    db.refresh(product)
-    assert order.stripe_checkout_session_id is None
-    assert not order.inventory_reserved and product.stock == 10
+    assert order.address_snapshot is None
 
 
 def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkeypatch):
@@ -284,14 +261,17 @@ def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkey
         cancel_url=RETURN_URL,
         client_reference_id="checkout-order",
         line_items=[{"quantity": 1, "price_data": {"currency": "usd", "unit_amount": 8000, "product_data": {"name": "Kit"}}}],
-        payment_intent_data={"statement_descriptor_suffix": "FIGURE", "shipping": STRIPE_SHIPPING},
+        payment_intent_data={"statement_descriptor_suffix": "FIGURE"},
+        shipping_address_collection={"allowed_countries": ["US"]},
+        phone_number_collection={"enabled": True},
         idempotency_key="idem-1",
     )
     encoded = dict(post.call_args.kwargs["data"])
     assert encoded["mode"] == "payment"
     assert encoded["line_items[0][price_data][unit_amount]"] == "8000"
     assert encoded["payment_intent_data[statement_descriptor_suffix]"] == "FIGURE"
-    assert encoded["payment_intent_data[shipping][name]"] == "Snapshot Recipient"
-    assert encoded["payment_intent_data[shipping][address][country]"] == "US"
+    assert encoded["shipping_address_collection[allowed_countries][0]"] == "US"
+    assert encoded["phone_number_collection[enabled]"] == "true"
+    assert not any(k.startswith("payment_intent_data[shipping]") for k in encoded)
     assert post.call_args.kwargs["headers"]["Idempotency-Key"] == "idem-1"
     response.raise_for_status.assert_called_once()

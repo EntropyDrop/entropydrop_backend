@@ -207,6 +207,21 @@ def stripe_order_session_payload(order, *, payment_status="paid", amount_cents=N
         "currency": currency,
         "amount_total": total_cents,
         "client_reference_id": order_id or order.id,
+        "shipping_address_collection": {"allowed_countries": ["US"]},
+        "collected_information": {
+            "shipping_details": {
+                "name": "Test Recipient",
+                "address": {
+                    "country": "US", "state": "CA", "city": "San Jose",
+                    "postal_code": "95131", "line1": "2211 N First Street", "line2": "Building 17",
+                },
+            },
+        },
+        "customer_details": {
+            "phone": "+14085550100",
+            "name": "Different Payer",
+            "address": {"country": "CA", "line1": "Billing address"},
+        },
         "metadata": {"kind": "order", "order_id": order_id or order.id, "user_id": order.user_id},
         "payment_intent": {
             "id": pi_id,
@@ -239,26 +254,14 @@ def test_create_order_print_with_log(mock_clone, client, db):
     """Test print order with GenerationLog"""
     mock_clone.return_value = "orders/fake_order/fake_item.png"
     
-    from models import GenerationLog, ShippingAddress
+    from models import GenerationLog
     log = GenerationLog(prompt="test", is_public=True, user_id="1", mode="edit", result="res.png", status="success")
     db.add(log)
-    addr = ShippingAddress(
-        recipient_name="Test Recipient",
-        user_id="1", 
-        country="US", 
-        phone="123456", 
-        zip_code="10001", 
-        state="NY", 
-        city="NYC", 
-        detail_address="5th Ave"
-    )
-    db.add(addr)
     db.commit()
 
     payload = {
         "order_type": "print",
         "log_id": log.id,
-        "address_id": addr.id,
         "model_type": "10cm Model V1"
     }
     
@@ -266,18 +269,9 @@ def test_create_order_print_with_log(mock_clone, client, db):
     assert response.status_code == 200
     data = response.json()
     assert data["order_type"] == "print"
+    assert data["address"] is None
     assert data["price"] == 60.0
     assert len(data["items"]) == 1
-
-def test_create_order_invalid_address(client, db):
-    """Test creating order with invalid shipping address should fail"""
-    payload = {
-        "order_type": "print",
-        "address_id": "9999", # String type for Pydantic validation
-        "model_type": "PLA+sticker"
-    }
-    response = client.post("/skin/api/orders", json=payload)
-    assert response.status_code == 400
 
 @patch("routers.order.s3_client.copy_object")
 def test_clone_skin_for_order(mock_copy, db):
@@ -315,6 +309,7 @@ def test_pay_order_stripe_paid(mock_get_session, client, db):
     assert order.goods_status == "awaiting_review"
     assert order.stripe_payment_intent_id == f"pi_{order.id}"
     assert order.stripe_charge_id == f"ch_{order.id}"
+    assert order.address_snapshot["recipient_name"] == "Test Recipient"
 
 
 @patch("routers.order.get_stripe_checkout_session_api")
@@ -336,6 +331,7 @@ def test_pay_order_stripe_unpaid_rejected(mock_get_session, client, db):
     assert response.status_code == 400
     db.refresh(order)
     assert order.status == "pending_payment"
+    assert order.address_snapshot is None
 
 
 def test_pay_order_stripe_mismatched_session(client, db):
@@ -417,19 +413,13 @@ def test_get_model_stock(client, db):
 
 def test_create_order_limit_reached(client, db):
     """Test order creation fails when sales limit is reached"""
-    from models import ModelSalesLimit, ShippingAddress
+    from models import ModelSalesLimit
     limit = db.query(ModelSalesLimit).filter(ModelSalesLimit.model_type == "10cm Model V1").first()
     limit.stock = 0
     db.commit()
 
-
-    addr = ShippingAddress(recipient_name="Test Recipient", user_id="1", country="US", phone="123456", zip_code="10001", state="NY", city="NYC", detail_address="5th Ave")
-    db.add(addr)
-    db.commit()
-
     payload = {
         "order_type": "print",
-        "address_id": addr.id,
         "model_type": "10cm Model V1"
     }
     
@@ -439,28 +429,17 @@ def test_create_order_limit_reached(client, db):
 
 @patch("routers.order.clone_skin_for_order")
 def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, client, db, monkeypatch):
-    from models import GenerationLog, ShippingAddress
+    from models import GenerationLog
 
     mock_clone.return_value = "orders/fake_order/fake_item.png"
     log1 = GenerationLog(prompt="test 1", is_public=True, user_id="1", mode="edit", result="res1.png", status="success")
     log2 = GenerationLog(prompt="test 2", is_public=True, user_id="1", mode="edit", result="res2.png", status="success")
-    addr = ShippingAddress(
-        recipient_name="Test Recipient",
-        user_id="1",
-        country="US",
-        phone="123456",
-        zip_code="10001",
-        state="NY",
-        city="NYC",
-        detail_address="5th Ave"
-    )
-    db.add_all([log1, log2, addr])
+    db.add_all([log1, log2])
     db.commit()
 
     first = client.post("/skin/api/orders", json={
         "order_type": "print",
         "log_id": log1.id,
-        "address_id": addr.id,
         "model_type": "10cm Model V1"
     })
     assert first.status_code == 200
@@ -473,7 +452,6 @@ def test_adding_item_clears_existing_stripe_checkout_session_id(mock_clone, clie
     second = client.post("/skin/api/orders", json={
         "order_type": "print",
         "log_id": log2.id,
-        "address_id": addr.id,
         "model_type": "10cm Model V1"
     })
     assert second.status_code == 200
@@ -620,7 +598,7 @@ def test_cute_kit_seed_preserves_existing_inventory_and_prices(db, monkeypatch):
 
 @patch("routers.order.clone_skin_for_order")
 def test_cute_kit_costs_thirty_dollars_with_flat_shipping(mock_clone, client, db, monkeypatch):
-    from models import GenerationLog, ShippingAddress
+    from models import GenerationLog
     seed_cute_figure_kit(db, monkeypatch)
     update_cute_figure_kit_price(db, monkeypatch, current=True)
     response = client.get("/skin/api/orders/model-stock?order_type=print")
@@ -628,10 +606,9 @@ def test_cute_kit_costs_thirty_dollars_with_flat_shipping(mock_clone, client, db
     assert kit == {"discounted_price": 30.0, "global_discount_bps": 0, "global_discount_version": 0, "model_type": "Cute DIY Kit", "available": True, "price": 30.0, "credits_price": None, "shipping_fee": 10.0, "stock": 300, "kit_specifications": load_kit_spec_migration().CUTE_KIT_SPECIFICATIONS}
     mock_clone.return_value = "orders/cute/skin.png"
     log = GenerationLog(prompt="Cute test", is_public=True, user_id="1", mode="edit", result="test.png", status="success")
-    address = ShippingAddress(recipient_name="Test Recipient", user_id="1", country="US", phone="123456", zip_code="10001", state="NY", city="NYC", detail_address="Test address")
-    db.add_all([log, address])
+    db.add(log)
     db.commit()
-    payload = {"order_type": "print", "model_type": "Cute DIY Kit", "log_id": log.id, "address_id": address.id}
+    payload = {"order_type": "print", "model_type": "Cute DIY Kit", "log_id": log.id}
     response = client.post("/skin/api/orders", json=payload)
     assert response.status_code == 200
     assert (response.json()["price"], response.json()["shipping_fee"], response.json()["total_price"]) == (30, 10, 40)
@@ -672,15 +649,14 @@ def test_cute_price_update_preserves_stock_other_products_and_existing_orders(db
 
 @pytest.fixture()
 def quantity_order(db, monkeypatch):
-    from models import GenerationLog, ShippingAddress
+    from models import GenerationLog
     seed_cute_figure_kit(db, monkeypatch)
     update_cute_figure_kit_price(db, monkeypatch, current=True)
     log = GenerationLog(prompt="Quantity test", is_public=True, user_id="1", mode="edit", result="test.png", status="success")
-    address = ShippingAddress(recipient_name="Test Recipient", user_id="1", country="US", phone="123456", zip_code="10001", state="NY", city="NYC", detail_address="Test address")
-    db.add_all([log, address])
+    db.add(log)
     db.commit()
     monkeypatch.setattr("routers.order.clone_skin_for_order", lambda log, order_id, item_id: f"orders/{order_id}/{item_id}.png")
-    return {"order_type": "print", "model_type": "Cute DIY Kit", "log_id": log.id, "address_id": address.id}
+    return {"order_type": "print", "model_type": "Cute DIY Kit", "log_id": log.id}
 
 
 def test_multiple_kits_have_correct_total_snapshots_and_merged_quantity(client, db, quantity_order):
@@ -872,21 +848,6 @@ def test_kit_spec_migration_preserves_prices_stock_and_historical_orders(monkeyp
         migration.downgrade()
         assert "kit_specifications" not in {column["name"] for column in sa.inspect(connection).get_columns("model_sales_limits")}
     engine.dispose()
-
-
-def test_order_keeps_recipient_snapshot_after_address_edit_and_deletion(client, db, quantity_order):
-    from models import ShippingAddress
-    response = client.post('/api/orders', json=quantity_order)
-    assert response.status_code == 200
-    order_id = response.json()['id']
-    assert response.json()['address']['recipient_name'] == 'Test Recipient'
-    saved = db.query(ShippingAddress).filter_by(id=quantity_order['address_id']).one()
-    saved.recipient_name = 'Changed Recipient'
-    db.commit()
-    assert client.get(f'/api/orders/{order_id}').json()['address']['recipient_name'] == 'Test Recipient'
-    db.delete(saved)
-    db.commit()
-    assert client.get(f'/api/orders/{order_id}').json()['address']['recipient_name'] == 'Test Recipient'
 
 
 @pytest.mark.parametrize("quantity", [1, 2, 10])

@@ -317,26 +317,6 @@ class UserLike(Base):
     
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
-class ShippingAddress(Base):
-    """Shipping address model"""
-    __tablename__ = "shipping_addresses"
-
-    recipient_name = Column(String(300), nullable=False, default="", server_default="")
-
-    id = Column(String(16), primary_key=True, default=generate_base58_id, index=True)
-    user_id = Column(String(16), index=True, nullable=False)
-    country = Column(String(100), nullable=False)
-    phone = Column(String(50), nullable=False)  # Phone with country code prefix
-    zip_code = Column(String(20), nullable=False)
-    state = Column(String(100), nullable=False)
-    city = Column(String(100), nullable=False)
-    detail_address = Column(Text, nullable=False)
-    is_default = Column(Boolean, default=False)
-
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc))
-    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
-
-
 class DigitalCheckout(Base):
     """Durable purchase intent, retained separately from paid orders."""
     __tablename__ = "digital_checkouts"
@@ -363,10 +343,8 @@ class Order(Base):
 
     id = Column(String(16), primary_key=True, default=generate_base58_id, index=True)
     user_id = Column(String(16), index=True, nullable=False)
-    address_id = Column(String(16), index=True, nullable=True) # Shipping address ID (none for subscriptions)
-    address_snapshot = Column(JSON, nullable=True)
+    address_snapshot = Column(JSON(none_as_null=True), nullable=True)
     pro_grant_snapshot = Column(JSON(none_as_null=True))
-    shipping_source = Column(String(20), nullable=False, default="address_book", server_default="address_book")
     checkout_mode = Column(String(20), nullable=False, default="cart", server_default="cart")
     inventory_reserved = Column(Boolean, nullable=False, default=False, server_default="0")
     inventory_reserved_until = Column(DateTime(timezone=True), nullable=True)

@@ -94,10 +94,11 @@ def test_upgrade_wipes_legacy_paypal_orders_while_preserving_addresses(postgres)
     with engine.begin() as conn:
         conn.execute(addresses.insert().values(id="addr-old", user_id="old-user", country="US", phone="123", zip_code="12345", state="CA", city="City", detail_address="Historical address", is_default=True))
         conn.execute(order_table.insert().values(id="order-old", user_id="old-user", address_id="addr-old", order_type="print", status="paid", price=20, shipping_fee=0, total_price=20))
-    migrate(url, "upgrade", "head")
-    with Session(engine) as db:
-        assert db.get(models.Order, "order-old") is None
-        assert db.get(models.ShippingAddress, "addr-old").detail_address == "Historical address"
+    # Verify the Stripe transition at its own revision, before the address book was retired.
+    migrate(url, "upgrade", "d4b81f92a3c7")
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(order_table.c.id).where(order_table.c.id == "order-old")).first() is None
+        assert conn.scalar(sa.select(addresses.c.detail_address).where(addresses.c.id == "addr-old")) == "Historical address"
 
 
 def seed_orders(engine, count):
@@ -112,14 +113,11 @@ def seed_orders(engine, count):
 
 
 def test_concurrent_session_creation_cannot_steal_the_in_flight_hold(postgres, monkeypatch):
-    from test_billing_review_fixes import VALID_US_ADDRESS
-
     engine, _ = postgres
     seed_orders(engine, 1)
     with Session(engine) as db:
         order = db.get(models.Order, "race-0")
         order.stripe_checkout_session_id = None
-        order.address_snapshot = VALID_US_ADDRESS
         db.commit()
     started, release = threading.Event(), threading.Event()
     requests = []
@@ -210,6 +208,14 @@ def test_concurrent_payments_never_oversell_or_double_confirm(postgres, monkeypa
             "currency": "usd",
             "amount_total": 2000,
             "client_reference_id": f"race-{order_idx}",
+            "shipping_address_collection": {"allowed_countries": ["US"]},
+            "collected_information": {"shipping_details": {
+                "name": "Test Recipient", "address": {
+                    "country": "US", "state": "CA", "city": "San Jose",
+                    "line1": "100 Main St", "postal_code": "95131",
+                },
+            }},
+            "customer_details": {"phone": "+14085550100"},
             "metadata": {"kind": "order", "order_id": f"race-{order_idx}"},
             "payment_intent": {
                 "id": f"pi_{order_idx}",
@@ -772,3 +778,33 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch, fini
             assert sorted(row.amount for row in db.query(models.CreditLog)) == [-5, 5]
             assert db.query(models.Pet).count() == 0
             assert db.query(models.PetReferenceImage).count() == 0
+
+
+def test_address_retirement_requires_frozen_orders_and_never_recreates_user_data(postgres):
+    engine, url = postgres
+    migrate(url, "upgrade", "7e20c67bd05e")
+    metadata = sa.MetaData()
+    addresses = sa.Table("shipping_addresses", metadata, autoload_with=engine)
+    orders = sa.Table("orders", metadata, autoload_with=engine)
+    snapshot = dict(country="US", phone="5550100", state="CA", city="City", zip_code="95014",
+                    detail_address="Original street", recipient_name="Original recipient")
+    with engine.begin() as conn:
+        conn.execute(addresses.insert().values(id="saved", user_id="buyer", **{**snapshot, "detail_address": "Moved"}))
+        conn.execute(orders.insert().values(id="purchase", user_id="buyer", address_id="saved",
+                                            order_type="print", status="paid", price=30, shipping_fee=0, total_price=30))
+    with pytest.raises(AssertionError, match="Missing shipping snapshot"):
+        migrate(url, "upgrade", "c6f30da84279")
+    with engine.begin() as conn:
+        assert conn.scalar(sa.select(sa.func.count()).select_from(addresses)) == 1
+        conn.execute(orders.update().where(orders.c.id == "purchase").values(address_snapshot=snapshot))
+    migrate(url, "upgrade", "c6f30da84279")
+    inspector = sa.inspect(engine)
+    assert not inspector.has_table("shipping_addresses")
+    assert {"address_id", "shipping_source"}.isdisjoint(col["name"] for col in inspector.get_columns("orders"))
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(orders.c.address_snapshot).where(orders.c.id == "purchase")) == snapshot
+    migrate(url, "downgrade", "7e20c67bd05e")
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(sa.func.count()).select_from(addresses)) == 0
+        assert conn.scalar(sa.select(orders.c.address_snapshot).where(orders.c.id == "purchase")) == snapshot
+    migrate(url, "upgrade", "head")

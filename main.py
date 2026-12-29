@@ -12,7 +12,6 @@ from database import engine
 import models
 import pet_photo
 from routers import (
-    address,
     figure_admin,
     figure_catalog,
     auth,
@@ -334,7 +333,6 @@ core_routers = [
     collections.router,
     *([pet_photo.router] if pet_photo.enabled() else []),
     pets.router,
-    address.router,
     order.router,
     figure_admin.router,
     figure_catalog.router,

@@ -47,7 +47,6 @@ from order_inventory import (
     release_inventory,
     release_stock_hold,
     reserve_inventory,
-    snapshot_address,
 )
 from order_stickers import sticker_snapshot, visible_publisher_snapshot
 from payment_review import apply_payment_holds, observe_charge_refunds
@@ -61,13 +60,7 @@ from payment_utils import (
 from rate_limit import get_authenticated_or_remote_address, limiter
 from s3_utils import s3_client
 import schemas
-from shipping_address_rules import (
-    ADDRESS_FIELDS,
-    ShippingAddressError,
-    normalize_address,
-    stripe_shipping_address,
-    validate_address,
-)
+from shipping_address_rules import ShippingAddressError, checkout_address, supported_shipping_countries
 from subscription_billing import (
     compute_pro_upgrade_quote,
     create_pro_pass_checkout,
@@ -115,26 +108,6 @@ def _validate_stripe_id(value: str | None, label: str = "Stripe ID") -> str:
     if not value or not _STRIPE_ID_RE.match(value):
         raise HTTPException(status_code=400, detail=f"Invalid {label}")
     return value
-
-
-def _stripe_shipping_for_order(order: models.Order) -> dict:
-    try:
-        return stripe_shipping_address(order.address_snapshot)
-    except ShippingAddressError as exc:
-        if "recipient_name" in exc.fields:
-            message = "This order needs a recipient name. Please recreate it using a complete US shipping address."
-        elif exc.fields.get("country") == "country_unsupported":
-            message = "Physical figure orders currently ship to United States (US) addresses only under DDP."
-        else:
-            message = str(exc)
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "invalid_shipping_address",
-                "message": message,
-                "fields": exc.fields,
-            },
-        )
 
 
 def _validate_stripe_session_for_order(order: models.Order, payload: dict) -> None:
@@ -215,13 +188,7 @@ def order_response(db, order):
     data = schemas.OrderResponse.model_validate(order)
     data.global_discount_amount = float(discount_amount(order.price, order.global_discount_bps))
     if isinstance(order.address_snapshot, dict):
-        snap = {
-            "id": order.address_id or "snapshot",
-            "user_id": order.user_id,
-            "is_default": False,
-            **order.address_snapshot,
-        }
-        data.address = schemas.ShippingAddressResponse.model_validate(snap)
+        data.address = schemas.OrderShippingAddress.model_validate(order.address_snapshot)
     else:
         data.address = None
     data.items = presign_order_items(db, db.query(models.OrderItem).filter_by(order_id=order.id).all())
@@ -288,6 +255,12 @@ def complete_order_payment(db, order: models.Order, session_id: Optional[str]):
 
 def _record_order_payment(db, order, payload):
     """Validate a provider response while holding the pending order lock."""
+    # A webhook can settle the order while a cart edit is expiring Checkout.
+    # Recheck before changing either the frozen address or stock allocation.
+    if order.status in _TERMINAL_OR_SETTLED_ORDER_STATUSES:
+        return order
+    if order.status != "pending_payment":
+        raise HTTPException(status_code=400, detail="Order is not in pending payment status")
     _validate_stripe_session_for_order(order, payload)
     if payload.get("payment_status") != "paid":
         raise HTTPException(status_code=400, detail="Stripe payment is not completed")
@@ -300,7 +273,17 @@ def _record_order_payment(db, order, payload):
     is_partial_refund = (not is_full_refund) and amount_refunded > 0
     is_disputed = bool(charge.get("disputed"))
 
-    if is_full_refund or is_disputed or is_partial_refund or pending_refund:
+    if order.order_type == "print":
+        try:
+            order.address_snapshot = checkout_address(payload)
+        except ShippingAddressError as exc:
+            # Keep the verified payment visible for manual review or refund.
+            # Do not log personal data or retry an invalid address as a failed payment.
+            order.address_snapshot = None
+            logger.warning("Order %s needs shipping review (%s)", order.id, sorted(exc.fields))
+
+    missing_address = order.order_type == "print" and order.address_snapshot is None
+    if is_full_refund or is_disputed or is_partial_refund or pending_refund or missing_address:
         order.stripe_payment_intent_id = pi_id
         order.stripe_charge_id = charge_id
         order.paid_at = order.paid_at or datetime.datetime.now(timezone.utc)
@@ -320,7 +303,7 @@ def _record_order_payment(db, order, payload):
             order.status = "paid"
             if order.order_type == "print":
                 order.figure_review_status = "pending"
-                order.goods_status = "awaiting_stock"
+                order.goods_status = "awaiting_address" if missing_address else "awaiting_stock"
             order.payment_review_state = {
                 **(order.payment_review_state or {}),
                 "unresolved_dispute": is_disputed,
@@ -584,27 +567,6 @@ def create_order(
         if use_credits
         else current_discount(db, req.global_discount_version)
     )
-    if not req.address_id:
-        raise HTTPException(status_code=400, detail="A saved US shipping address is required")
-    address = (
-        db.query(models.ShippingAddress)
-        .filter(
-            models.ShippingAddress.id == req.address_id,
-            models.ShippingAddress.user_id == current_user.id,
-        )
-        .first()
-    )
-    if not address:
-        raise HTTPException(status_code=400, detail="Invalid shipping address or address does not belong to you")
-    try:
-        shipping_fields = validate_address({key: getattr(address, key) for key in ADDRESS_FIELDS})
-    except ShippingAddressError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail)
-    address_snapshot_payload = {
-        **schemas.ShippingAddressResponse.model_validate(address).model_dump(mode="json"),
-        **shipping_fields,
-    }
-
     limit_cfg = (
         db.query(models.ModelSalesLimit)
         .filter(
@@ -682,8 +644,6 @@ def create_order(
             db.query(models.Order)
             .filter(
                 models.Order.user_id == current_user.id,
-                models.Order.address_id == req.address_id,
-                models.Order.shipping_source == "address_book",
                 models.Order.checkout_mode == "cart",
                 models.Order.payment_method == req.payment_method,
                 models.Order.status == "pending_payment",
@@ -703,8 +663,6 @@ def create_order(
                 and candidate.global_discount_version == promotion["version"]
                 and _money(candidate.shipping_fee) == _money(shipping_fee)
                 and not (candidate.global_discount_bps and candidate.stripe_checkout_session_id)
-                and candidate.address_snapshot
-                and normalize_address(candidate.address_snapshot) == shipping_fields
             ),
             None,
         )
@@ -862,13 +820,10 @@ def create_order(
             order = models.Order(
                 id=target_order_id,
                 user_id=locked_user.id,
-                address_id=req.address_id,
-                shipping_source="address_book",
                 checkout_mode=req.checkout_mode,
                 payment_method=req.payment_method,
                 credits_charged=credits_needed,
                 credits_refunded=False,
-                address_snapshot=address_snapshot_payload,
                 order_type="print",
                 status="pending_payment",
                 price=added_price,
@@ -1349,8 +1304,18 @@ def create_order_checkout_session(
                     "message": "Payment confirmation is pending",
                 },
             )
+        elif (
+            not existing_session.get("shipping_address_collection")
+            or not (existing_session.get("phone_number_collection") or {}).get("enabled")
+        ):
+            # Never resume a session missing the required delivery fields.
+            # Confirm expiration before allowing a replacement charge.
+            try:
+                expire_order_checkout(SimpleNamespace(stripe_checkout_session_id=existing_session_id))
+            except CheckoutAlreadyPaid:
+                return {"id": existing_session_id, "status": "PAID", "checkout_url": None}
         else:
-            # Resume open session: lock user + order, validate shipping, ensure/refresh hold (+30m), commit.
+            # Resume open session: lock user + order, ensure/refresh hold (+30m), commit.
             try:
                 _lock_writable_user(db, current_user.id)
                 order = lock_order(db, id, current_user.id)
@@ -1375,8 +1340,6 @@ def create_order_checkout_session(
                             "message": "Checkout session was updated concurrently; please retry.",
                         },
                     )
-                snapshot_address(db, order)
-                _stripe_shipping_for_order(order)
                 reserve_inventory(db, order, refresh_hold=True)
                 db.commit()
             except HTTPException:
@@ -1406,7 +1369,7 @@ def create_order_checkout_session(
         checkout_cancelled="1",
     )
 
-    # Phase 2: Short local DB transaction — lock user + order, validate shipping,
+    # Phase 2: Short local DB transaction — lock user + order,
     # reserve/refresh inventory (+30m), and COMMIT to release the global ModelSalesLimit lock
     # BEFORE calling Stripe. Because inventory_reserved=True is now committed, concurrent
     # account freeze/deletion is blocked while Stripe creation is in flight.
@@ -1446,8 +1409,6 @@ def create_order_checkout_session(
                 started = started.replace(tzinfo=timezone.utc)
             if started > datetime.datetime.now(timezone.utc) - datetime.timedelta(minutes=2):
                 raise HTTPException(409, detail={"code": "payment_pending", "message": "Checkout is being created"})
-        snapshot_address(db, order)
-        shipping_payload = _stripe_shipping_for_order(order)
         was_reserved = bool(order.inventory_reserved)
         reserve_inventory(db, order, refresh_hold=True)
         attempt_id = uuid.uuid4().hex
@@ -1478,7 +1439,6 @@ def create_order_checkout_session(
             "order_id": order_id,
             "user_id": order_user_id,
         },
-        "shipping": shipping_payload,
     }
     idempotency_key = f"order-checkout:{order_id}:{attempt_id}"
 
@@ -1528,6 +1488,8 @@ def create_order_checkout_session(
                 "user_id": order_user_id,
             },
             payment_intent_data=pi_data,
+            shipping_address_collection={"allowed_countries": sorted(supported_shipping_countries())},
+            phone_number_collection={"enabled": True},
             idempotency_key=idempotency_key,
         )
         created_id = created_session.get("id") if isinstance(created_session, dict) else None
@@ -1561,7 +1523,6 @@ def create_order_checkout_session(
             or _order_cents(order.total_price) != expected_cents
             or created_session.get("amount_total", expected_cents) != expected_cents
             or _build_order_stripe_line_items(db, order) != line_items
-            or _stripe_shipping_for_order(order) != shipping_payload
         ):
             raise HTTPException(
                 status_code=409,
@@ -1570,6 +1531,7 @@ def create_order_checkout_session(
                     "message": "Cart changed during checkout. Refresh and try again.",
                 },
             )
+        order.address_snapshot = None
         order.stripe_checkout_session_id = created_id
         order.checkout_attempt_id = None
         if order.inventory_reserved and not order.capture_started:

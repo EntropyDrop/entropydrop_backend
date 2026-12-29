@@ -259,6 +259,7 @@ def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client,
     assert body["cycles"] == 3
     assert captured["form"]["mode"] == "payment"
     assert captured["form"]["billing_address_collection"] == "required"
+    assert not any(k.startswith(("shipping_address_collection", "phone_number_collection")) for k in captured["form"])
     assert captured["form"]["consent_collection[terms_of_service]"] == "required"
     assert captured["form"]["line_items[0][price_data][unit_amount]"] == "2100"
     assert captured["form"]["metadata[cycles]"] == "3"
@@ -661,18 +662,7 @@ def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, d
         result="generations/fig.png",
         prompt="Hero",
     )
-    address = models.ShippingAddress(
-        recipient_name="Alex Buyer",
-        user_id=user.id,
-        country="US",
-        phone="+14155550100",
-        zip_code="94107",
-        state="CA",
-        city="San Francisco",
-        detail_address="100 Main St",
-        is_default=True,
-    )
-    db.add_all([kit, skin_log, address])
+    db.add_all([kit, skin_log])
     db.commit()
 
     monkeypatch.setattr(order_router, "clone_skin_for_order", lambda *a, **kw: "orders/fig/skin.png")
@@ -684,7 +674,6 @@ def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, d
         "checkout_mode": "buy_now",
         "model_type": "Cute DIY Kit",
         "log_id": skin_log.id,
-        "address_id": address.id,
         "quantity": 1,
     }
 
@@ -712,8 +701,6 @@ def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, d
     # 2. Legacy credits-redeemed orders already in DB still support cancellation & admin-rejection refund idempotently
     legacy_unpaid = models.Order(
         user_id=user.id,
-        address_id=address.id,
-        shipping_source="address_book",
         checkout_mode="buy_now",
         order_type="print",
         payment_method="credits",
@@ -736,8 +723,6 @@ def test_pro_only_figure_credit_redemption_cancel_and_rejection_refund(client, d
 
     order2 = models.Order(
         user_id=user.id,
-        address_id=address.id,
-        shipping_source="address_book",
         checkout_mode="buy_now",
         order_type="print",
         payment_method="credits",

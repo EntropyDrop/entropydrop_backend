@@ -83,9 +83,9 @@ Old assets stay available to tabs running the previous version.
 - Revision `d4b81f92a3c7` switches the entire payment, subscription, refund, and public ledger stack from PayPal to Stripe, retires creator referral promo codes and creator payouts, and restricts physical figure fulfillment to US-only DDP (`SUPPORTED_SHIPPING_COUNTRIES=US`).
 - Keep real credentials in your deployment secret manager or local `.env` files.
 - Do not commit `.env`, `.env.prod`, private keys, virtualenvs, coverage output, or deployment scripts with environment-specific details.
-- Run migrations with `alembic upgrade head` before starting new API versions.
+- Run additive migrations before starting new API versions. For the address book removal, start at revision `7e20c67bd05e`, back up the database, then roll out the new background and API tasks. Drain all previous tasks before running `alembic upgrade c6f30da84279`. It drops the saved addresses and the obsolete order fields. Check the existing order snapshots first. For a rollback to the previous services, downgrade the schema to `7e20c67bd05e` first. Downgrade restores empty structures, and only a backup can restore saved addresses.
 - Print checkout reserves stock for 30 minutes. An uncertain confirmation keeps its stock hold until Stripe reconciliation; do not manually release those holds. The background worker reconciles payments every minute. Paid orders without available stock enter fulfillment review with goods_status set to awaiting_stock. Approval allocates every item in one transaction. Rejection refunds the order without adding unallocated stock.
-- Shipping addresses are copied into orders from the user's saved US address book (`shipping_source: address_book`).
+- Stripe Checkout collects shipping details for physical orders only. Pending carts need no address.
 - Skin visibility is chosen at creation and cannot be changed afterward.
   There are no public-to-private or private-to-public conversion endpoints.
 - Public skin deletion requires `AWS_CLOUDFRONT_DISTRIBUTION_ID` when
@@ -285,9 +285,11 @@ order totals or skin files. Apply migrations before enabling the new API.
 
 The active CUTE-10cm kit catalog is installed by `a9c64e280fb1`: approximately 10 × 6.7 × 4.1 cm, one pre-cut sticker sheet, six printed body parts, one long joint and four short joints. It uses no PTFE tubes. Existing order specifications and sticker snapshots retain the model purchased.
 
-### US DDP shipping address selection
+### US DDP shipping with Stripe Checkout
 
-Figure orders ship from Shanghai, China under Delivered Duty Paid (DDP — customs clearance and US import duties included) exclusively to United States (`US`) destinations (`SUPPORTED_SHIPPING_COUNTRIES=US`). Figure checkout requires a validated US address from the buyer's saved address book (`shipping_source: address_book`), snapshotted into the order at creation and sent to Stripe on the PaymentIntent shipping payload.
+Figure orders ship from Shanghai, China under Delivered Duty Paid (DDP — customs clearance and US import duties included) exclusively to United States (`US`) destinations (`SUPPORTED_SHIPPING_COUNTRIES=US`). The physical Checkout Session collects a shipping address and telephone number. After verifying the paid session and its charge, the webhook, return handler and reconciliation job use the same code to freeze the recipient, destination and phone in `orders.address_snapshot`. Only shipping information from the verified Checkout Session can supply the destination.
+
+A missing or invalid destination leaves a paid order in `awaiting_address` and releases its inventory hold. Approval, production downloads, printing and shipping are blocked. Check Stripe for the issue and use the rejection and refund flow so the customer can place a corrected order. Do not edit the snapshot or substitute the account's current address.
 
 Buy Now (`checkout_mode: buy_now`) creates a standalone direct order that never merges into shopping carts (`checkout_mode: cart`).
 

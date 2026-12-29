@@ -60,17 +60,23 @@ def street_lines(street):
     return first, rest
 
 
-def validate_address(data, *, require_phone=True, enforce_supported_country=True):
+def validate_address(data):
+    if not isinstance(data, dict):
+        raise ShippingAddressError({'address': 'required'})
+    invalid = {key: 'invalid' for key in ADDRESS_FIELDS
+               if data.get(key) is not None and not isinstance(data[key], str)}
+    if invalid:
+        raise ShippingAddressError(invalid)
     result = normalize_address(data)
     errors = {}
     rule = RULES['countries'].get(result['country'])
-    required_fields = ('recipient_name', 'country', 'detail_address') + (('phone',) if require_phone else ())
+    required_fields = ('recipient_name', 'country', 'detail_address', 'phone')
     for field in required_fields:
         if not result[field]:
             errors[field] = 'required'
     if result['country'] and not rule:
         errors['country'] = 'country_invalid'
-    elif result['country'] and enforce_supported_country and result['country'] not in supported_shipping_countries():
+    elif result['country'] and result['country'] not in supported_shipping_countries():
         errors['country'] = 'country_unsupported'
     for field, limit in RULES['limits'].items():
         if len(result[field]) > limit:
@@ -92,6 +98,33 @@ def validate_address(data, *, require_phone=True, enforce_supported_country=True
     if errors:
         raise ShippingAddressError(errors)
     return result
+
+
+def checkout_address(session):
+    """Map verified Checkout shipping fields to an order. Never ship to a billing address."""
+    collected = session.get('collected_information')
+    if collected is not None and not isinstance(collected, dict):
+        raise ShippingAddressError({'shipping_details': 'invalid'})
+    # Stripe moved shipping_details under collected_information in 2025-03-31.basil.
+    shipping = (collected or {}).get('shipping_details', session.get('shipping_details'))
+    customer = session.get('customer_details')
+    if not isinstance(shipping, dict) or not isinstance(customer, dict):
+        raise ShippingAddressError({'shipping_details': 'required'})
+    address = shipping.get('address')
+    if not isinstance(address, dict):
+        raise ShippingAddressError({'address': 'required'})
+    line1, line2 = address.get('line1'), address.get('line2')
+    if not isinstance(line1, str) or not line1.strip() or (line2 is not None and not isinstance(line2, str)):
+        raise ShippingAddressError({'detail_address': 'invalid'})
+    return validate_address({
+        'recipient_name': shipping.get('name'),
+        'country': address.get('country'),
+        'state': address.get('state'),
+        'city': address.get('city'),
+        'zip_code': address.get('postal_code'),
+        'detail_address': '\n'.join(line.strip() for line in (line1, line2) if line and line.strip()),
+        'phone': customer.get('phone'),
+    })
 
 
 def stripe_shipping_address(snapshot):

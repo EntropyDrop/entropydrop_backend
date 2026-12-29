@@ -10,7 +10,8 @@ import models
 import skin_withdrawal
 from main import app
 from routers.order import clone_skin_for_order as original_clone
-from test_order import mock_auth, quantity_order
+from test_order import mock_auth, quantity_order, stripe_order_session_payload
+from test_billing_review_fixes import VALID_US_ADDRESS
 
 pytestmark = pytest.mark.usefixtures("mock_auth")
 
@@ -46,7 +47,7 @@ def test_private_order_copy_and_sticker_survive_source_withdrawal_and_profile_re
     response = client.post("/api/orders", json={**quantity_order, "quantity": 2, "sticker_language": "zh-hans", "sticker_snapshot": {"publisher_name": "Forged"}})
     assert response.status_code == 200
     data = response.json()
-    saved_address = deepcopy(data["address"])
+    assert data["address"] is None
     saved = deepcopy(data["items"][0]["sticker_snapshot"])
     assert saved["skin_id"] == source.id and saved["skin_name"] == "Original skin title"
     assert saved["publisher_id"] == maker.id and saved["publisher_name"] == "Pixel 制作者"
@@ -65,31 +66,19 @@ def test_private_order_copy_and_sticker_survive_source_withdrawal_and_profile_re
     db.commit()
     db.delete(maker)
     db.commit()
-    address_path = f"/api/addresses/{quantity_order['address_id']}"
-    assert client.put(address_path, json={"recipient_name": "Changed Recipient", "detail_address": "New street"}).status_code == 200
-    assert client.delete(address_path).status_code == 200
-    # Even after all source records disappear, checkout uses the order's saved
-    # recipient/address and production uses its independent files and text.
+    # Checkout and production use the order's independent files and text.
     create_payment = Mock(return_value={"id": "cs_test_saved_source", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_saved_source"})
     monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create_payment)
     payment = client.post(f"/api/orders/{data['id']}/create-checkout-session")
     assert payment.status_code == 200, payment.text
     assert sum(li["price_data"]["unit_amount"] for li in create_payment.call_args.kwargs["line_items"]) == 7000
-    assert create_payment.call_args.kwargs["payment_intent_data"]["shipping"] == {
-        "name": saved_address["recipient_name"],
-        "phone": "123456",
-        "address": {
-            "country": "US",
-            "state": "NY",
-            "city": "NYC",
-            "line1": "Test address",
-            "postal_code": "10001",
-        },
-    }
     order = db.query(models.Order).filter_by(id=data["id"]).one()
-    order.status = "paid"
+    monkeypatch.setattr("routers.order.get_stripe_checkout_session_api", Mock(return_value=stripe_order_session_payload(order)))
+    paid = client.post(f"/api/orders/{order.id}/pay", json={"session_id": order.stripe_checkout_session_id})
+    assert paid.status_code == 200, paid.text
+    saved_address = paid.json()["address"]
+    assert saved_address["recipient_name"] == "Test Recipient"
     order.figure_review_status = "approved"
-    order.inventory_consumed = True
     db.commit()
     app.dependency_overrides[auth.get_current_admin] = lambda: db.query(models.User).filter_by(id="1").one()
     for item in data["items"]:
@@ -124,10 +113,16 @@ def test_production_source_requires_admin_approval_item_ownership_and_complete_s
     assert client.get(path).status_code == 409
     order = db.query(models.Order).filter_by(id=data["id"]).one()
     order.status = "paid"
+    order.address_snapshot = VALID_US_ADDRESS
     order.figure_review_status = "approved"
     db.commit()
     assert client.get(path).status_code == 409
     order.inventory_consumed = True
+    order.address_snapshot = None
+    db.commit()
+    blocked = client.get(path)
+    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "invalid_shipping_address"
+    order.address_snapshot = VALID_US_ADDRESS
     db.commit()
     assert client.get(path).status_code == 200
     assert client.get(f"/api/figure/orders/{data['id']}/items/not-an-item/production-source").status_code == 404
@@ -215,6 +210,7 @@ def test_sticker_visibility_uses_purchase_snapshot_even_for_existing_orders(clie
     item.sticker_snapshot = legacy
     order = db.query(models.Order).filter_by(id=data["id"]).one()
     order.status = "paid"
+    order.address_snapshot = VALID_US_ADDRESS
     order.figure_review_status = "approved"
     order.inventory_consumed = True
     db.delete(source)

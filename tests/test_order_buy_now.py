@@ -15,19 +15,19 @@ pytestmark = pytest.mark.usefixtures("mock_auth")
 
 
 def test_direct_purchase_is_separate_from_cart_before_and_after_checkout(client, db, quantity_order, monkeypatch):
-    request = {**quantity_order, "shipping_source": "address_book"}
-    cart = client.post("/api/orders", json={**request, "quantity": 2}).json()
-    direct_response = client.post("/api/orders", json={**request, "quantity": 3, "checkout_mode": "buy_now"})
+    cart = client.post("/api/orders", json={**quantity_order, "quantity": 2}).json()
+    direct_response = client.post("/api/orders", json={**quantity_order, "quantity": 3, "checkout_mode": "buy_now"})
     assert direct_response.status_code == 200, direct_response.text
     direct = direct_response.json()
     assert direct["id"] != cart["id"]
+    assert direct["address"] is None and cart["address"] is None
     assert direct["checkout_mode"] == "buy_now" and cart["checkout_mode"] == "cart"
     assert len(direct["items"]) == 3 and direct["total_price"] == 100
     create = Mock(return_value={"id": "cs_test_direct_1", "status": "open", "url": "https://checkout.stripe.com/c/pay/cs_test_direct_1"})
     monkeypatch.setattr("routers.order.create_stripe_checkout_session_api", create)
     assert client.post(f"/api/orders/{direct['id']}/create-checkout-session").status_code == 200
     assert sum(li["price_data"]["unit_amount"] for li in create.call_args.kwargs["line_items"]) == 10000
-    added = client.post("/api/orders", json=request).json()
+    added = client.post("/api/orders", json=quantity_order).json()
     assert added["id"] == cart["id"] and len(added["items"]) == 3
     unchanged = client.get(f"/api/orders/{direct['id']}").json()
     assert len(unchanged["items"]) == 3 and unchanged["total_price"] == 100
@@ -46,10 +46,8 @@ def test_cart_creation_does_not_reuse_an_earlier_direct_purchase(client, db, qua
     assert all(order.total_price == 40 for order in db.query(models.Order))
 
 
-def test_invalid_mode_and_incomplete_address_cannot_create_a_direct_purchase(client, db, quantity_order):
+def test_invalid_mode_cannot_create_a_direct_purchase(client, db, quantity_order):
     assert client.post("/api/orders", json={**quantity_order, "checkout_mode": "unknown"}).status_code == 422
-    assert client.post("/api/orders", json={**quantity_order, "shipping_source": "paypal"}).status_code == 422
-    assert client.post("/api/orders", json={**quantity_order, "address_id": None, "checkout_mode": "buy_now"}).status_code == 400
     assert db.query(models.Order).count() == 0
 
 

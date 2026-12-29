@@ -1,5 +1,5 @@
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
 from typing import Annotated, Optional, List, Literal
 from datetime import datetime
 
@@ -129,49 +129,18 @@ class PaginatedCollections(BaseModel):
 class LogNameUpdateRequest(BaseModel):
     name: str = Field(..., max_length=100)
 
-class ShippingAddressBase(BaseModel):
-    # Empty is retained only for reading historical addresses and order snapshots.
-    recipient_name: str = Field("", max_length=300)
+class OrderShippingAddress(BaseModel):
+    recipient_name: str = Field(..., max_length=300)
     country: str = Field(..., max_length=100)
     phone: str = Field(..., max_length=50)
     zip_code: str = Field(..., max_length=20)
     state: str = Field(..., max_length=100)
     city: str = Field(..., max_length=100)
     detail_address: str = Field(..., max_length=1000)
-    is_default: Optional[bool] = False
 
-class ShippingAddressCreate(ShippingAddressBase):
-    is_default: bool = False
-
-class ShippingAddressUpdate(BaseModel):
-    recipient_name: Optional[str] = Field(None, max_length=300)
-    country: Optional[str] = Field(None, max_length=100)
-    phone: Optional[str] = Field(None, max_length=50)
-    zip_code: Optional[str] = Field(None, max_length=20)
-    state: Optional[str] = Field(None, max_length=100)
-    city: Optional[str] = Field(None, max_length=100)
-    detail_address: Optional[str] = Field(None, max_length=1000)
-    is_default: Optional[bool] = None
-
-    @field_validator("is_default")
-    @classmethod
-    def reject_null_is_default(cls, value: Optional[bool]) -> bool:
-        if value is None:
-            raise ValueError("is_default cannot be null")
-        return value
-
-class ShippingAddressResponse(ShippingAddressBase):
-    id: str
-    user_id: str
-
-    model_config = ConfigDict(from_attributes=True)
-
-from datetime import datetime
 
 class OrderBase(BaseModel):
     checkout_mode: Literal["cart", "buy_now"] = "cart"
-    shipping_source: Literal["address_book"] = "address_book"
-    address_id: Optional[str] = None
     order_type: str = Field("print", max_length=20) # 'print', 'subscription'
     model_config = ConfigDict(protected_namespaces=())
 
@@ -257,7 +226,7 @@ class OrderResponse(OrderBase):
     created_at: datetime
     paid_at: Optional[datetime] = None
     items: List[OrderItemResponse] = []
-    address: Optional[ShippingAddressResponse] = None
+    address: Optional[OrderShippingAddress] = None
     stripe_checkout_session_id: Optional[str] = None
     stripe_payment_intent_id: Optional[str] = None
     goods_status: Optional[str] = None

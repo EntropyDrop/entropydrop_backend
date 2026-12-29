@@ -18,13 +18,13 @@ from conftest import TestingSessionLocal
 import models
 from pipeline_registry import SKING_DDJ_V131
 from routers import figure_admin, forum, generate, order as orders
-from test_billing_review_fixes import VALID_US_ADDRESS, billing_env
+from test_billing_review_fixes import billing_env
 from test_core_review_fixes import ListFakeRedis
 
 
 def _order_body(env):
     return dict(order_type="print", model_type=env["product"].model_type,
-                log_id=env["log"].id, address_id=env["address"].id)
+                log_id=env["log"].id)
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -66,7 +66,7 @@ def test_checkout_binding_error_only_expires_an_unpublished_session(db, client, 
 def test_repriced_checkout_cannot_publish_a_link_or_release_newer_inventory(db, client, billing_env, monkeypatch, late_error):
     cart = models.Order(
         id="cart", user_id=billing_env["user"].id, status="pending_payment", order_type="print",
-        price=30, total_price=30, address_snapshot=VALID_US_ADDRESS,
+        price=30, total_price=30,
     )
     db.add(cart)
     db.flush()

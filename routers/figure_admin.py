@@ -18,7 +18,7 @@ from order_stickers import visible_publisher_snapshot
 from payment_utils import update_stripe_payment_intent_shipping_api
 from routers.order import order_response, presign_order_items
 import schemas
-from shipping_address_rules import stripe_shipping_address
+from shipping_address_rules import ShippingAddressError, stripe_shipping_address, validate_address
 
 router = APIRouter(
     prefix="/api/figure/orders",
@@ -64,6 +64,13 @@ def figure_order(db, order_id):
     if order.order_type != "print":
         raise HTTPException(404, "Figure order not found")
     return order
+
+
+def require_shipping_address(order):
+    try:
+        validate_address(order.address_snapshot)
+    except ShippingAddressError as exc:
+        raise HTTPException(409, detail=exc.detail) from exc
 
 
 def admin_response(db, order):
@@ -190,6 +197,8 @@ def review_order(
         return admin_response(db, order)
     if order.status != "paid" or order.refund_status or (order.figure_review_status not in (None, "pending") and not unallocated):
         raise HTTPException(409, "Only paid orders awaiting review can be reviewed")
+    if target == "approved":
+        require_shipping_address(order)
     if target == "approved" and not order.inventory_consumed:
         if not quantities(db, order):
             raise HTTPException(409, "No order items to allocate")
@@ -230,11 +239,7 @@ def _sync_tracking_to_stripe(order: models.Order) -> None:
     if not order.stripe_payment_intent_id:
         return
     try:
-        shipping_payload = (
-            stripe_shipping_address(order.address_snapshot)
-            if order.address_snapshot
-            else {"name": "Customer", "address": {"country": "US"}}
-        )
+        shipping_payload = stripe_shipping_address(order.address_snapshot)
         shipping_payload["tracking_number"] = order.tracking_number
         if order.shipping_carrier:
             shipping_payload["carrier"] = order.shipping_carrier
@@ -258,6 +263,8 @@ def update_fulfillment(order_id: str, req: FulfillmentRequest, db: Session = Dep
         raise HTTPException(409, "Human approval is required before production or shipment")
     if order.goods_status == req.stage:
         return admin_response(db, order)
+    if req.stage in ("printing", "shipping"):
+        require_shipping_address(order)
     sync_stripe_tracking = False
     if req.stage == "printing" and order.status == "paid" and order.goods_status == "preparing":
         if not order.inventory_consumed:
@@ -292,6 +299,7 @@ def production_source(order_id: str, item_id: str, db: Session = Depends(get_db)
         raise HTTPException(409, "An approved paid order is required for production")
     if not order.inventory_consumed:
         raise HTTPException(409, "Inventory must be allocated before production")
+    require_shipping_address(order)
     item = db.query(models.OrderItem).filter_by(id=item_id, order_id=order.id).first()
     if not item:
         raise HTTPException(404, "Order item not found")

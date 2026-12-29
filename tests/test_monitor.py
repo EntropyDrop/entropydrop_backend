@@ -692,24 +692,14 @@ def test_delete_user_by_email_admin_success(mock_add_task, client, db):
         collection_id=collection.id,
         log_id=log.id
     )
-    shipping = models.ShippingAddress(
-        id="SA_T_DEL_00000001",
-        user_id=target_user.id,
-        country="US",
-        phone="123456",
-        zip_code="10001",
-        state="NY",
-        city="NYC",
-        detail_address="123 St"
-    )
     order = models.Order(
         id="ORD_T_DEL_0000001",
         user_id=target_user.id,
+        address_snapshot={"recipient_name": "Test Recipient", "phone": "123456"},
         price=10.0,
         total_price=10.0
     )
     db.add(col_item)
-    db.add(shipping)
     db.add(order)
     db.commit()
 
@@ -752,7 +742,6 @@ def test_delete_user_by_email_admin_success(mock_add_task, client, db):
     assert db.query(models.GenerationLog).filter(models.GenerationLog.user_id == target_user_id).count() == 0
     assert db.query(models.Collection).filter(models.Collection.user_id == target_user_id).count() == 0
     assert db.query(models.CollectionItem).filter(models.CollectionItem.id == col_item_id).count() == 0
-    assert db.query(models.ShippingAddress).filter(models.ShippingAddress.user_id == target_user_id).count() == 0
     assert db.query(models.Order).filter(models.Order.user_id == target_user_id).count() == 0
     assert db.query(models.OrderItem).filter(models.OrderItem.id == order_item_id).count() == 0
 
