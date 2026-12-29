@@ -323,6 +323,59 @@ def test_concurrent_checkout_return_and_webhook_fulfill_once(postgres, monkeypat
                 assert datetime.fromisoformat(results[0]["pro_credit_next_grant_at"]) == expiry
 
 
+def test_upgrade_return_webhook_and_cycle_worker_share_one_top_up(postgres, monkeypatch):
+    from test_digital_checkout import paid_session
+    from test_pro_pass_and_risk_webhooks import _paid_pro_pass_session
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+
+    class Clock(datetime):
+        at = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at.astimezone(tz) if tz else cls.at.replace(tzinfo=None)
+
+    monkeypatch.setattr(subscription_billing, "datetime", Clock)
+    monkeypatch.setattr(subscription_billing.generation_priority, "sync_after_payment", lambda *args: None)
+    monkeypatch.setattr(subscription_billing.payment_utils, "create_stripe_checkout_session_api",
+                        lambda **kw: {"id": "cs_recovery", "url": "https://checkout.example.test"})
+    with Session(engine, autoflush=False) as db:
+        subscription_billing.fulfill_stripe_pro_session(db, _paid_pro_pass_session(
+            "cs_initial", user_id="race-user", duration_days=93, paid_at=start,
+        ))
+        Clock.at = start + timedelta(days=31, seconds=-1)
+        quote = subscription_billing.create_pro_pass_checkout(db, "race-user", "pro_max", action="upgrade")
+        assert (quote["amount_cents"], quote["credits"]) == (2200, 1)
+        session = paid_session(db.query(models.DigitalCheckout).one().product)
+
+    Clock.at += timedelta(seconds=2)
+    barrier = threading.Barrier(3)
+
+    def settle(source):
+        with Session(engine, autoflush=False) as db:
+            barrier.wait(timeout=5)
+            if source == "worker":
+                user = db.query(models.User).filter_by(id="race-user").with_for_update().one()
+                subscription_billing.award_due_pro_cycle_credits(db, user)
+                db.commit()
+                return
+            return subscription_billing.fulfill_stripe_pro_session(db, session, is_webhook=source == "webhook")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(settle, ("return", "webhook", "worker")))
+    assert sum(bool(result.get("duplicate")) for result in results[:2]) == 1
+    with Session(engine) as db:
+        user = db.get(models.User, "race-user")
+        assert user.pro_level == "pro-max" and user.credits == 401
+        assert sorted(log.amount for log in db.query(models.CreditLog)) == [100, 100, 201]
+        assert user.pro_credit_next_grant_at == start + timedelta(days=62)
+        assert db.query(models.DigitalCheckout).one().state == "fulfilled"
+        assert db.query(models.Order).count() == 2
+
+
 @pytest.mark.parametrize("cycles", [2, 11])
 def test_catchup_rollback_replay_and_login_keep_ledger_in_sync(postgres, cycles):
     engine, _ = postgres

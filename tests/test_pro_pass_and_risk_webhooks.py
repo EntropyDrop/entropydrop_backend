@@ -403,16 +403,18 @@ def test_active_pro_login_processes_due_grant_without_free_reward(client, db, pr
     assert logs.filter_by(action="subscription_grant").one().amount == credits
     assert logs.filter_by(action="monthly_login").one() == prior_reward
 
-    # A Pro visit earlier today must not block the Free reward after expiration.
+    # Expiry restarts the Free clock, even if the previous Free claim is old.
     assert user.last_login_date == now.date()
     user.pro_expires_at = now
     db.commit()
     backend_utils.award_daily_login_credits(db, user)
     backend_utils.award_daily_login_credits(db, user)
     me = client.get("/api/users/me").json()
-    assert me["credits"] == 10 + credits + 10
+    assert me["is_pro"] is False
+    assert me["credits"] == 10 + credits
     assert me["next_monthly_login_days"] == 31
-    assert logs.filter_by(action="monthly_login").count() == 2
+    assert datetime.fromisoformat(me["next_monthly_login_at"]) == now + timedelta(days=31)
+    assert logs.filter_by(action="monthly_login").one() == prior_reward
 
 
 def test_free_login_on_same_day_after_rolling_deadline(db, pro_user, monkeypatch):

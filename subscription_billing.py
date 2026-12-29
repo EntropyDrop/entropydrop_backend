@@ -2,12 +2,14 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 import logging
 import math
 import re
 import uuid
 
 from fastapi import HTTPException
+from sqlalchemy.orm import object_session
 
 import backend_utils
 from account_deletion import ensure_user_writable
@@ -63,6 +65,9 @@ PRO_PASS_CATALOG: dict[tuple[str, int], dict] = {
     }.items()
     for days, amount_cents in prices.items()
 }
+_PLUS_TERMS = {
+    plan["model_type"]: days for (tier, days), plan in PRO_PASS_CATALOG.items() if tier == "pro_plus"
+}
 
 
 def utc(value: datetime | None) -> datetime | None:
@@ -89,8 +94,98 @@ def pro_pass_catalog_response() -> list[dict]:
     return items
 
 
+def _upgrade_spread(days: int) -> int:
+    return (PRO_PASS_CATALOG["pro_max", days]["amount_cents"]
+            - PRO_PASS_CATALOG["pro_plus", days]["amount_cents"])
+
+
+def _days(interval: timedelta) -> Fraction:
+    """Keep partial days exact until the combined price is rounded once."""
+    return Fraction(interval // timedelta(microseconds=1), 86_400_000_000)
+
+
+def _unattributed_upgrade_cents(days: Fraction) -> Fraction:
+    """Preserve the existing continuous curve for time without a priced pass (e.g. admin grants)."""
+    previous_days = previous_spread = 0
+    for term in sorted(_PLUS_TERMS.values()):
+        spread = _upgrade_spread(term)
+        if days <= term:
+            return previous_spread + (days - previous_days) * (spread - previous_spread) / (term - previous_days)
+        previous_days, previous_spread = term, spread
+    return days * previous_spread / previous_days
+
+
+def _plus_purchases(user: models.User) -> list:
+    # Use the same session as the locked user at checkout. A grant queue by
+    # itself cannot identify a pass once its last cycle has started.
+    db = object_session(user) if isinstance(user, models.User) else None
+    if db is None:
+        return []
+    rows = (
+        db.query(models.Order.id, models.Order.pro_grant_snapshot, models.Order.created_at,
+                 models.Order.payment_review_state, models.OrderItem.model_type)
+        .join(models.OrderItem, models.OrderItem.order_id == models.Order.id)
+        .filter(
+            models.Order.user_id == user.id,
+            models.Order.order_type == "subscription",
+            models.Order.status.in_(("paid", "partially_refunded", "refund_pending", "disputed")),
+            models.OrderItem.model_type.in_(list(_PLUS_TERMS)),
+        )
+        .all()
+    )
+    # Old orders can have identical timestamps. Extensions follow the initial
+    # pass, and their pending grant positions preserve their purchase order.
+    positions = {g.get("order_id"): i for i, g in enumerate(user.pro_credit_schedule or [])}
+
+    def term_order(row):
+        snapshot = row.pro_grant_snapshot or {}
+        end = snapshot.get("term_end")
+        anchor = utc(datetime.fromisoformat(end)) if end else utc(row.created_at)
+        return anchor, snapshot.get("kind") == "extension", positions.get(row.id, -1)
+
+    return sorted(rows, key=term_order, reverse=True)
+
+
+def _remaining_upgrade_cents(user: models.User, now: datetime, expiry: datetime) -> int:
+    """Price each paid Plus term independently, including any prepaid extensions."""
+    uncovered = expiry - now
+    total = Fraction(0)
+    cursor = expiry
+    for order in _plus_purchases(user):
+        if (order.payment_review_state or {}).get("pro_reversed"):
+            continue
+        snapshot = order.pro_grant_snapshot or {}
+        duration = _PLUS_TERMS[order.model_type]
+        if "term_end" in snapshot:
+            start = utc(datetime.fromisoformat(snapshot["term_start"]))
+            end = utc(datetime.fromisoformat(snapshot["term_end"]))
+        else:
+            # Work backwards from the known expiry. Paying for an extension
+            # early does not start its term on the day of purchase.
+            end = cursor
+            start = end - timedelta(days=duration)
+            if snapshot.get("kind") != "extension" and utc(order.created_at) < start:
+                break  # An old paid pass must not price a newer manual grant.
+        if end <= now:
+            break
+        overlap = min(end, cursor) - max(start, now)
+        if overlap > timedelta(0):
+            spread = snapshot.get("upgrade_spread_cents")
+            if spread is None:
+                spread = _upgrade_spread(duration)
+            total += _days(overlap) * spread / duration
+            uncovered -= overlap
+            cursor = max(start, now)
+        if cursor <= now or snapshot.get("kind") == "initial":
+            break
+
+    if uncovered:
+        total += _unattributed_upgrade_cents(_days(uncovered))
+    return int(total + Fraction(1, 2))  # Round half up only after summing all terms.
+
+
 def compute_pro_upgrade_quote(user: models.User, *, now: datetime | None = None) -> dict:
-    """Compute fair tier-matched prorated upgrade quote from active Pro-Plus to Pro-Max."""
+    """Quote the original Plus terms at their respective Plus-to-Max price differences."""
     now = utc(now) or datetime.now(timezone.utc)
     expires_at = utc(user.pro_expires_at)
     if not expires_at or expires_at <= now or user.pro_level != "pro-plus":
@@ -100,26 +195,9 @@ def compute_pro_upgrade_quote(user: models.User, *, now: datetime | None = None)
             "reason": "not_active_pro_plus",
         }
 
-    remaining_seconds = (expires_at - now).total_seconds()
-    remaining_days_exact = remaining_seconds / 86400.0
-    remaining_days = max(1, math.ceil(remaining_days_exact))
-
-    # Continuous, strictly monotonic piecewise-linear spread across the exact
-    # catalog anchor points: (0d, $0) -> (31d, $12) -> (93d, $33) -> (372d, $116)
-    # and the 1-year daily spread ($116 / 372d) beyond 372 days.
-    spread_1m = 2000 - 800    # 1200 cents at 31d
-    spread_3m = 5400 - 2100   # 3300 cents at 93d
-    spread_1y = 19200 - 7600  # 11600 cents at 372d
-    if remaining_days_exact <= 31.0:
-        exact_cents = remaining_days_exact * (spread_1m / 31.0)
-    elif remaining_days_exact <= 93.0:
-        exact_cents = spread_1m + (remaining_days_exact - 31.0) * ((spread_3m - spread_1m) / 62.0)
-    elif remaining_days_exact <= 372.0:
-        exact_cents = spread_3m + (remaining_days_exact - 93.0) * ((spread_1y - spread_3m) / 279.0)
-    else:
-        exact_cents = spread_1y + (remaining_days_exact - 372.0) * (spread_1y / 372.0)
-
-    amount_cents = int(round(exact_cents))
+    remaining_days_exact = _days(expires_at - now)
+    remaining_days = math.ceil(remaining_days_exact)
+    amount_cents = _remaining_upgrade_cents(user, now, expires_at)
     if amount_cents < UPGRADE_MIN_CENTS:
         return {
             "eligible": False,
@@ -131,14 +209,8 @@ def compute_pro_upgrade_quote(user: models.User, *, now: datetime | None = None)
 
     next_grant = utc(user.pro_credit_next_grant_at)
     future_cycles = max(0, int(user.pro_credit_grants_remaining or 0))
-    if future_cycles > 0 and next_grant and next_grant > now:
-        current_cycle_remaining_days = min(
-            float(PRO_CYCLE_DAYS),
-            max(0.0, (next_grant - now).total_seconds() / 86400.0),
-        )
-    else:
-        current_cycle_remaining_days = min(float(PRO_CYCLE_DAYS), remaining_days_exact)
-
+    cycle_end = min(next_grant, expires_at) if future_cycles and next_grant and next_grant > now else expires_at
+    current_cycle_remaining_days = min(PRO_CYCLE_DAYS, _days(cycle_end - now))
     immediate_bonus_credits = max(1, round(UPGRADE_CYCLE_CREDITS * current_cycle_remaining_days / PRO_CYCLE_DAYS))
     amount_usd = float((Decimal(amount_cents) / Decimal(100)).quantize(Decimal("0.01")))
     return {
@@ -202,6 +274,43 @@ def _save_cycles(user: models.User, grants: list[dict]) -> None:
     user.pro_credit_next_grant_at = datetime.fromisoformat(grants[0]["at"]) if grants else None
 
 
+def _cycle_key(user_id: str, at: datetime) -> str:
+    return f"pro_cycle:{user_id}:{at.isoformat()}"
+
+
+def _settled_upgrade_cycles(db, user: models.User, quote: dict, now: datetime) -> int | None:
+    """Allow normal Plus grants during checkout only when the ledger proves each one."""
+    expiry = utc(user.pro_expires_at)
+    if (user.pro_level != "pro-plus" or not expiry or expiry <= now
+            or expiry.isoformat() != quote.get("quoted_expiry")):
+        return None
+    try:
+        count = int(quote["quoted_remaining_cycles"])
+        first = quote["quoted_next_grant"]
+        first = utc(datetime.fromisoformat(first)) if first != "none" else None
+    except (KeyError, ValueError, TypeError):
+        return None
+    if count < 0 or bool(count) != bool(first):
+        return None
+
+    cycle = timedelta(days=PRO_CYCLE_DAYS)
+    elapsed = min(count, 1 + (now - first) // cycle) if first and first <= now else 0
+    expected_next = first + elapsed * cycle if elapsed < count else None
+    if (count - elapsed != (user.pro_credit_grants_remaining or 0)
+            or expected_next != utc(user.pro_credit_next_grant_at)):
+        return None
+    if not elapsed:
+        return 0
+
+    # The worker, a profile request, or this very payment may have posted
+    # these grants. Never convert a removed or refunded grant into a top-up.
+    keys = [_cycle_key(user.id, first + i * cycle) for i in range(elapsed)]
+    received = (db.query(models.CreditLog)
+                .filter_by(user_id=user.id, action="subscription_grant", amount=PRO_CYCLE_CREDITS["pro-plus"])
+                .filter(models.CreditLog.idempotency_key.in_(keys)).count())
+    return elapsed if received == elapsed else None
+
+
 def reverse_pro_cycles(db, user: models.User, order: models.Order) -> None:
     """Void only this payment's pending benefits while holding both row locks."""
     review = dict(order.payment_review_state or {})
@@ -252,7 +361,7 @@ def award_due_pro_cycle_credits(
 
         level = grant.get("level") or user.pro_level
         cycle_credits = credits_per_cycle_for_level(level)
-        cycle_key = f"pro_cycle:{user.id}:{grant_at.isoformat()}"
+        cycle_key = _cycle_key(user.id, grant_at)
         granted = backend_utils.award_subscription_credits(
             db,
             user,
@@ -670,15 +779,10 @@ def fulfill_stripe_pro_session(
     amount_usd = float((Decimal(actual_cents) / Decimal(100)).quantize(Decimal("0.01")))
 
     if kind == "pro_upgrade":
+        settled_cycles = 0
         if purchase:
-            expiry = utc(user.pro_expires_at)
-            next_grant = utc(user.pro_credit_next_grant_at)
-            if (
-                user.pro_level != "pro-plus" or not expiry or expiry <= now
-                or expiry.isoformat() != metadata["quoted_expiry"]
-                or str(user.pro_credit_grants_remaining or 0) != metadata["quoted_remaining_cycles"]
-                or (next_grant.isoformat() if next_grant else "none") != metadata["quoted_next_grant"]
-            ):
+            settled_cycles = _settled_upgrade_cycles(db, user, purchase.product, now)
+            if settled_cycles is None:
                 require_review(db, purchase, "upgrade_quote_changed")
         if metadata.get("to_level") != "pro-max":
             raise HTTPException(status_code=400, detail="Unsupported upgrade target")
@@ -689,11 +793,15 @@ def fulfill_stripe_pro_session(
         if upgrade_credits < 0 or upgrade_credits > UPGRADE_CYCLE_CREDITS:
             raise HTTPException(status_code=400, detail="Invalid upgrade credit metadata")
 
+        # Honor the quoted partial cycle, plus the Max-minus-Plus difference
+        # for each subsequent period already paid out at the Plus rate.
+        upgrade_credits += settled_cycles * UPGRADE_CYCLE_CREDITS
         order = models.Order(
             user_id=user.id,
             order_type="subscription",
             pro_grant_snapshot={
                 "kind": "upgrade", "immediate_credits": upgrade_credits,
+                "settled_plus_cycles": settled_cycles,
                 "scheduled_cycles": int(user.pro_credit_grants_remaining or 0),
             },
             status="paid",
@@ -802,13 +910,16 @@ def fulfill_stripe_pro_session(
         )
     )
 
+    base_time = current_exp if is_active else now
+    user.pro_expires_at = base_time + timedelta(days=duration_days)
     order.pro_grant_snapshot = {
         "kind": "extension" if is_same_tier_extension else "initial",
         "immediate_credits": 0 if is_same_tier_extension else plan["bonus_credits_per_cycle"],
         "scheduled_cycles": cycles if is_same_tier_extension else cycles - 1,
+        "term_start": base_time.isoformat(),
+        "term_end": user.pro_expires_at.isoformat(),
+        **({"upgrade_spread_cents": _upgrade_spread(duration_days)} if tier == "pro_plus" else {}),
     }
-    base_time = current_exp if is_active else now
-    user.pro_expires_at = base_time + timedelta(days=duration_days)
     if not (is_active and user.pro_level == "pro-max"):
         user.pro_level = plan["pro_level"]
 

@@ -147,7 +147,7 @@ def _to_utc(dt: datetime.datetime | None) -> datetime.datetime | None:
 
 
 def get_next_monthly_login_info(db: Session, user: models.User) -> tuple[datetime.datetime | None, int]:
-    """Free accounts earn a rolling sign-in reward. Active Pro accounts have no claim date."""
+    """The Free clock starts at the most recent Pro expiry or Free claim."""
     import math
 
     if user.is_pro:
@@ -164,9 +164,15 @@ def get_next_monthly_login_info(db: Session, user: models.User) -> tuple[datetim
         .limit(1)
         .scalar()
     )
-    if not last_claim_at:
+    # Keep the expiry even when the member first returns weeks later. A
+    # first-time Free account has neither timestamp and can claim immediately.
+    anchor = _to_utc(last_claim_at)
+    expiry = _to_utc(user.pro_expires_at)
+    if expiry and expiry <= now_utc and (anchor is None or expiry > anchor):
+        anchor = expiry
+    if anchor is None:
         return now_utc, 0
-    next_at = _to_utc(last_claim_at) + timedelta(days=MONTHLY_LOGIN_INTERVAL_DAYS)
+    next_at = anchor + timedelta(days=MONTHLY_LOGIN_INTERVAL_DAYS)
     if next_at <= now_utc:
         return now_utc, 0
     days_remaining = max(1, math.ceil((next_at - now_utc).total_seconds() / 86400.0))
@@ -192,11 +198,7 @@ def award_daily_login_credits(db: Session, user: models.User, *, recheck_monthly
     # A 31-day deadline can pass between two visits on the same UTC date.
     # Only sign-in and profile requests need to recheck it on ordinary days.
     if user.last_login_date == today_utc and not pro_grant_due:
-        if user.is_pro:
-            return
-        expiry = _to_utc(user.pro_expires_at)
-        expired_today = expiry and expiry.date() == today_utc and expiry <= now_utc
-        if not recheck_monthly and not expired_today:
+        if user.is_pro or not recheck_monthly:
             return
         if get_next_monthly_login_info(db, user)[1] > 0:
             return

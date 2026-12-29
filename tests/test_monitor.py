@@ -631,13 +631,13 @@ def test_daily_login_credits_tier_rewards(client, db):
     db.add(expired_promax_user)
     db.commit()
 
-    # Only Free accounts receive the rolling 31-day login reward.
+    # The expired account is Free again, one day into its new 31-day wait.
     assert get_daily_login_credits(free_user) == 0
     assert get_daily_login_credits(pro_plus_user) == 0
     assert get_daily_login_credits(pro_max_user) == 0
     assert get_daily_login_credits(expired_promax_user) == 0
 
-    for user, reward in [(free_user, 10), (pro_plus_user, 0), (pro_max_user, 0), (expired_promax_user, 10)]:
+    for user, reward in [(free_user, 10), (pro_plus_user, 0), (pro_max_user, 0), (expired_promax_user, 0)]:
         award_daily_login_credits(db, user)
         award_daily_login_credits(db, user)
         db.refresh(user)
