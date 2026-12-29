@@ -1,18 +1,18 @@
 """Stripe REST API v1 client and webhook signature verification."""
 
-import hashlib
-import hmac
 import time
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
+import stripe
 from fastapi import HTTPException
 
 from config import allowed_web_origins, settings
 
 STRIPE_TIMEOUT_SECONDS = 15
 STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300
+STRIPE_API_VERSION = "2026-12-16.endive"
 
 
 class StripeNotConfiguredError(RuntimeError):
@@ -71,6 +71,7 @@ def _stripe_headers(idempotency_key: str | None = None) -> dict[str, str]:
         raise StripeNotConfiguredError("Stripe API key is not configured")
     headers = {
         "Authorization": f"Bearer {api_key}",
+        "Stripe-Version": STRIPE_API_VERSION,
     }
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
@@ -118,6 +119,11 @@ def create_stripe_checkout_session_api(
     shipping_address_collection: dict[str, Any] | None = None,
     phone_number_collection: dict[str, Any] | None = None,
     consent_collection: dict[str, Any] | None = None,
+    automatic_tax: dict[str, Any] | None = None,
+    invoice_creation: dict[str, Any] | None = None,
+    origin_context: str | None = None,
+    integration_identifier: str | None = None,
+    adaptive_pricing: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -146,6 +152,13 @@ def create_stripe_checkout_session_api(
         payload["consent_collection"] = effective_consent
     if payment_intent_data:
         payload["payment_intent_data"] = payment_intent_data
+    for key, option in (
+        ("automatic_tax", automatic_tax), ("invoice_creation", invoice_creation),
+        ("origin_context", origin_context), ("integration_identifier", integration_identifier),
+        ("adaptive_pricing", adaptive_pricing),
+    ):
+        if option is not None:
+            payload[key] = option
 
     response = requests.post(
         f"{_stripe_api_base()}/v1/checkout/sessions",
@@ -282,33 +295,14 @@ def verify_stripe_webhook_signature(
     if not sig_header:
         return False
 
-    timestamp_str = None
-    v1_signatures: list[str] = []
-    for item in sig_header.split(","):
-        part = item.strip()
-        if "=" not in part:
-            continue
-        key, val = part.split("=", 1)
-        if key == "t":
-            timestamp_str = val
-        elif key == "v1" and val:
-            v1_signatures.append(val)
-
-    if not timestamp_str or not v1_signatures:
-        return False
-
     try:
-        timestamp = int(timestamp_str)
-    except ValueError:
+        # The SDK enforces the lower timestamp bound. Reject future timestamps too.
+        fields = [item.strip() for item in sig_header.split(",")]
+        timestamp, = [int(item[2:]) for item in fields if item.startswith("t=")]
+        if tolerance_seconds > 0 and timestamp > int(time.time()) + tolerance_seconds:
+            return False
+        return stripe.WebhookSignature.verify_header(
+            body, ",".join(fields), webhook_secret, tolerance=tolerance_seconds,
+        )
+    except (stripe.SignatureVerificationError, ValueError, TypeError):
         return False
-
-    if tolerance_seconds > 0 and abs(int(time.time()) - timestamp) > tolerance_seconds:
-        return False
-
-    signed_payload = f"{timestamp}.".encode("utf-8") + body
-    expected_sig = hmac.new(
-        webhook_secret.encode("utf-8"),
-        signed_payload,
-        hashlib.sha256,
-    ).hexdigest()
-    return any(hmac.compare_digest(expected_sig, candidate) for candidate in v1_signatures)

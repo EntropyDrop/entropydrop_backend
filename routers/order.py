@@ -1588,10 +1588,13 @@ def get_pro_upgrade_quote(
 def get_payment_status(response: Response):
     """Digital checkout and physical ordering are independently opt-in."""
     response.headers["Cache-Control"] = "no-store"
-    return {
+    status = {
         "payment_enabled": backend_utils.is_payment_enabled(),
         "figure_orders_enabled": backend_utils.is_figure_ordering_enabled(),
     }
+    if status["payment_enabled"] and settings.STRIPE_DIGITAL_TAX_BEHAVIOR != "disabled":
+        status["digital_tax_behavior"] = settings.STRIPE_DIGITAL_TAX_BEHAVIOR
+    return status
 
 
 @router.post("/subscription/create")
@@ -1620,6 +1623,7 @@ def create_subscription(
             return_url=req.return_url,
             expected_amount_cents=req.expected_amount_cents,
             expected_credits=req.expected_credits,
+            request_key=request.headers.get("idempotency-key"),
         )
     except HTTPException:
         db.rollback()

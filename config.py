@@ -1,4 +1,5 @@
 import os
+from typing import Literal
 from ipaddress import ip_address
 from urllib.parse import unquote, urlsplit
 
@@ -131,6 +132,11 @@ class Settings(BaseSettings):
     STRIPE_API_BASE: str = "https://api.stripe.com"
     # Enable after setting the Terms of Service URL in Stripe Dashboard -> Settings -> Public details.
     STRIPE_REQUIRE_TOS_CONSENT: bool = False
+    # Digital products only. Set each product's tax classification before enabling Tax.
+    STRIPE_DIGITAL_TAX_BEHAVIOR: Literal["disabled", "inclusive", "exclusive"] = "disabled"
+    STRIPE_CREDITS_TAX_CODE: str = ""
+    STRIPE_PRO_TAX_CODE: str = ""
+    STRIPE_INVOICE_CREATION_ENABLED: bool = False
 
     # Fulfillment scope (comma-separated ISO-3166-1 alpha-2 country codes)
     SUPPORTED_SHIPPING_COUNTRIES: str = "*"

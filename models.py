@@ -322,11 +322,14 @@ class DigitalCheckout(Base):
     __tablename__ = "digital_checkouts"
     __table_args__ = (
         Index("ix_digital_checkouts_due", "state", "next_check_at"),
+        Index("uq_digital_checkout_attempt", "user_id", "request_key", unique=True),
     )
 
     id = Column(String(32), primary_key=True)
     user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     stripe_checkout_session_id = Column(String(120), unique=True)
+    request_key = Column(String(64))
+    request_snapshot = Column(JSON(none_as_null=True))
     product = Column(JSON, nullable=False)
     creation_params = Column(JSON(none_as_null=True))
     state = Column(String(20), nullable=False)
@@ -335,6 +338,21 @@ class DigitalCheckout(Base):
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(String(64))
     review_history = Column(JSON(none_as_null=True))
+
+
+class StripeWebhookEvent(Base):
+    """Signed event receipt. No raw payload, billing details or hosted URLs."""
+    __tablename__ = "stripe_webhook_events"
+    __table_args__ = (Index("ix_stripe_events_state", "state", "updated_at"),)
+
+    livemode = Column(Boolean, primary_key=True)
+    account = Column(String(120), primary_key=True)
+    event_id = Column(String(120), primary_key=True)
+    event_type = Column(String(100), nullable=False)
+    object_id = Column(String(120))
+    state = Column(String(24), nullable=False)
+    attempts = Column(Integer, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class Order(Base):
@@ -373,6 +391,10 @@ class Order(Base):
     stripe_payment_intent_id = Column(String(120), nullable=True, index=True)
     stripe_charge_id = Column(String(120), nullable=True)
     stripe_refund_id = Column(String(120), nullable=True, unique=True)
+    stripe_tax_cents = Column(Integer)
+    stripe_tax_behavior = Column(String(12))
+    stripe_invoice_id = Column(String(120), unique=True, index=True)
+    stripe_invoice_paid_cents = Column(Integer)
     goods_status = Column(String(50), nullable=True, index=True)
     figure_review_status = Column(String(20), nullable=True, index=True)
     figure_review_reason = Column(Text, nullable=True)

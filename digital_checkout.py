@@ -1,11 +1,15 @@
 """Track digital purchases independently of the browser, webhook and paid orders."""
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 import logging
+import re
 import uuid
 
 from fastapi import HTTPException
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
 from account_deletion import ensure_user_writable
 from config import settings
@@ -17,6 +21,68 @@ import payment_utils
 logger = logging.getLogger(__name__)
 ACTIVE = ("creating", "pending")
 CREATE_RETRY_WINDOW = timedelta(hours=6)
+
+
+@dataclass(frozen=True)
+class CheckoutAttempt:
+    key: str
+    fingerprint: str
+
+
+def checkout_attempt(key, **intent):
+    """Old clients can omit the header. Never forward a client-controlled key to Stripe."""
+    if key is None:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
+        raise HTTPException(400, "Invalid Idempotency-Key")
+    canonical = json.dumps({"currency": "usd", **intent}, sort_keys=True, separators=(",", ":"))
+    return CheckoutAttempt(hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(canonical.encode()).hexdigest())
+
+
+def _attempt_error(code, message):
+    raise HTTPException(409, {"code": code, "message": message})
+
+
+def resume_checkout(db, user_id, attempt):
+    """Serialize lookup and insert on the owner, including the very first request."""
+    if attempt is None:
+        return None
+    owner = db.query(User).filter_by(id=user_id).with_for_update().populate_existing().one_or_none()
+    if not owner:
+        raise HTTPException(404, "User not found")
+    ensure_user_writable(owner)
+    row = db.query(DigitalCheckout).filter_by(user_id=user_id, request_key=attempt.key).one_or_none()
+    if row is None:
+        return None  # keep the user lock through quote validation and the initial insert
+    snapshot = row.request_snapshot or {}
+    if snapshot.get("fingerprint") != attempt.fingerprint:
+        _attempt_error("checkout_conflict", "This checkout attempt is for a different purchase.")
+    session_id, state, product = row.stripe_checkout_session_id, row.state, row.product
+    db.commit()  # never hold the owner lock during provider I/O
+    if state in ("expired", "failed", "refunded", "dispute_lost"):
+        _attempt_error("checkout_closed", "This checkout is closed. Start a new purchase.")
+    if not session_id:
+        _attempt_error("checkout_pending", "The previous checkout is still being verified.")
+    result = {**snapshot["quote"], "session_id": session_id}
+    if state != "pending":
+        return {**result, "checkout_status": state}
+    # A Checkout URL is a bearer capability. Fetch the current URL only for an open session.
+    try:
+        session = payment_utils.get_stripe_checkout_session_api(session_id, expand=["payment_intent"])
+    except (payment_utils.StripeNotConfiguredError, TimeoutError, RequestException) as exc:
+        raise HTTPException(503, "Payment lookup unavailable") from exc
+    meta = session.get("metadata") if isinstance(session, dict) else None
+    if (not isinstance(meta, dict) or session.get("id") != session_id or session.get("mode") != "payment"
+            or any(meta.get(k) != v for k, v in product.items())):
+        raise HTTPException(503, "Checkout session mismatch")
+    if checkout_closed_unpaid(session):
+        close_unpaid_checkout(db, session)
+        _attempt_error("checkout_closed", "This checkout is closed. Start a new purchase.")
+    if session.get("payment_status") == "paid" or session.get("status") == "complete":
+        return {**result, "checkout_status": "complete"}
+    if session.get("status") != "open" or session.get("payment_status") != "unpaid" or not session.get("url"):
+        _attempt_error("checkout_pending", "The previous checkout is still being verified.")
+    return {**result, "checkout_url": session["url"]}
 
 
 def _locked(db, purchase_id):
@@ -40,7 +106,34 @@ def _bind(db, purchase_id, session):
     return session_id
 
 
-def create_tracked_checkout(db, create_session, **params):
+def _configure_digital_session(params, owner):
+    """Freeze all provider options in creation_params before the first POST."""
+    metadata = params["metadata"]
+    params.update(origin_context="web", integration_identifier="hosted_web_0001",
+                  adaptive_pricing={"enabled": False})
+    behavior = settings.STRIPE_DIGITAL_TAX_BEHAVIOR
+    if behavior != "disabled":
+        code = (settings.STRIPE_CREDITS_TAX_CODE if metadata["kind"] == "credits"
+                else settings.STRIPE_PRO_TAX_CODE).strip()
+        if not re.fullmatch(r"txcd_[0-9]{8}", code):
+            raise HTTPException(503, "Digital product tax configuration is incomplete")
+        # Stripe prefers an existing Customer's saved shipping address over a new
+        # billing address. Never let a past physical delivery determine digital tax.
+        params.update(customer=None, customer_email=owner.email, billing_address_collection="required",
+                      automatic_tax={"enabled": True})
+        price = params["line_items"][0]["price_data"]
+        price["tax_behavior"] = behavior
+        price["product_data"]["tax_code"] = code
+        metadata.update(tax_behavior=behavior, tax_code=code)
+    if settings.STRIPE_INVOICE_CREATION_ENABLED:
+        metadata["invoice_requested"] = "true"
+        params["invoice_creation"] = {
+            "enabled": True,
+            "invoice_data": {"metadata": {k: metadata[k] for k in ("purchase_id", "kind")}},
+        }
+
+
+def create_tracked_checkout(db, create_session, *, attempt=None, quote=None, **params):
     """Commit the exact request and its stable key before making the network call."""
     owner = db.get(User, params["metadata"]["user_id"])
     if owner is None:
@@ -49,11 +142,14 @@ def create_tracked_checkout(db, create_session, **params):
     ensure_user_writable(owner)
     purchase_id = uuid.uuid4().hex
     params["metadata"] = dict(params["metadata"], purchase_id=purchase_id)
+    _configure_digital_session(params, owner)
     params["idempotency_key"] = f"digital:{purchase_id}"
     params["consent_collection"] = {"terms_of_service": "required"} if settings.STRIPE_REQUIRE_TOS_CONSENT else {}
     now = datetime.now(timezone.utc)
     db.add(DigitalCheckout(
         id=purchase_id, user_id=owner.id, product=params["metadata"],
+        request_key=attempt.key if attempt else None,
+        request_snapshot={"fingerprint": attempt.fingerprint, "quote": quote} if attempt else None,
         creation_params=params, state="creating", created_at=now,
         next_check_at=now + timedelta(minutes=1),
     ))
@@ -77,6 +173,23 @@ def _finish(db, purchase_id, state, error=None):
         purchase.state = state
         purchase.creation_params = None
         purchase.last_error = error
+    db.commit()
+
+
+def close_unpaid_checkout(db, session):
+    """Apply only an authoritative, terminal nonpayment, including before create returns."""
+    meta = session.get("metadata") or {}
+    if not meta.get("purchase_id") or not checkout_closed_unpaid(session):
+        return
+    purchase = db.get(DigitalCheckout, meta["purchase_id"], with_for_update=True, populate_existing=True)
+    if (not purchase or purchase.stripe_checkout_session_id not in (None, session["id"])
+            or any(meta.get(k) != v for k, v in purchase.product.items())):
+        raise HTTPException(409, "Checkout does not match the recorded purchase")
+    if purchase.state in ACTIVE:
+        purchase.stripe_checkout_session_id = session["id"]
+        purchase.creation_params = None
+        purchase.state = "expired" if session["status"] == "expired" else "failed"
+        purchase.last_error = None if purchase.state == "expired" else "async_payment_failed"
     db.commit()
 
 
@@ -119,6 +232,7 @@ def lock_purchase(db, session, *, dispute_cleared=False):
         not purchase or purchase.stripe_checkout_session_id not in (None, session["id"])
         or purchase.user_id != meta["user_id"]
         or any(meta.get(key) != value for key, value in purchase.product.items())
+        or any(meta.get(k) != purchase.product.get(k) for k in ("tax_behavior", "tax_code", "invoice_requested"))
     ):
         raise HTTPException(409, "Checkout does not match the recorded purchase")
     # A delayed signed event can resolve a previously lost creation response.
@@ -128,8 +242,9 @@ def lock_purchase(db, session, *, dispute_cleared=False):
     elif purchase.state in ("refunded", "dispute_lost") and purchase.review_history:
         raise ReviewRecorded(purchase.state)
     elif purchase.state not in (*ACTIVE, "fulfilled"):
-        if purchase.state == "failed" and purchase.last_error == "no_session_confirmed":
-            # A late payment takes precedence over the operator's earlier negative lookup.
+        if purchase.state in ("expired", "failed"):
+            # Keep a late charge visible after an earlier negative lookup or failed payment.
+            fulfillment_charge(session)
             purchase.stripe_checkout_session_id = session["id"]
             require_review(db, purchase, "late_payment")
         raise HTTPException(409, "Checkout is closed")
@@ -187,7 +302,7 @@ def _check_one(db, purchase_id, now):
             from subscription_billing import fulfill_stripe_pro_session
             fulfill_stripe_pro_session(db, session, expected_user_id=user_id)
     elif checkout_closed_unpaid(session):
-        _finish(db, purchase_id, "expired")
+        close_unpaid_checkout(db, session)
 
 
 def reconcile_digital_checkouts(batch_size=50, *, now=None):

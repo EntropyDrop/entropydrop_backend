@@ -13,7 +13,10 @@ from sqlalchemy.orm import object_session
 
 import backend_utils
 from account_deletion import ensure_user_writable
-from digital_checkout import create_tracked_checkout, lock_purchase, mark_fulfilled, require_review
+from digital_amounts import digital_amounts, requested_invoice_id
+from digital_checkout import (
+    checkout_attempt, create_tracked_checkout, lock_purchase, mark_fulfilled, require_review, resume_checkout,
+)
 import generation_priority
 import models
 import payment_utils
@@ -440,6 +443,7 @@ def create_pro_pass_checkout(
     return_url: str | None = None,
     expected_amount_cents: int | None = None,
     expected_credits: int | None = None,
+    request_key: str | None = None,
 ) -> dict:
     """Create a one-time Stripe Checkout Session for a manual Pro pass or prorated Pro-Max upgrade."""
     user = db.query(models.User).filter_by(id=user_id).with_for_update().populate_existing().first()
@@ -447,9 +451,6 @@ def create_pro_pass_checkout(
         raise HTTPException(status_code=404, detail="User not found")
 
     ensure_user_writable(user)
-    now = datetime.now(timezone.utc)
-    award_due_pro_cycle_credits(db, user, now=now)
-
     success_url = payment_utils.append_checkout_return_params(
         return_url,
         default_path="/pro",
@@ -461,6 +462,15 @@ def create_pro_pass_checkout(
         include_session_id=False,
         checkout_cancelled="1",
     )
+
+    attempt = checkout_attempt(request_key, kind="pro", action=action, tier=tier, duration_days=duration_days,
+                               expected_amount_cents=expected_amount_cents, expected_credits=expected_credits,
+                               success_url=success_url)
+    replay = resume_checkout(db, user_id, attempt)
+    if replay is not None:
+        return replay
+    now = datetime.now(timezone.utc)
+    award_due_pro_cycle_credits(db, user, now=now)
 
     if action == "upgrade":
         if tier != "pro_max":
@@ -491,9 +501,15 @@ def create_pro_pass_checkout(
                 },
             )
         pass_ref = f"pro_upgrade:{user.id}:{remaining_days}d:{uuid.uuid4().hex[:8]}"
+        response_quote = {
+            "action": "upgrade", "tier": "pro_max", "pro_level": "pro-max",
+            "amount_cents": amount_cents, "amount_usd": quote["amount_usd"],
+            "credits": upgrade_credits, "immediate_bonus_credits": upgrade_credits,
+            "remaining_days": remaining_days,
+        }
         try:
             session = create_tracked_checkout(
-                db, payment_utils.create_stripe_checkout_session_api,
+                db, payment_utils.create_stripe_checkout_session_api, attempt=attempt, quote=response_quote,
                 mode="payment",
                 success_url=success_url,
                 cancel_url=cancel_url,
@@ -548,14 +564,7 @@ def create_pro_pass_checkout(
         return {
             "checkout_url": checkout_url,
             "session_id": session_id,
-            "action": "upgrade",
-            "tier": "pro_max",
-            "pro_level": "pro-max",
-            "amount_cents": amount_cents,
-            "amount_usd": quote["amount_usd"],
-            "credits": upgrade_credits,
-            "immediate_bonus_credits": upgrade_credits,
-            "remaining_days": remaining_days,
+            **response_quote,
         }
 
     plan = PRO_PASS_CATALOG.get((tier, int(duration_days)))
@@ -594,16 +603,21 @@ def create_pro_pass_checkout(
             status_code=409,
             detail={
                 "code": "quote_changed",
-                "message": "Upgrade quote changed. Please refresh and try again.",
+                "message": "The membership price or included Credits changed. Review the plan and try again.",
                 "amount_cents": plan["amount_cents"],
                 "credits": immediate_credits,
             },
         )
 
     pass_ref = f"pro_pass:{user.id}:{tier}:{plan['duration_days']}d:{uuid.uuid4().hex[:8]}"
+    response_quote = {
+        "action": "purchase", "tier": tier, "pro_level": plan["pro_level"],
+        "duration_days": plan["duration_days"], "cycles": plan["cycles"],
+        "amount_cents": plan["amount_cents"], "credits": immediate_credits,
+    }
     try:
         session = create_tracked_checkout(
-            db, payment_utils.create_stripe_checkout_session_api,
+            db, payment_utils.create_stripe_checkout_session_api, attempt=attempt, quote=response_quote,
             mode="payment",
             success_url=success_url,
             cancel_url=cancel_url,
@@ -654,13 +668,7 @@ def create_pro_pass_checkout(
     return {
         "checkout_url": checkout_url,
         "session_id": session_id,
-        "action": "purchase",
-        "tier": tier,
-        "pro_level": plan["pro_level"],
-        "duration_days": plan["duration_days"],
-        "cycles": plan["cycles"],
-        "amount_cents": plan["amount_cents"],
-        "credits": immediate_credits,
+        **response_quote,
     }
 
 
@@ -734,14 +742,7 @@ def fulfill_stripe_pro_session(
             raise HTTPException(status_code=400, detail="Subscription checkout was not completed")
         raise HTTPException(status_code=409, detail="Pro pass payment is still processing; retry shortly")
 
-    currency = str(session_payload.get("currency") or "").lower()
-    try:
-        actual_cents = int(session_payload.get("amount_total"))
-        expected_cents = int(metadata.get("amount_cents") or 0)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Invalid Pro pass payment amount")
-    if currency != "usd" or actual_cents <= 0 or actual_cents != expected_cents:
-        raise HTTPException(status_code=400, detail="Stripe payment amount or currency mismatch")
+    amounts = digital_amounts(session_payload)
 
     user = db.query(models.User).filter_by(id=owner_id).with_for_update().populate_existing().first()
     if not user:
@@ -776,7 +777,7 @@ def fulfill_stripe_pro_session(
     award_due_pro_cycle_credits(db, user, now=now)
     pending_cycles = _pending_cycles(db, user)
     pi_id, charge_id, paid_at = _extract_pi_charge_and_paid_at(session_payload)
-    amount_usd = float((Decimal(actual_cents) / Decimal(100)).quantize(Decimal("0.01")))
+    amount_usd = amounts.quoted / 100
 
     if kind == "pro_upgrade":
         settled_cycles = 0
@@ -805,9 +806,9 @@ def fulfill_stripe_pro_session(
                 "scheduled_cycles": int(user.pro_credit_grants_remaining or 0),
             },
             status="paid",
-            price=amount_usd,
+            **amounts.order_fields(),
             shipping_fee=0.0,
-            total_price=amount_usd,
+            stripe_invoice_id=requested_invoice_id(session_payload),
             paid_at=paid_at,
             stripe_checkout_session_id=session_id,
             stripe_payment_intent_id=pi_id,
@@ -870,7 +871,7 @@ def fulfill_stripe_pro_session(
         not plan
         or metadata.get("pro_level") != plan["pro_level"]
         or cycles != plan["cycles"]
-        or actual_cents != plan["amount_cents"]
+        or amounts.quoted != plan["amount_cents"]
     ):
         raise HTTPException(status_code=400, detail="Unsupported Pro pass plan or price mismatch")
 
@@ -887,9 +888,9 @@ def fulfill_stripe_pro_session(
         user_id=user.id,
         order_type="subscription",
         status="paid",
-        price=amount_usd,
+        **amounts.order_fields(),
         shipping_fee=0.0,
-        total_price=amount_usd,
+        stripe_invoice_id=requested_invoice_id(session_payload),
         paid_at=paid_at,
         stripe_checkout_session_id=session_id,
         stripe_payment_intent_id=pi_id,

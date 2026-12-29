@@ -11,7 +11,7 @@ import auth
 import backend_utils
 from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
 from database import get_db
-from digital_checkout import create_tracked_checkout
+from digital_checkout import checkout_attempt, create_tracked_checkout, resume_checkout
 import models
 from payment_utils import (
     StripeNotConfiguredError,
@@ -99,8 +99,14 @@ def purchase_credits(
     purchase_ref = f"credit:{current_user.id}:{credits}:{uuid.uuid4().hex[:8]}"
 
     try:
+        attempt = checkout_attempt(request.headers.get("idempotency-key"), kind="credits",
+                                   amount_cents=amount_cents, success_url=success_url)
+        replay = resume_checkout(db, current_user.id, attempt)
+        if replay is not None:
+            return replay
+        quote = {"amount": whole_dollars, "credits": credits}
         session = create_tracked_checkout(
-            db, create_stripe_checkout_session_api,
+            db, create_stripe_checkout_session_api, attempt=attempt, quote=quote,
             mode="payment",
             success_url=success_url,
             cancel_url=cancel_url,
@@ -141,8 +147,7 @@ def purchase_credits(
         return {
             "session_id": session["id"],
             "checkout_url": checkout_url,
-            "amount": whole_dollars,
-            "credits": credits,
+            **quote,
         }
     except StripeNotConfiguredError:
         raise HTTPException(status_code=503, detail="Payment service is not yet configured")

@@ -13,13 +13,15 @@ import models
 import payment_utils
 from config import settings
 from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
-from digital_checkout import ReviewRecorded
+from digital_checkout import ReviewRecorded, close_unpaid_checkout
+from digital_amounts import digital_amounts, requested_invoice_id, verified_paid_invoice
 from digital_payment_status import fulfillment_charge
 from database import get_db
 from figure_discounts import money
 from figure_orders import notify_order, settle_figure_refund
 from order_inventory import lock_order, release_stock_hold, restore_unshipped_inventory
 from rate_limit import limiter
+from stripe_events import AwaitingOrder, handle_delivery
 from payment_review import apply_payment_holds, observe_charge_refunds, record_dispute, record_refund
 from subscription_billing import fulfill_stripe_pro_session, reverse_pro_cycles
 
@@ -145,7 +147,7 @@ def _handle_charge_refunded(db: Session, resource: dict) -> None:
         db, pi_id=pi_id, charge_id=charge_id, metadata_order_id=meta.get("order_id"),
     )
     if not order_ids:
-        return
+        raise AwaitingOrder()
 
     for order_id in order_ids:
         order, user = _lock_order_and_optional_user(db, order_id)
@@ -192,7 +194,7 @@ def _handle_refund_updated(db: Session, resource: dict) -> None:
         metadata_order_id=meta.get("order_id"),
     )
     if not order_ids:
-        return
+        raise AwaitingOrder()
 
     for order_id in order_ids:
         order, user = _lock_order_and_optional_user(db, order_id)
@@ -234,7 +236,7 @@ def _handle_dispute_event(db: Session, event_type: str, resource: dict) -> None:
         db, pi_id=pi_id, charge_id=charge_id, metadata_order_id=meta.get("order_id"),
     )
     if not order_ids:
-        return
+        raise AwaitingOrder()
 
     for order_id in order_ids:
         order, user = _lock_order_and_optional_user(db, order_id)
@@ -262,7 +264,7 @@ def _handle_dispute_event(db: Session, event_type: str, resource: dict) -> None:
         db.commit()
 
 
-def _current_digital_session(resource):
+def _current_digital_session(resource, *, closing=False):
     session_id = resource.get("id")
     metadata = resource["metadata"]
     if not isinstance(session_id, str) or not STRIPE_SESSION_ID.fullmatch(session_id):
@@ -280,14 +282,60 @@ def _current_digital_session(resource):
     if any(fresh_meta.get(k) != metadata.get(k) for k in ("user_id", "kind", "purchase_id")):
         raise HTTPException(409, "Checkout metadata mismatch")
     if session.get("payment_status") != "paid":
+        if closing:
+            return session
         raise HTTPException(503, "Payment is not settled")
     intent_id, _ = fulfillment_charge(session)
     reference = resource.get("payment_intent")
     if isinstance(reference, dict):
         reference = reference.get("id")
-    if reference != intent_id:
+    if reference != intent_id and not (closing and reference is None):
         raise HTTPException(409, "Payment intent mismatch")
     return session
+
+
+def _record_paid_invoice(db, resource):
+    """Link a post-payment invoice only. An invoice can never grant an entitlement."""
+    metadata = resource.get("metadata") or {}
+    purchase_id, kind = metadata.get("purchase_id"), metadata.get("kind")
+    if not purchase_id or kind not in ("credits", "pro_pass", "pro_upgrade"):
+        return
+    purchase = db.get(models.DigitalCheckout, purchase_id)
+    if not purchase or purchase.product.get("invoice_requested") != "true" or purchase.product.get("kind") != kind:
+        raise HTTPException(409, "Invoice purchase mismatch")
+    session_id, product, owner = purchase.stripe_checkout_session_id, purchase.product, purchase.user_id
+    if not session_id or purchase.state != "fulfilled":
+        raise AwaitingOrder()
+    db.commit()
+    try:
+        session = payment_utils.get_stripe_checkout_session_api(
+            session_id, expand=["payment_intent.latest_charge", "invoice"],
+        )
+    except (payment_utils.StripeNotConfiguredError, TimeoutError, RequestException) as exc:
+        raise HTTPException(503, "Invoice lookup unavailable") from exc
+    invoice = session.get("invoice")
+    if not isinstance(invoice, dict):
+        raise HTTPException(503, "Invoice details unavailable")
+    invoice_id = requested_invoice_id(session)
+    if (session.get("id") != session_id or session.get("mode") != "payment"
+            or session.get("payment_status") != "paid" or not invoice_id or invoice_id != resource.get("id")
+            or any((session.get("metadata") or {}).get(k) != v for k, v in product.items())):
+        raise HTTPException(409, "Invoice does not belong to this checkout")
+    amounts = digital_amounts(session)
+    intent_id, charge = fulfillment_charge(session)
+    if not verified_paid_invoice(session, amounts):
+        raise HTTPException(409, "Invoice amount or state mismatch")
+    order = db.query(models.Order).filter_by(stripe_checkout_session_id=session_id).with_for_update().one_or_none()
+    if not order:
+        raise AwaitingOrder()
+    if (order.user_id != owner or order.order_type != ("credits" if kind == "credits" else "subscription")
+            or order.stripe_invoice_id not in (None, invoice_id) or _order_cents(order) != amounts.total
+            or order.stripe_payment_intent_id != intent_id or order.stripe_charge_id != charge["id"]
+            or order.stripe_tax_cents != amounts.tax or order.stripe_tax_behavior != amounts.behavior):
+        raise HTTPException(409, "Invoice order mismatch")
+    order.stripe_invoice_id = invoice_id
+    order.stripe_invoice_paid_cents = amounts.total
+    # Committed with the event's final outcome.
 
 
 def _process_stripe_webhook(body: bytes, headers: dict, db: Session):
@@ -304,19 +352,30 @@ def _process_stripe_webhook(body: bytes, headers: dict, db: Session):
     except (ValueError, TypeError):
         raise HTTPException(status_code=400, detail="Invalid webhook JSON payload")
 
-    event_type = payload.get("type")
-    resource = ((payload.get("data") or {}).get("object")) or {}
+    if (not isinstance(payload, dict) or not isinstance(payload.get("type"), str)
+            or len(payload["type"]) > 100 or not isinstance(payload.get("data", {}), dict)):
+        raise HTTPException(400, "Invalid webhook event")
+    resource = payload.get("data", {}).get("object", {})
+    if not isinstance(resource, dict) or not isinstance(resource.get("metadata") or {}, dict):
+        raise HTTPException(400, "Invalid webhook resource")
+    return handle_delivery(db, payload, resource, _dispatch_event)
 
-    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+
+def _dispatch_event(db, event_type, resource):
+    closing = event_type in {"checkout.session.async_payment_failed", "checkout.session.expired"}
+    if closing or event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
         mode = resource.get("mode")
         metadata = resource.get("metadata") or {}
         session_id = resource.get("id")
 
         kind = metadata.get("kind")
         if mode == "payment" and kind in ("credits", "pro_pass", "pro_upgrade"):
-            if resource.get("payment_status") != "paid":
+            if not closing and resource.get("payment_status") != "paid":
                 return {"status": "success"}
-            session = _current_digital_session(resource)
+            session = _current_digital_session(resource, closing=closing)
+            if session.get("payment_status") != "paid":
+                close_unpaid_checkout(db, session)
+                return {"status": "success"}
             try:
                 if kind == "credits":
                     fulfill_stripe_credit_session(db, session)
@@ -326,7 +385,7 @@ def _process_stripe_webhook(body: bytes, headers: dict, db: Session):
                 return {"status": outcome.state}
             return {"status": "success"}
 
-        if mode == "payment" and (metadata.get("kind") == "order" or metadata.get("order_id")):
+        if not closing and mode == "payment" and (metadata.get("kind") == "order" or metadata.get("order_id")):
             if resource.get("payment_status") != "paid":
                 return {"status": "success"}
             order_id = metadata.get("order_id") or resource.get("client_reference_id")
@@ -338,6 +397,8 @@ def _process_stripe_webhook(body: bytes, headers: dict, db: Session):
             complete_order_payment(db, order, str(session_id))
             return {"status": "success"}
 
+    elif event_type == "invoice.paid":
+        _record_paid_invoice(db, resource)
     elif event_type == "charge.refunded":
         _handle_charge_refunded(db, resource)
     elif event_type in {"refund.created", "refund.updated", "refund.failed", "charge.refund.updated"}:

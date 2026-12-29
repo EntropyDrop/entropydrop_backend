@@ -6,6 +6,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 
 import models
+from digital_amounts import digital_amounts, requested_invoice_id, verified_paid_invoice
 import payment_utils
 import schemas
 
@@ -76,6 +77,10 @@ def verified_charge(session: dict, total: int):
     _require(isinstance(charge.get("id"), str) and charge["id"].startswith("ch_"))
     _require(charge.get("status") == "succeeded" and charge.get("currency") == "usd")
     _require(_positive_cents(charge.get("amount_captured")) == total)
+    _require(intent.get("currency", "usd") == "usd")
+    for obj, field in ((intent, "amount"), (intent, "amount_received"), (charge, "amount")):
+        if field in obj:
+            _require(_positive_cents(obj[field]) == total)
     return intent_id, charge
 
 
@@ -88,6 +93,15 @@ def fulfillment_charge(session: dict):
         raise HTTPException(503, "Payment charge details are not available")
     _require(session.get("currency") == "usd")
     return verified_charge(session, _positive_cents(session.get("amount_total")))
+
+
+def _hosted_invoice_url(invoice):
+    """Return an ephemeral Stripe URL only in the owner's uncached payment-status response."""
+    url = invoice.get("hosted_invoice_url") if invoice else None
+    prefix = "https://invoice.stripe.com/i/"
+    if isinstance(url, str) and url.startswith(prefix) and len(url) > len(prefix):
+        return url
+    return None
 
 
 def verify_digital_payment(
@@ -107,18 +121,34 @@ def verify_digital_payment(
         _require(order is not None)
         session_id = order.stripe_checkout_session_id
     _require(session_id and STRIPE_SESSION_ID.fullmatch(session_id))
-    session = payment_utils.get_stripe_checkout_session_api(session_id, expand=["payment_intent.latest_charge"])
+    expand = ["payment_intent.latest_charge"]
+    if order and order.stripe_invoice_id and order.stripe_invoice_paid_cents is not None:
+        expand.append("invoice")
+    session = payment_utils.get_stripe_checkout_session_api(session_id, expand=expand)
     _require(isinstance(session, dict) and session.get("id") == session_id)
     _require(session.get("mode") == "payment" and session.get("payment_status") == "paid")
     total = _positive_cents(session.get("amount_total"))
     meta = session.get("metadata")
     _require(isinstance(meta, dict) and meta.get("user_id") == user_id)
     _require(session.get("currency") == "usd")
+    tax_cents, tax_behavior = 0, "disabled"
+    invoice = None
     if order and not purchase and meta.get("kind") == "order":
         # Historical fixed-price membership orders predate the Pro checkout flow.
         _require(meta.get("order_id") == order.id and session.get("client_reference_id") == order.id)
     else:
-        _require(meta.get("amount_cents") == str(total))
+        try:
+            amounts = digital_amounts(session)
+        except HTTPException as exc:
+            raise HTTPException(409, "Unable to verify digital payment details") from exc
+        tax_cents, tax_behavior = amounts.tax, amounts.behavior
+        if order and order.stripe_invoice_id and order.stripe_invoice_paid_cents == total:
+            invoice = verified_paid_invoice(session, amounts)
+        if order and order.stripe_tax_behavior is not None:
+            _require(order.stripe_tax_behavior == tax_behavior and order.stripe_tax_cents == tax_cents)
+            _require(Decimal(str(order.price)) * 100 == amounts.quoted)
+        elif order:
+            _require(tax_behavior == "disabled")
         if purchase:
             _require(meta.get("kind") == "credits" and meta.get("credits") == str(purchase.amount))
         else:
@@ -128,12 +158,16 @@ def verify_digital_payment(
         _require(Decimal(str(order.total_price)) * 100 == total)
         _require(not order.stripe_payment_intent_id or order.stripe_payment_intent_id == intent_id)
         _require(not order.stripe_charge_id or order.stripe_charge_id == charge["id"])
+        _require(not order.stripe_invoice_id or order.stripe_invoice_id == requested_invoice_id(session))
 
     refunded, pending = refund_summary(charge, total)
     status = ("refund_pending" if pending else "refunded" if refunded == total
               else "partially_refunded" if refunded else "paid")
     return schemas.DigitalPaymentStatus(
         order_id=order_id, total_cents=total, status=status,
+        tax_cents=tax_cents, tax_behavior=tax_behavior,
+        stripe_invoice_id=invoice["id"] if invoice else None,
+        stripe_invoice_url=_hosted_invoice_url(invoice),
         refunded_cents=refunded, pending_cents=pending, dispute=dispute_status(charge),
         stripe_payment_intent_id=intent_id, checked_at=datetime.now(timezone.utc),
     )

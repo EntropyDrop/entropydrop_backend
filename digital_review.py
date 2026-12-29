@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 import payment_utils
 from credit_payments import STRIPE_SESSION_ID, fulfill_stripe_credit_session
+from digital_amounts import digital_amounts
 from digital_payment_status import dispute_status, fulfillment_charge, refund_summary
 from models import DigitalCheckout, User
 from order_inventory import checkout_closed_unpaid
@@ -54,8 +55,11 @@ def _verify(session_id, purchase_id, product, action):
         _require(refunded == total, "A paid checkout requires a confirmed full refund to close")
         return session, "refunded"
     _require(not refunded and not charge.get("refunded") and not dispute, "Payment was reversed")
-    _require(all(meta.get(k) == v for k, v in product.items())
-             and str(total) == product.get("amount_cents"), "Product or amount mismatch")
+    _require(all(meta.get(k) == v for k, v in product.items()), "Product or amount mismatch")
+    try:
+        digital_amounts(session)
+    except HTTPException as exc:
+        raise HTTPException(409, "Product or amount mismatch") from exc
     return session, "retry"
 
 

@@ -605,17 +605,23 @@ def test_checkout_review_migration_round_trip_keeps_legacy_grants_and_orders(pos
         """))
     for _ in range(2):
         migrate(url, "upgrade", "c0b9a4df617e")
+        # This revision predates the tax and invoice columns of the current Order model.
+        historical = sa.Table("orders", sa.MetaData(), autoload_with=engine)
+        select_order = sa.select(historical).where(historical.c.id == "prior-order")
         with Session(engine) as db:
             user = db.get(models.User, "prior-user")
-            order = db.get(models.Order, "prior-order")
+            order = db.execute(select_order).one()
             assert user.pro_credit_grants_remaining == 2 and user.pro_credit_next_grant_at
             assert user.pro_credit_schedule is None
             assert order.checkout_attempt_id is None and order.payment_review_state is None
             assert order.status == "paid" and order.total_price == 10
             user.pro_credit_schedule = [{"order_id": order.id, "at": user.pro_credit_next_grant_at.isoformat()}]
-            order.payment_review_state = {"partial_refund": True}
-            order.checkout_attempt_id = "a" * 32
+            db.execute(historical.update().where(historical.c.id == order.id).values(
+                payment_review_state={"partial_refund": True}, checkout_attempt_id="a" * 32,
+            ))
             db.commit()
+            order = db.execute(select_order).one()
+            assert order.checkout_attempt_id == "a" * 32
             assert order.payment_review_state["partial_refund"] is True
             assert user.pro_credit_schedule[0]["order_id"] == order.id
         migrate(url, "downgrade", "9b3f6c2e1d4a")
@@ -808,3 +814,115 @@ def test_address_retirement_requires_frozen_orders_and_never_recreates_user_data
         assert conn.scalar(sa.select(sa.func.count()).select_from(addresses)) == 0
         assert conn.scalar(sa.select(orders.c.address_snapshot).where(orders.c.id == "purchase")) == snapshot
     migrate(url, "upgrade", "head")
+
+
+@pytest.mark.parametrize("product", ["credits", "pro"])
+def test_concurrent_browser_posts_share_a_durable_checkout_attempt(postgres, monkeypatch, product):
+    from types import SimpleNamespace
+    from routers import credit
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    started, release = threading.Event(), threading.Event()
+    provider = []
+
+    def create(**params):
+        provider.append(params)
+        started.set()
+        assert release.wait(8)
+        return {"id": "cs_single", "url": "https://checkout.stripe.com/c/pay/cs_single"}
+
+    monkeypatch.setattr(backend_utils, "is_payment_enabled", lambda: True)
+    monkeypatch.setattr(credit, "create_stripe_checkout_session_api", create)
+    monkeypatch.setattr(subscription_billing.payment_utils, "create_stripe_checkout_session_api", create)
+
+    def begin():
+        with Session(engine, autoflush=False) as db:
+            if product == "credits":
+                return inspect.unwrap(credit.purchase_credits)(
+                    request=SimpleNamespace(headers={"idempotency-key": "same-browser-attempt"}),
+                    req=credit.CreditPurchaseRequest(amount=5), db=db, current_user=db.get(models.User, "race-user"),
+                )
+            return subscription_billing.create_pro_pass_checkout(
+                db, "race-user", "pro_plus", request_key="same-browser-attempt",
+            )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        winner = pool.submit(begin)
+        try:
+            assert started.wait(5)
+            delayed = [pool.submit(begin) for _ in range(2)]
+            for pending in delayed:
+                with pytest.raises(HTTPException) as blocked:
+                    pending.result(timeout=5)
+                assert blocked.value.status_code == 409 and blocked.value.detail["code"] == "checkout_pending"
+            with Session(engine) as db:
+                row = db.query(models.DigitalCheckout).one()
+                assert row.state == "creating" and row.creation_params == provider[0] and len(provider) == 1
+        finally:
+            release.set()
+        assert winner.result(timeout=5)["session_id"] == "cs_single"
+    with Session(engine) as db:
+        row = db.query(models.DigitalCheckout).one()
+        assert row.state == "pending" and row.stripe_checkout_session_id == "cs_single"
+
+
+def test_duplicate_event_cannot_ack_an_in_flight_delivery(postgres):
+    from stripe_events import handle_delivery
+
+    engine, _ = postgres
+    seed_orders(engine, 0)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def apply(db, kind, resource):
+        calls.append(resource["id"])
+        started.set()
+        assert release.wait(8)
+        return {"status": "success"}
+
+    def deliver():
+        with Session(engine) as db:
+            return handle_delivery(db, {"id": "evt_single", "livemode": False, "type": "invoice.paid"},
+                                   {"id": "in_single"}, apply)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(deliver)
+        try:
+            assert started.wait(5)
+            with pytest.raises(HTTPException) as retry:
+                pool.submit(deliver).result(timeout=5)
+            assert retry.value.status_code == 503
+        finally:
+            release.set()
+        assert first.result(timeout=5) == deliver() == {"status": "success"}
+    assert calls == ["in_single"]
+
+
+def test_stripe_sales_migration_round_trip_keeps_orders_and_legacy_checkouts(postgres):
+    engine, url = postgres
+    migrate(url, "upgrade", "c6f30da84279")
+    with engine.begin() as conn:
+        conn.execute(sa.text("INSERT INTO users (id, email) VALUES ('legacy', 'legacy@example.test')"))
+        conn.execute(sa.text("""
+            INSERT INTO digital_checkouts (id, user_id, product, state, created_at, next_check_at, attempts)
+            VALUES ('old', 'legacy', '{}', 'fulfilled', now(), now(), 0),
+                   ('old2', 'legacy', '{}', 'pending', now(), now(), 0)
+        """))
+        old = sa.Table("orders", sa.MetaData(), autoload_with=conn)
+        conn.execute(old.insert().values(id="old-order", user_id="legacy", order_type="credits", status="paid",
+                                         price=5, shipping_fee=0, total_price=5))
+    migrate(url, "upgrade", "head")
+    with Session(engine) as db:
+        assert db.get(models.Order, "old-order").stripe_tax_cents is None
+        assert db.query(models.DigitalCheckout).filter_by(request_key=None).count() == 2
+        db.get(models.DigitalCheckout, "old").request_key = "a" * 64
+        db.commit()
+        db.get(models.DigitalCheckout, "old2").request_key = "a" * 64
+        with pytest.raises(sa.exc.IntegrityError):
+            db.commit()
+    migrate(url, "downgrade", "c6f30da84279")
+    with engine.connect() as conn:
+        assert conn.scalar(sa.text("SELECT count(*) FROM digital_checkouts WHERE user_id = 'legacy'")) == 2
+        assert conn.scalar(sa.text("SELECT total_price FROM orders WHERE id = 'old-order'")) == 5
+        assert not sa.inspect(conn).has_table("stripe_webhook_events")

@@ -269,6 +269,10 @@ class DigitalPaymentStatus(BaseModel):
     status: Literal["paid", "refund_pending", "partially_refunded", "refunded"]
     dispute: Optional[Literal["open", "lost"]] = None
     total_cents: int
+    tax_cents: int
+    tax_behavior: Literal["disabled", "inclusive", "exclusive"]
+    stripe_invoice_id: Optional[str] = None
+    stripe_invoice_url: Optional[str] = None
     refunded_cents: int
     pending_cents: int
     checked_at: datetime

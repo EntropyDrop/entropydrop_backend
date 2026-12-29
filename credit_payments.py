@@ -1,13 +1,13 @@
 """Cash payment data and Stripe Checkout verification for CreditLog purchase entries."""
 
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import re
 
 from fastapi import HTTPException
 
 from account_deletion import ensure_user_writable
 from credit_balance import lock_balance
+from digital_amounts import digital_amounts, requested_invoice_id
 from digital_checkout import lock_purchase, mark_fulfilled
 import models
 import schemas
@@ -79,16 +79,9 @@ def verified_credit_order(session_payload: dict, log: models.CreditLog) -> model
     if metadata.get("user_id") != log.user_id or metadata.get("credits") != str(log.amount):
         return None
 
-    currency = str(session_payload.get("currency") or "").lower()
-    raw_cents = session_payload.get("amount_total")
     try:
-        cents = int(raw_cents)
-        if currency != "usd" or cents <= 0:
-            return None
-        if metadata.get("amount_cents") and int(metadata["amount_cents"]) != cents:
-            return None
-        value = (Decimal(cents) / Decimal(100)).quantize(Decimal("0.01"))
-    except (TypeError, ValueError, InvalidOperation):
+        amounts = digital_amounts(session_payload, legacy_total=True)
+    except HTTPException:
         return None
 
     pi_id, pi_obj = _extract_payment_intent(session_payload)
@@ -118,8 +111,8 @@ def verified_credit_order(session_payload: dict, log: models.CreditLog) -> model
         user_id=log.user_id,
         order_type="credits",
         status=status,
-        price=float(value),
-        total_price=float(value),
+        **amounts.order_fields(),
+        stripe_invoice_id=requested_invoice_id(session_payload),
         shipping_fee=0.0,
         created_at=log.created_at,
         paid_at=paid_at or datetime.now(timezone.utc),
@@ -164,15 +157,7 @@ def fulfill_stripe_credit_session(
     if session_payload.get("payment_status") != "paid":
         raise HTTPException(status_code=400, detail="Payment not completed")
 
-    currency = str(session_payload.get("currency") or "").lower()
-    amount_total = session_payload.get("amount_total")
-    try:
-        actual_cents = int(amount_total)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Invalid payment amount")
-
-    if currency != "usd" or actual_cents != expected_cents:
-        raise HTTPException(status_code=400, detail="Stripe payment amount or currency mismatch")
+    digital_amounts(session_payload)
 
     user = db.query(models.User).filter_by(id=owner_id).first()
     if not user:
