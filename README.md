@@ -284,7 +284,7 @@ values, not guaranteed historical names. Unrecoverable fields are enumerated in
 corrected from reliable evidence. This migration does not change prices, stock,
 order totals or skin files. Apply migrations before enabling the new API.
 
-The active CUTE-10cm kit catalog is installed by `a9c64e280fb1`: approximately 10 × 6.7 × 4.1 cm, one pre-cut sticker sheet, six printed body parts, one long joint and four short joints. It uses no PTFE tubes. Existing order specifications and sticker snapshots retain the model purchased.
+After migration `6d2e1a4b97c8`, the CUTE-10cm DIY kit contains six white printed body parts, one long joint, four short joints and two pre-cut translucent sticker sheets (one spare). The finished figure measures approximately 10 × 6.7 × 4.1 cm. The kit ships without tools and uses no PTFE tubing. Existing orders retain their original specifications and sticker snapshots.
 
 ### DDP shipping with Stripe Checkout
 

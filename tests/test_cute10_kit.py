@@ -59,25 +59,23 @@ def test_cute10_catalog_migration_preserves_prices_stock_and_existing_order_snap
     assert {item.id: (item.kit_specifications_snapshot, item.sticker_snapshot) for item in db.query(models.OrderItem)} == snapshots
 
 
-@pytest.mark.parametrize("filename", [
+MATERIAL_UPDATES = [
     "d7f4c8302a91_add_cute10_spare_sticker.py",
     "e8a42f617c03_add_cute10_sticker_tools.py",
     "a5d9e4072b63_update_cute10_sticker_material.py",
     "b6e28d915c40_refine_cute10_sticker_description.py",
     "c8f43a601d92_clarify_cute10_precut_stickers.py",
     "f4b8c2d91a30_relax_cute10_sticker_water_claim.py",
-])
+    "6d2e1a4b97c8_remove_cute10_sticker_tools.py",
+]
+
+
+@pytest.mark.parametrize("filename", MATERIAL_UPDATES)
 def test_material_updates_preserve_existing_snapshots(client, db, quantity_order, monkeypatch, mock_auth, filename):
     cute10 = migration()
     monkeypatch.setattr(cute10, "op", SimpleNamespace(get_bind=db.connection))
     cute10.upgrade()
-    for prerequisite in [
-        "d7f4c8302a91_add_cute10_spare_sticker.py",
-        "e8a42f617c03_add_cute10_sticker_tools.py",
-        "a5d9e4072b63_update_cute10_sticker_material.py",
-        "b6e28d915c40_refine_cute10_sticker_description.py",
-        "c8f43a601d92_clarify_cute10_precut_stickers.py",
-    ]:
+    for prerequisite in MATERIAL_UPDATES:
         if prerequisite == filename:
             break
         previous = migration(prerequisite)
@@ -116,8 +114,17 @@ def test_material_updates_preserve_existing_snapshots(client, db, quantity_order
             name="Pre-cut translucent, waterproof and durable sticker sheet",
             description="No cutting required. Includes 1 spare sheet.",
         )
-    else:
+    elif filename.endswith("relax_cute10_sticker_water_claim.py"):
         expected["materials"][0]["name"] = "Pre-cut translucent sticker sheet (light splash-resistant)"
+    elif filename.endswith("remove_cute10_sticker_tools.py"):
+        assert [item["name"] for item in original["materials"][-2:]] == ["Tweezers", "Flat-head screwdriver"]
+        expected["materials"] = expected["materials"][:-2]
+        assert [(item["name"], item["quantity"]) for item in expected["materials"]] == [
+            ("Pre-cut translucent sticker sheet (light splash-resistant)", 2),
+            ("White 3D printed body parts", 6),
+            ("Long joint", 1),
+            ("Short joint", 4),
+        ]
     assert product.kit_specifications == expected
     assert (product.price, product.stock) == (31, 278)
     public = client.get("/api/orders/model-stock?order_type=print")
