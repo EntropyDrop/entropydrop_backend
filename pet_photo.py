@@ -104,7 +104,7 @@ def _clear_images(job_id):
         pass  # Both inputs expire independently if cleanup fails.
 
 
-def _fail(db, job, reason):
+def _fail(db, job, reason, *, diagnostic=None):
     # Caller holds the receipt lock. Refund and terminal state are a single commit.
     if job.status not in ACTIVE:
         return
@@ -115,6 +115,7 @@ def _fail(db, job, reason):
     job.credits_refunded = True
     job.status = "failed"
     job.error = reason
+    job.monitor_failure = diagnostic
     job.finished_at = datetime.now(timezone.utc)
     job_id = job.id
     db.commit()
@@ -141,7 +142,7 @@ def _complete(db, job, design):
     job_id = job.id
     if job.auto_save:
         if job.is_public is None:
-            return _fail(db, job, "generation_failed")
+            return _fail(db, job, "generation_failed", diagnostic="missing_visibility")
         # Read before inserting, and keep the key until the transaction commits
         # so a retry after a database rollback can still attach the photo.
         reference = connection.get(REFERENCE_PREFIX + job_id)
@@ -179,10 +180,14 @@ def _reconcile(db, job_id):
             design = _validated_result(result)
             if design is None:
                 reason = result.get("error") if isinstance(result, dict) else None
-                return _fail(db, job, photo_error_code(reason))
+                # Only service-defined codes may reach Monitor. Never store arbitrary worker output.
+                diagnostic = reason if reason in ("photo_expired", "pet_model_unavailable") else None
+                if reason is None:
+                    diagnostic = "invalid_result"
+                return _fail(db, job, photo_error_code(reason), diagnostic=diagnostic)
             return _complete(db, job, design)
         if status in ("failed", "stopped", "canceled"):
-            return _fail(db, job, "generation_failed")
+            return _fail(db, job, "generation_failed", diagnostic="rq_" + status)
         if status == "started" and job.status == "pending":
             job.status = "processing"
             db.commit()
@@ -194,11 +199,11 @@ def _reconcile(db, job_id):
     except NoSuchJobError:
         # Allow the HTTP handler time to commit the charge and enqueue.
         if age > 30:
-            return _fail(db, job, "generation_failed")
+            return _fail(db, job, "generation_failed", diagnostic="rq_missing")
     except RedisError:
         pass
     if age > SETTLEMENT_TIMEOUT:
-        return _fail(db, job, "generation_failed")
+        return _fail(db, job, "generation_failed", diagnostic="settlement_timeout")
     db.commit()
 
 
@@ -305,7 +310,7 @@ def create_photo_job(request_id: UUID = Form(...), file: UploadFile = File(...),
         db.rollback()
         stored = _locked(db, job_id)
         if stored and stored.status == "pending":
-            _fail(db, stored, "generation_failed")
+            _fail(db, stored, "generation_failed", diagnostic="enqueue_failed")
     return _describe(job)
 
 

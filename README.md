@@ -148,7 +148,9 @@ inline images must use the configured public HTTPS CDN or bucket and the
 Admins open `/monitor` to see queue and worker counts and generation volumes by UTC day and hour.
 When photo generation is enabled, `GET /api/monitor/stats` includes the dedicated pet queues and a separate `gen_pet` count alongside the existing skin counts. If pet Redis is unreachable, `pet_queue_available` is false and the live counts cover only skins. Database history remains available.
 
-`GET /api/monitor/unfinished` lists queued, running and failed tasks together. Use `kind=skin` or `kind=pet` to filter before pagination. The response includes both counts. Pet receipts are read-only and expose masked account details, status, timing, error and credit information. Photos and designs stay private. Individual and bulk generation cleanup only affects skins.
+`GET /api/monitor/unfinished` lists queued, running and unacknowledged failed tasks together. Use `kind=skin` or `kind=pet` to filter before pagination. The response includes both counts. Pet receipts expose masked account details, status, timing, error and credit information. Photos and designs stay private.
+
+Admins can use `POST /api/monitor/pet-failures/clear` with a single `job_id` or the list's `snapshot_time` as `through` to dismiss failures that were refunded or cost zero credits. This hides them from Monitor while keeping receipts and credit history intact. Individual and bulk generation deletion only affects skins.
 
 ## Model credit pricing
 

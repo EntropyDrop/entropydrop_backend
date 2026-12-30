@@ -771,6 +771,46 @@ def test_pet_photo_duplicate_charge_and_refund_races(postgres, monkeypatch, fini
             assert db.query(models.PetReferenceImage).count() == 0
 
 
+def test_legacy_pet_receipt_survives_migration_and_concurrent_monitor_clears(postgres, monkeypatch):
+    from routers import monitor
+
+    engine, url = postgres
+    migrate(url, "upgrade", "6d2e1a4b97c8")
+    with Session(engine) as db:
+        db.add(models.User(id="owner", email="owner@example.test", credits=5))
+        db.flush()
+        receipts = sa.Table("pet_photo_jobs", sa.MetaData(), autoload_with=engine)
+        db.execute(receipts.insert().values(
+            id="legacy", user_id="owner", request_id=str(uuid4()), license="cc-by-nc-4.0",
+            pro_priority=False, status="failed", credits_charged=5, credits_refunded=True,
+            error="generation_failed", created_at=datetime.now(timezone.utc),
+        ))
+        db.commit()
+    migrate(url, "upgrade", "head")
+    monkeypatch.setattr(monitor.pet_photo, "enabled", lambda: True)
+    with Session(engine) as db:
+        snapshot = inspect.unwrap(monitor.get_unfinished_logs)(None, db=db)
+        assert snapshot["clearable_pet_failures"] == 1
+        assert snapshot["items"][0]["error_msg"] == "generation_failed"
+
+    barrier = threading.Barrier(4)
+
+    def clear(index):
+        target = (monitor.ClearPetFailure(job_id="legacy") if index % 2 else
+                  monitor.ClearPetFailureBatch(through=snapshot["snapshot_time"]))
+        with Session(engine) as db:
+            barrier.wait(timeout=10)
+            return inspect.unwrap(monitor.clear_pet_failures)(None, target, db=db)["cleared_count"]
+
+    with ThreadPoolExecutor(4) as pool:
+        assert sorted(pool.map(clear, range(4))) == [0, 0, 0, 1]
+    with Session(engine) as db:
+        receipt = db.get(models.PetPhotoJob, "legacy")
+        assert receipt.status == "failed" and receipt.credits_refunded and receipt.monitor_cleared_at
+        assert db.get(models.User, "owner").credits == 5
+        assert inspect.unwrap(monitor.get_unfinished_logs)(None, db=db)["counts"]["pet"] == 0
+
+
 def test_address_retirement_requires_frozen_orders_and_never_recreates_user_data(postgres):
     engine, url = postgres
     migrate(url, "upgrade", "7e20c67bd05e")

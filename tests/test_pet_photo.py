@@ -881,6 +881,7 @@ def test_worker_separates_invalid_images_and_keeps_unexpected_errors_private(mon
 @pytest.mark.parametrize("failure", [
     "enqueue", "failed", "canceled", "stopped", "invalid", "not_a_single_pet", "multiple_pets",
     "no_clear_cat_or_dog", "invalid_image", "private image details", ["multiple_pets"],
+    "photo_expired", "pet_model_unavailable",
 ])
 def test_failures_refund_once_and_cannot_authorize_saves(client, db, queue, failure):
     if failure == "enqueue":
@@ -895,6 +896,11 @@ def test_failures_refund_once_and_cannot_authorize_saves(client, db, queue, fail
     assert failed["status"] == "failed" and failed["credits_refunded"] and failed["result"] is None
     photo_errors = ("not_a_single_pet", "multiple_pets", "no_clear_cat_or_dog", "invalid_image")
     assert failed["error"] == (failure if failure in photo_errors else "generation_failed")
+    assert "monitor_failure" not in failed
+    assert db.get(PetPhotoJob, job["id"]).monitor_failure == {
+        "enqueue": "enqueue_failed", "failed": "rq_failed", "stopped": "rq_stopped", "canceled": "rq_canceled",
+        "invalid": "invalid_result", "photo_expired": "photo_expired", "pet_model_unavailable": "pet_model_unavailable",
+    }.get(str(failure))
     assert status(client, job).json() == submit(client, job["request_id"]).json() == failed
     assert queue.owner.credits == 20
     assert sorted((entry.action, entry.amount) for entry in db.query(CreditLog)) == [("generation", -5), ("refund", 5)]
@@ -913,6 +919,7 @@ def test_missing_job_grace_and_queue_timeout(client, db, queue):
     stored.created_at -= timedelta(hours=1)
     db.commit()
     assert status(client, job).json()["credits_refunded"]
+    assert stored.monitor_failure == "settlement_timeout"
     assert queue.owner.credits == 20
 
 

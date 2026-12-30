@@ -15,6 +15,7 @@ from routers import monitor
 MIDNIGHT = datetime(2026, 1, 1, tzinfo=timezone.utc)
 NOW = MIDNIGHT + timedelta(minutes=10)
 UNFINISHED = "/api/monitor/unfinished"
+CLEAR_FAILURES = "/api/monitor/pet-failures/clear"
 
 
 def worker(queue, *, busy=False, stale=False):
@@ -171,3 +172,60 @@ def test_failed_skin_cleanup_preserves_pet_receipt_with_same_id(client, db, task
     assert db.get(GenerationLog, "collision").is_deleted
     assert db.get(PetPhotoJob, "collision").credits_refunded
     assert client.get(UNFINISHED).json()["counts"] == {"skin": 1, "pet": 3}
+
+
+def test_clear_one_pet_failure_only_hides_settled_receipt_from_monitor(client, db, tasks):
+    receipt = db.get(PetPhotoJob, "collision")
+    receipt.monitor_failure = "pet_model_unavailable"
+    receipt.error = "generation_failed"
+    db.commit()
+    data = client.get(UNFINISHED + "?kind=pet").json()
+    queued, failed, active = data["items"]
+    assert failed["error_msg"] == "pet_model_unavailable"
+    assert failed["can_clear_pet_failure"] and data["clearable_pet_failures"] == 1
+    assert not queued["can_clear_pet_failure"] and not active["can_clear_pet_failure"]
+    before = pet_photo._describe(receipt)
+    assert before["error"] == "generation_failed" and "monitor_failure" not in before
+    for job_id, count in [("queued", 0), ("active", 0), ("done", 0), ("collision", 1), ("collision", 0)]:
+        assert client.post(CLEAR_FAILURES, json={"job_id": job_id}).json() == {"cleared_count": count}
+    assert client.get(UNFINISHED).json()["counts"] == {"skin": 2, "pet": 2}
+    assert not db.get(GenerationLog, "collision").is_deleted
+    assert receipt.monitor_cleared_at and pet_photo._describe(receipt) == before
+    assert sum(d["gen_pet"] for d in monitor._generation_history(db, NOW, True)[0].values()) == 5
+
+
+def test_pet_batch_respects_snapshot_and_unresolved_refunds(client, db, tasks, monkeypatch):
+    for job_id, charged in [("unresolved", 5), ("free", 0)]:
+        db.add(PetPhotoJob(
+            id=job_id, user_id="owner123", request_id="private-" + job_id,
+            license="cc-by-nc-4.0", pro_priority=False, credits_charged=charged,
+            status="failed", credits_refunded=False, created_at=MIDNIGHT, finished_at=NOW,
+        ))
+    db.commit()
+    data = client.get(UNFINISHED + "?page_size=1").json()
+    assert data["snapshot_time"] == NOW.isoformat()
+    assert data["clearable_pet_failures"] == 2
+    active = db.get(PetPhotoJob, "active")
+    active.status, active.credits_refunded, active.finished_at = "failed", True, NOW + timedelta(seconds=1)
+    db.commit()
+    monkeypatch.setattr(monitor, "datetime", SimpleNamespace(now=lambda tz: NOW + timedelta(seconds=3)))
+    payload = {"through": data["snapshot_time"]}
+    assert client.post(CLEAR_FAILURES, json=payload).json() == {"cleared_count": 2}
+    assert client.post(CLEAR_FAILURES, json=payload).json() == {"cleared_count": 0}
+    assert client.post(CLEAR_FAILURES, json={"job_id": "unresolved"}).json() == {"cleared_count": 0}
+    remaining = client.get(UNFINISHED + "?kind=pet").json()
+    assert remaining["clearable_pet_failures"] == 1
+    assert remaining["counts"] == {"skin": 2, "pet": 3}
+    assert {item["id"] for item in remaining["items"]} == {"unresolved", "queued", "active"}
+
+
+def test_clear_pet_failures_requires_admin(client):
+    assert client.post(CLEAR_FAILURES, json={"job_id": "collision"}).status_code in (401, 403)
+
+
+def test_pet_failure_clear_rejects_missing_or_ambiguous_target(client, tasks, monkeypatch):
+    for payload in [{}, {"job_id": ""}, {"through": "2026-01-01"}, {"job_id": "x", "through": NOW.isoformat()}]:
+        assert client.post(CLEAR_FAILURES, json=payload).status_code == 422
+    assert client.get(UNFINISHED).json()["clearable_pet_failures"] == 1
+    monkeypatch.setattr(pet_photo, "enabled", lambda: False)
+    assert client.post(CLEAR_FAILURES, json={"job_id": "collision"}).status_code == 404

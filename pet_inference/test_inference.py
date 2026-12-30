@@ -70,6 +70,38 @@ class PhotoTests(unittest.TestCase):
         self.assertEqual(result, {"species": "dog", "config": expected})
         self.assertNotIn("marks", PRESETS["dog"]["aussie"])
 
+    def test_husky_mask_matches_cap_to_coat_and_chest_to_accent_regardless_of_breed(self):
+        image = Image.new("RGB", (100, 100), "#f0eadf")
+        image.paste("#403d40", (10, 10, 40, 30))
+        traits = dict(species="dog", preset="samoyed", pattern="husky",
+                      samples={"cap": [250, 200], "chest": [500, 700]})
+        for coat, accent in (("#faf4e9", "#4a474a"), ("#4a474a", "#faf4e9")):
+            with self.subTest(coat=coat):
+                result = infer(dict(traits, coat=coat, accent=accent), photo(image))
+                expected = dict(PRESETS["dog"]["samoyed"], pattern="husky",
+                                coat="#434043", accent="#f3ede2")
+                self.assertEqual(result["config"], expected)
+
+    def test_husky_mask_preserves_reverse_markings_and_never_swaps_on_weak_evidence(self):
+        traits = dict(species="dog", preset="husky", coat="#ffffff", accent="#333333")
+        image = Image.new("RGB", (100, 100), "#333333")
+        image.paste("#ffffff", (0, 0, 100, 40))
+        for samples in (
+            {"cap": [250, 200], "chest": [500, 700]},  # genuinely pale cap
+            {"cap": [500, 700]},  # no second sample
+            {"cap": [500, 700], "chest": [500, 1001]},
+            {"cap": [500, 700], "chest": [500, 700]},  # both on one color
+            {"coat": [500, 700], "accent": [250, 200]},  # generic samples
+        ):
+            with self.subTest(samples=samples):
+                config = infer(dict(traits, samples=samples), photo(image))["config"]
+                self.assertEqual((config["coat"], config["accent"]), ("#ffffff", "#333333"))
+        for pattern in ("mask", "saddle"):
+            config = infer(dict(traits, pattern=pattern, samples={
+                "cap": [500, 700], "chest": [250, 200],
+            }), photo(image))["config"]
+            self.assertEqual((config["coat"], config["accent"]), ("#ffffff", "#333333"))
+
     def test_ragdoll_face_defaults_and_overrides_are_independent_of_head_and_pattern(self):
         traits = dict(species="cat", preset="ragdoll", coat="#f6f5f2")
         default = infer(traits)["config"]

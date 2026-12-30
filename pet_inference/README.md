@@ -23,6 +23,13 @@ the preset defaults. Cats use the editor's pattern masks. Dogs can also
 carry individual markings, including asymmetric patches. Breed and hidden
 features are estimates and remain editable.
 
+The dog `husky` mask uses `coat` for the outer forehead and back and `accent`
+for the blaze, muzzle, chest and legs. The model labels its sampling points
+`cap` and `chest` for this pattern. Both patches must clearly match the
+opposite estimates before the worker swaps them. Fur brightness alone cannot
+establish which color belongs to which region. Existing saved designs and
+the export format are unchanged.
+
 The worker raises `ValueError` for an invalid image or a subject other than
 one pet, and `RuntimeError` for an unavailable service or unusable response.
 

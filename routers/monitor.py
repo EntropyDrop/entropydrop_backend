@@ -422,6 +422,12 @@ async def get_model_feedback_stats(
     }
 
 
+def _settled_pet_failure():
+    return (PetPhotoJob.status == "failed") & (
+        PetPhotoJob.credits_refunded.is_(True) | (PetPhotoJob.credits_charged == 0)
+    )
+
+
 def _unfinished_tasks():
     tasks = select(
         literal("skin").label("kind"),
@@ -438,6 +444,7 @@ def _unfinished_tasks():
         GenerationLog.credits_charged,
         GenerationLog.credits_refunded,
         literal(None, type_=PetPhotoJob.finished_at.type).label("finished_at"),
+        literal(False).label("can_clear_pet_failure"),
     ).where(
         GenerationLog.status.in_(("pending", "processing", "pending_skin", "processing_skin", "failed")),
         GenerationLog.is_deleted.is_(False),
@@ -450,7 +457,8 @@ def _unfinished_tasks():
             literal(None),
             literal("image_to_pet"),
             PetPhotoJob.status,
-            PetPhotoJob.error,
+            func.coalesce(PetPhotoJob.monitor_failure, PetPhotoJob.error,
+                          case((PetPhotoJob.status == "failed", "generation_failed"))),
             literal(None),
             literal(None),
             PetPhotoJob.created_at,
@@ -459,7 +467,11 @@ def _unfinished_tasks():
             PetPhotoJob.credits_charged,
             PetPhotoJob.credits_refunded,
             PetPhotoJob.finished_at,
-        ).where(PetPhotoJob.status.in_((*pet_photo.ACTIVE, "failed"))))
+            _settled_pet_failure(),
+        ).where(
+            PetPhotoJob.status.in_((*pet_photo.ACTIVE, "failed")),
+            PetPhotoJob.monitor_cleared_at.is_(None),
+        ))
     return tasks.subquery()
 
 
@@ -474,9 +486,15 @@ def get_unfinished_logs(
     db: Session = Depends(get_db)
 ):
     page_size = min(100, page_size) if page_size > 0 else 10
+    snapshot_time = datetime.now(timezone.utc)
     tasks = _unfinished_tasks()
     counts = {"skin": 0, "pet": 0}
-    counts.update(db.query(tasks.c.kind, func.count()).group_by(tasks.c.kind).all())
+    clearable_pet_failures = 0
+    for task_kind, count, clearable in db.query(
+        tasks.c.kind, func.count(), func.count(case((tasks.c.can_clear_pet_failure, 1)))
+    ).group_by(tasks.c.kind):
+        counts[task_kind] = count
+        clearable_pet_failures += clearable
     total_count = sum(counts.values()) if kind == "all" else counts[kind]
     total_pages = max(1, math.ceil(total_count / page_size))
     page = min(max(1, page), total_pages)
@@ -534,6 +552,7 @@ def get_unfinished_logs(
             "finished_at": utc(r.finished_at).isoformat() if r.finished_at else None,
             "credits_charged": r.credits_charged,
             "credits_refunded": r.credits_refunded,
+            "can_clear_pet_failure": r.can_clear_pet_failure,
             "user_id": masked_user_id,
             "user_email": masked_email,
             "user_username": masked_username,
@@ -543,11 +562,45 @@ def get_unfinished_logs(
     return {
         "items": items,
         "counts": counts,
+        "clearable_pet_failures": clearable_pet_failures,
+        "snapshot_time": snapshot_time.isoformat(),
         "total_count": total_count,
         "page": page,
         "page_size": page_size,
         "total_pages": total_pages
     }
+
+
+class ClearPetFailure(BaseModel, extra="forbid"):
+    job_id: str = Field(min_length=1, max_length=16)
+
+
+class ClearPetFailureBatch(BaseModel, extra="forbid"):
+    through: AwareDatetime
+
+
+@router.post("/pet-failures/clear")
+@limiter.limit(MONITOR_WRITE_RATE_LIMIT, key_func=get_authenticated_or_remote_address, override_defaults=True)
+def clear_pet_failures(
+    request: Request,
+    target: ClearPetFailure | ClearPetFailureBatch,
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Dismiss settled failures from Monitor only. Keep receipts for retries and refunds."""
+    if not pet_photo.enabled():
+        raise HTTPException(status_code=404, detail="Photo to Pet is disabled")
+    now = datetime.now(timezone.utc)
+    jobs = db.query(PetPhotoJob).filter(_settled_pet_failure(), PetPhotoJob.monitor_cleared_at.is_(None))
+    if isinstance(target, ClearPetFailure):
+        jobs = jobs.filter(PetPhotoJob.id == target.job_id)
+    else:
+        # A failure that arrived while the confirmation was open still needs review.
+        cutoff = min(utc(target.through), now)
+        jobs = jobs.filter(func.coalesce(PetPhotoJob.finished_at, PetPhotoJob.created_at) <= cutoff)
+    count = jobs.update({PetPhotoJob.monitor_cleared_at: now}, synchronize_session=False)
+    db.commit()
+    return {"cleared_count": count}
 
 
 @router.delete("/logs/{id}")

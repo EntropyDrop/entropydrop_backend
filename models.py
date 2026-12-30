@@ -656,5 +656,8 @@ class PetPhotoJob(Base):
     credits_refunded = Column(Boolean, nullable=False, default=False)
     result = Column(JSON(none_as_null=True))
     error = Column(String(40))
+    # Admin diagnostics and acknowledgement never change what the owner sees.
+    monitor_failure = Column(String(40))
+    monitor_cleared_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(timezone.utc))
     finished_at = Column(DateTime(timezone=True))
