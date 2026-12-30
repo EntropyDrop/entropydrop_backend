@@ -21,7 +21,6 @@ from generation_priority import STAGE_QUEUES
 from config import settings
 from pipeline_registry import (
     MODEL_PIPELINES,
-    SKING_DDJ_V131,
     SKING_DDJ_V137,
     SKIN_QUEUE_NAMES,
     skin_queues,
@@ -541,7 +540,8 @@ def display_log_name(log):
 
 ALLOWED_MODES = {"aigc_image_to_skin", "aigc_text_to_skin", "aigc_image_edit_to_skin"}
 
-AVAILABLE_IMAGE_TO_SKIN_MODELS = [SKING_DDJ_V131, SKING_DDJ_V137]
+# Retain v131 in the registry for history, recovery and UV, never for new purchases.
+AVAILABLE_IMAGE_TO_SKIN_MODELS = [SKING_DDJ_V137]
 
 AVAILABlE_TEXT_TO_IMAGE_MODELS = [
     'z_image'

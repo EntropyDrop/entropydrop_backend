@@ -31,7 +31,7 @@ import routers.generate
 import routers.monitor
 import skin_withdrawal
 from main import app
-from pipeline_registry import SKING_DDJ_V131
+from pipeline_registry import SKING_DDJ_V131, SKING_DDJ_V137
 from space import proxy as space_proxy
 
 
@@ -962,7 +962,7 @@ def test_be_core_12_missing_file_returns_400_before_charging(client, db):
                 "/skin/api/generate",
                 data={
                     "mode": "aigc_image_to_skin",
-                    "model_version": SKING_DDJ_V131,
+                    "model_version": SKING_DDJ_V137,
                     "public_license_consent": "true",
                 },
             )
@@ -1008,7 +1008,7 @@ def test_be_core_12_s3_upload_precedes_lock_balance_and_cleans_up_on_lock_failur
             "/skin/api/generate",
             data={
                 "mode": "aigc_image_to_skin",
-                "model_version": SKING_DDJ_V131,
+                "model_version": SKING_DDJ_V137,
                 "public_license_consent": "true",
             },
             files={"file": ("source.png", buf.getvalue(), "image/png")},

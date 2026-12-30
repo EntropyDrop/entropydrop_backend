@@ -22,7 +22,7 @@ class VersionedReleaseTests(unittest.TestCase):
  def tearDown(self):app.dependency_overrides.clear()
  def test_catalog(self):
   d=self.client.get('/skin/api/models').json()
-  self.assertEqual(d['image_to_skin_models'],['SKING_DDJ_v131','SKING_DDJ_v137'])
+  self.assertEqual(d['image_to_skin_models'],['SKING_DDJ_v137'])
   self.assertEqual(d['text_to_skin_options'],[]);self.assertEqual(d['image_edit_to_skin_options'],[])
   self.assertEqual({o['model_version'] for o in d['image_to_skin_options']},set(d['image_to_skin_models']))
  def test_pipeline(self):
@@ -38,12 +38,12 @@ class VersionedReleaseTests(unittest.TestCase):
  def test_retired_rejected_in_all_modes(self):
   with patch.object(g.backend_utils,'is_text_to_skin_enabled',return_value=True),patch.object(g.backend_utils,'is_image_to_skin_enabled',return_value=True),patch.object(g.backend_utils,'is_image_edit_to_skin_enabled',return_value=True):
    for mode,aux in [('aigc_image_to_skin',''),('aigc_text_to_skin','z_image'),('aigc_image_edit_to_skin','flux_4b')]:
-    for version in ['sking_v73_flux_4b_000027000','SKING_DDJ_v101c','SKING_DDJ_v104b','SKING_DDJ_v54']:
+    for version in ['sking_v73_flux_4b_000027000','SKING_DDJ_v101c','SKING_DDJ_v104b','SKING_DDJ_v54','SKING_DDJ_v130','SKING_DDJ_v131']:
      r=self.client.post('/skin/api/generate',data={'mode':mode,'model_version':version,'aux_model_version':aux,'prompt':'test'})
      self.assertEqual(r.status_code,400,r.text);self.assertIn('Invalid model version',r.json()['detail'])
  def test_generation_switch_still_honored(self):
   with patch.object(g.backend_utils,'is_image_to_skin_enabled',return_value=False):
-   r=self.client.post('/skin/api/generate',data={'mode':'aigc_image_to_skin','model_version':'SKING_DDJ_v131'})
+   r=self.client.post('/skin/api/generate',data={'mode':'aigc_image_to_skin','model_version':'SKING_DDJ_v137'})
    self.assertEqual(r.status_code,403);self.assertIn('maintenance',r.text)
  def test_stage1_queue_payload(self):
   log=SimpleNamespace(id='probe',source='uploads/probe.png',mode='aigc_image_to_skin',model_version='SKING_DDJ_v131',is_public=False,pro_priority=False,is_pro=False)
@@ -60,4 +60,4 @@ class VersionedReleaseTests(unittest.TestCase):
 if __name__=='__main__':
  result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(VersionedReleaseTests))
  if not result.wasSuccessful():sys.exit(1)
- print('V131_CHECKS='+json.dumps({'passed':True,'tests':result.testsRun,'catalog':asyncio.run(g.get_models(current_user=object()))}))
+ print('V137_CHECKS='+json.dumps({'passed':True,'tests':result.testsRun,'catalog':asyncio.run(g.get_models(current_user=object()))}))

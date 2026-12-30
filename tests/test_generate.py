@@ -11,7 +11,7 @@ from main import app
 from auth import get_current_user, get_current_user_optional
 from models import User, GenerationLog, UserFeedback, CreditLog
 from pipeline_registry import (
-    SKING_DDJ_V61B, SKING_DDJ_V104, SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131,
+    SKING_DDJ_V61B, SKING_DDJ_V104, SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131, SKING_DDJ_V137,
 )
 import routers.generate
 
@@ -75,14 +75,14 @@ def test_get_models(client):
     response = client.get("/skin/api/models")
     assert response.status_code == 200
     data = response.json()
-    assert data["image_to_skin_models"] == ["SKING_DDJ_v131", "SKING_DDJ_v137"]
+    assert data["image_to_skin_models"] == ["SKING_DDJ_v137"]
     assert data["image_to_skin_options"]
     assert {option["model_version"] for option in data["image_to_skin_options"]} == set(data["image_to_skin_models"])
     assert data["text_to_skin_options"] == []
     assert data["image_edit_to_skin_options"] == []
 
 
-@pytest.mark.parametrize("model", [SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130])
+@pytest.mark.parametrize("model", [SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131])
 def test_retired_models_rejected_before_billing_or_enqueue(client, model):
     with patch("routers.generate.backend_utils.is_image_to_skin_enabled", return_value=True), \
          patch("routers.generate.lock_balance") as billing, \
@@ -455,7 +455,6 @@ def test_generation_result_update_rejects_model_version_change():
 
 
 def test_model_pipeline_mapping_is_immutable():
-    from pipeline_registry import SKING_DDJ_V137
     assert set(routers.generate.MODEL_PIPELINES) == {SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131, SKING_DDJ_V137}
     current = routers.generate.MODEL_PIPELINES[SKING_DDJ_V131]
     assert current.dense_uv_checkpoint_file == "SKING_DDJ_v131/parser.pt"
@@ -722,7 +721,7 @@ def test_submit_generate_uses_model_specific_credit_cost(mock_enqueue, generate_
     db.commit()
 
     import backend_utils
-    price_key = f"config:model_price:{SKING_DDJ_V131}"
+    price_key = f"config:model_price:{SKING_DDJ_V137}"
     backend_utils.redis_conn.set(price_key, "7")
 
     try:
@@ -1882,7 +1881,8 @@ def test_generate_pro_priority(mock_q_init, mock_enqueue, generate_from_image, d
     # Verify Queue was initialized with 'high_' prefix
     # Need to check the call arguments of Queue.__init__
     queue_names = [call.args[0] for call in mock_q_init.call_args_list]
-    assert "high_queue_real_to_render" in queue_names
+    assert "high_queue_real_to_render_v137" in queue_names
+    assert "high_queue_real_to_render" not in queue_names
 
 @patch("rq.Queue.enqueue")
 @patch("rq.Queue.__init__", return_value=None)
@@ -1897,8 +1897,9 @@ def test_generate_normal_priority(mock_q_init, mock_enqueue, generate_from_image
     
     # Verify Queue was initialized WITHOUT 'high_' prefix
     queue_names = [call.args[0] for call in mock_q_init.call_args_list]
-    assert "queue_real_to_render" in queue_names
-    assert "high_queue_real_to_render" not in queue_names
+    assert "queue_real_to_render_v137" in queue_names
+    assert "high_queue_real_to_render_v137" not in queue_names
+    assert "queue_real_to_render" not in queue_names
 
 
 @patch("routers.generate.BackgroundTasks.add_task")
@@ -2041,7 +2042,7 @@ def test_generate_image_edit_to_skin_maintenance_block(mock_is_enabled, client, 
 
 def test_generate_model_maintenance_block(generate_from_image, db):
     import backend_utils
-    key = f"config:model_maintenance:{SKING_DDJ_V131}"
+    key = f"config:model_maintenance:{SKING_DDJ_V137}"
     backend_utils.redis_conn.set(key, "1")
     try:
         response = generate_from_image(prompt="maintenance test", public_license_consent=True)
@@ -2082,7 +2083,6 @@ def test_retired_v104b_rejects_new_generation_requests(client):
 ])
 def test_generate_uses_decoded_image_type(client, db, monkeypatch, fmt, mime, suffix):
     from unittest.mock import Mock
-    from pipeline_registry import SKING_DDJ_V131
 
     data = io.BytesIO()
     Image.new("RGB", (768, 768), color="red").save(data, format=fmt if fmt.isupper() else "PNG")
@@ -2096,7 +2096,7 @@ def test_generate_uses_decoded_image_type(client, db, monkeypatch, fmt, mime, su
     monkeypatch.setattr(routers.generate, "enqueue_generation_task", enqueue)
     response = client.post(
         "/skin/api/generate",
-        data={"mode": "aigc_image_to_skin", "model_version": SKING_DDJ_V131, "public_license_consent": "true"},
+        data={"mode": "aigc_image_to_skin", "model_version": SKING_DDJ_V137, "public_license_consent": "true"},
         files={"file": ("source.png", payload, "application/octet-stream")},
     )
     if mime:

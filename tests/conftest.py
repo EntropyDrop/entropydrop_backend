@@ -87,7 +87,7 @@ def generate_from_image(client, monkeypatch):
     """Use the public image-to-skin product with a local PNG and no external storage."""
     import io
     from PIL import Image
-    from pipeline_registry import SKING_DDJ_V131
+    from pipeline_registry import SKING_DDJ_V137
 
     buffer = io.BytesIO()
     Image.new("RGB", (768, 768), color="red").save(buffer, format="PNG")
@@ -96,7 +96,7 @@ def generate_from_image(client, monkeypatch):
     def submit(**fields):
         return client.post("/skin/api/generate", data={
             "mode": "aigc_image_to_skin",
-            "model_version": SKING_DDJ_V131,
+            "model_version": SKING_DDJ_V137,
             **fields,
         }, files={"file": ("source.png", buffer.getvalue(), "image/png")})
 
