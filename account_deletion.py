@@ -75,6 +75,7 @@ def _count_active_redis_jobs_for_user(db: Session, user_id: str, redis_conn) -> 
         from rq.job import Job
         from rq.registry import DeferredJobRegistry, ScheduledJobRegistry, StartedJobRegistry
         from routers.generate import collect_active_generation_log_ids
+        from pipeline_registry import SKIN_QUEUE_NAMES
 
         queue_names = (
             "queue_text_to_image",
@@ -83,10 +84,7 @@ def _count_active_redis_jobs_for_user(db: Session, user_id: str, redis_conn) -> 
             "high_queue_image_edit",
             "queue_image_to_skin",
             "high_queue_image_to_skin",
-            "queue_real_to_render",
-            "high_queue_real_to_render",
-            "queue_render_to_uv",
-            "high_queue_render_to_uv",
+            *SKIN_QUEUE_NAMES,
         )
         queues = [Queue(name, connection=redis_conn) for name in queue_names]
         active_log_ids = collect_active_generation_log_ids(

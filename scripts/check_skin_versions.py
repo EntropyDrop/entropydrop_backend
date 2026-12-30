@@ -22,15 +22,16 @@ class VersionedReleaseTests(unittest.TestCase):
  def tearDown(self):app.dependency_overrides.clear()
  def test_catalog(self):
   d=self.client.get('/skin/api/models').json()
-  self.assertEqual(d['image_to_skin_models'],['SKING_DDJ_v131'])
+  self.assertEqual(d['image_to_skin_models'],['SKING_DDJ_v131','SKING_DDJ_v137'])
   self.assertEqual(d['text_to_skin_options'],[]);self.assertEqual(d['image_edit_to_skin_options'],[])
-  self.assertEqual(d['image_to_skin_options'][0]['model_version'],'SKING_DDJ_v131')
+  self.assertEqual({o['model_version'] for o in d['image_to_skin_options']},set(d['image_to_skin_models']))
  def test_pipeline(self):
   a=get_pipeline('SKING_DDJ_v130').to_task_payload();b=get_pipeline('SKING_DDJ_v131').to_task_payload()
   self.assertEqual(b['dense_uv_checkpoint_file'],'SKING_DDJ_v131/parser.pt');self.assertEqual(b['DMR_mappings_dir'],'SKING_DDJ_v131/mappings')
   for key in a:
    if key not in ['dense_uv_checkpoint_file','DMR_mappings_dir']:self.assertEqual(a[key],b[key])
   self.assertEqual(a['provider_model'],'nano-banana-pro')
+  self.assertEqual(get_pipeline('SKING_DDJ_v137').to_task_payload(),{**b,'provider_model':'SKING_DDJ_v137'})
   p=get_pipeline('SKING_DDJ_v130').to_task_payload();self.assertEqual(p['dense_uv_checkpoint_file'],'SKING_DDJ_v130/parser.pt');self.assertEqual(p['DMR_mappings_dir'],'SKING_DDJ_v130/mappings');self.assertTrue(is_sking_ddj_model('SKING_DDJ_v130'))
  def test_historical_pipeline_preserved(self):
   for v in ['SKING_DDJ_v101c','SKING_DDJ_v104b']:self.assertTrue(is_sking_ddj_model(v));self.assertTrue(get_pipeline(v).dense_uv_checkpoint_file)

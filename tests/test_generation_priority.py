@@ -411,3 +411,38 @@ def test_migration_backfills_only_priority_and_preserves_snapshots():
                 ("free", 0, "cc-by-nc-4.0", 0), ("pro", 1, "commercial", 1),
             ]
             migration.downgrade()
+
+
+def test_v137_dedicated_queues_keep_repair_and_poll_identity(db, subscriber, redis_conn):
+    from pipeline_registry import SKING_DDJ_V137, V137_RENDER, V137_REPAIR
+    user, _ = subscriber
+    log = generation(
+        db, user, id="v137-private-queue", mode="aigc_image_to_skin",
+        model_version=SKING_DDJ_V137, source="uploads/seed.png", seed=0,
+        provider_task_id="accepted", image_to_skin_edited_result="test/edited.png",
+    )
+    redis_conn.rpush("rq:queue:queue_real_to_render", "unrelated-v131")
+    job = generate.enqueue_real_to_render_task(log, False, "image/png")
+    assert job.origin == V137_RENDER
+    assert job.args[5] == job.args[6]["provider_model"] == SKING_DDJ_V137
+    assert job.args[6]["seed"] == 0
+    assert job.args[6]["dense_uv_checkpoint_file"] == "SKING_DDJ_v131/parser.pt"
+    assert generate.get_queue_position(db, log.id) == 0
+    resume = generate.enqueue_real_to_render_resume_task(log, False)
+    assert resume.origin == V137_RENDER and resume.args[6] == SKING_DDJ_V137
+    assert resume.args[7] == job.args[6]
+    repair = generate.enqueue_render_to_uv_task(log, False)
+    assert repair.origin == V137_REPAIR
+    assert repair.args[4:] == (SKING_DDJ_V137, "SKING_DDJ_v131/parser.pt", "SKING_DDJ_v131/mappings")
+    poll = Queue(V137_RENDER, connection=redis_conn).enqueue(
+        "tasks.poll_real_to_render", args=(log.id,), job_id=f"real_to_render_poll_{log.id}_1"
+    )
+    log.pro_priority = True
+    db.commit()
+    priority.sync_pro_priority(db)
+    for record in (job, resume, repair, poll):
+        assert redis_conn.hget(record.key, "origin") == f"high_{record.origin}".encode()
+    assert redis_conn.lrange("rq:queue:queue_real_to_render", 0, -1) == [b"unrelated-v131"]
+    assert not generate.apply_generation_result_update(log, {"model_version": "SKING_DDJ_v131", "status": "success"})
+    assert generate.apply_generation_result_update(log, {"model_version": SKING_DDJ_V137, "status": "success",
+                                                         "result": "generations/ok.png"})

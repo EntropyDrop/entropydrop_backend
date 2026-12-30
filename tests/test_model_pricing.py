@@ -526,3 +526,20 @@ def test_open_tabs_can_submit_existing_options_after_prices_become_equal(
     db.refresh(pricing_user)
     assert pricing_user.credits == 96
     assert db.get(models.GenerationLog, response.json()["id"]).credits_charged == 4
+
+
+def test_v137_inherits_skin_prices_until_priced_separately(client, pricing_store, pricing_user):
+    from pipeline_registry import SKING_DDJ_V137
+    pricing_store.set("config:model_price:SKING_DDJ_v131", "5")
+    pricing_store.set("config:model_free_price:SKING_DDJ_v131", "5")
+    resp = client.get("/skin/api/models").json()
+    assert resp["image_to_skin_options"] == [
+        {"id": v, "model_version": v} for v in [SKING_DDJ_V131, SKING_DDJ_V137]
+    ]
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V137) == 5
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V137, is_pro=True) == 5
+    pricing_store.set("config:model_price:SKING_DDJ_v137", "0")
+    pricing_store.set("config:model_free_price:SKING_DDJ_v137", "7")
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V137) == 7
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V137, is_pro=True) == 0
+    assert backend_utils.get_model_credit_cost(SKING_DDJ_V131) == 5

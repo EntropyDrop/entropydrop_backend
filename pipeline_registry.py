@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 
+SKING_DDJ_V137 = "SKING_DDJ_v137"
 SKING_DDJ_V131 = "SKING_DDJ_v131"
 SKING_DDJ_V130 = "SKING_DDJ_v130"
 SKING_DDJ_V101C = "SKING_DDJ_v101c"
@@ -9,6 +10,25 @@ SKING_DDJ_V104B = "SKING_DDJ_v104b"
 SKING_DDJ_V104 = "SKING_DDJ_v104"
 SKING_DDJ_V61B = "SKING_DDJ_v61b"
 SKING_DDJ_MODEL_PREFIX = "SKING_DDJ_"
+
+
+# Queue names are internal constants. Never interpolate untrusted model names.
+# Only ds has v137. Polling, retry, and UV repair must remain on its queues.
+REAL_TO_RENDER = "queue_real_to_render"
+RENDER_TO_UV = "queue_render_to_uv"
+V137_RENDER = "queue_real_to_render_v137"
+V137_REPAIR = "queue_render_to_uv_v137"
+SKIN_QUEUE_NAMES = tuple(
+    prefix + queue
+    for queue in (REAL_TO_RENDER, RENDER_TO_UV, V137_RENDER, V137_REPAIR)
+    for prefix in ("", "high_")
+)
+
+
+def skin_queues(model_version: str | None) -> tuple[str, str]:
+    if model_version == SKING_DDJ_V137:
+        return V137_RENDER, V137_REPAIR
+    return REAL_TO_RENDER, RENDER_TO_UV
 
 
 @dataclass(frozen=True)
@@ -56,6 +76,12 @@ MODEL_PIPELINES = MappingProxyType(
     {
         SKING_DDJ_V131: replace(
             _V104B_PIPELINE,
+            dense_uv_checkpoint_file="SKING_DDJ_v131/parser.pt",
+            DMR_mappings_dir="SKING_DDJ_v131/mappings",
+        ),
+        SKING_DDJ_V137: replace(
+            _V104B_PIPELINE,
+            provider_model=SKING_DDJ_V137,
             dense_uv_checkpoint_file="SKING_DDJ_v131/parser.pt",
             DMR_mappings_dir="SKING_DDJ_v131/mappings",
         ),

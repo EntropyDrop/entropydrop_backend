@@ -8,6 +8,7 @@ from redis import Redis
 import models
 from config import settings
 from database import SessionLocal
+from pipeline_registry import REAL_TO_RENDER, RENDER_TO_UV, skin_queues
 
 logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = ("pending", "processing", "pending_skin", "processing_skin")
@@ -16,9 +17,9 @@ STAGE_QUEUES = {
     "text_to_image": "queue_text_to_image",
     "image_edit": "queue_image_edit",
     "image_to_skin": "queue_image_to_skin",
-    "real_to_render": "queue_real_to_render",
-    "real_to_render_resume": "queue_real_to_render",
-    "render_to_uv": "queue_render_to_uv",
+    "real_to_render": REAL_TO_RENDER,
+    "real_to_render_resume": REAL_TO_RENDER,
+    "render_to_uv": RENDER_TO_UV,
 }
 # Refreshed while active; terminal jobs do not leave permanent Redis keys.
 PRIORITY_TTL = 7 * 24 * 3600
@@ -83,22 +84,25 @@ def sync_pro_priority(db, user_id=None):
     # Use the normal queue itself as the poll index, avoiding a Redis-wide
     # key scan for every active generation on every reconciliation pass.
     polls = {}
-    for raw_id in redis_conn.lrange("rq:queue:queue_real_to_render", 0, -1):
-        job_id = raw_id.decode() if isinstance(raw_id, bytes) else raw_id
-        if job_id.startswith("real_to_render_poll_"):
-            log_id, _, number = job_id.removeprefix("real_to_render_poll_").rpartition("_")
-            if number.isdigit():
-                polls.setdefault(log_id, []).append(job_id)
+    for render_queue in {skin_queues(log.model_version)[0] for log in logs}:
+        for raw_id in redis_conn.lrange(f"rq:queue:{render_queue}", 0, -1):
+            job_id = raw_id.decode() if isinstance(raw_id, bytes) else raw_id
+            if job_id.startswith("real_to_render_poll_"):
+                log_id, _, number = job_id.removeprefix("real_to_render_poll_").rpartition("_")
+                if number.isdigit():
+                    polls.setdefault((render_queue, log_id), []).append(job_id)
     for log in logs:
         # Workers consult this on each handoff, including scheduled provider
         # polls. A running stage is never interrupted or resubmitted.
         redis_conn.set(f"generation:pro_priority:{log.id}", "1", ex=PRIORITY_TTL)
+        render_queue, uv_queue = skin_queues(log.model_version)
+        routes = {REAL_TO_RENDER: render_queue, RENDER_TO_UV: uv_queue}
         for stage, queue_name in STAGE_QUEUES.items():
-            promote_job(redis_conn, log.id, f"generation_{log.id}_{stage}", queue_name)
+            promote_job(redis_conn, log.id, f"generation_{log.id}_{stage}", routes.get(queue_name, queue_name))
         # Polls have numbered IDs. Move only polls actually queued, preserving
         # delayed retries in their existing RQ scheduler until they become due.
-        for job_id in polls.get(log.id, ()):
-            promote_job(redis_conn, log.id, job_id, "queue_real_to_render")
+        for job_id in polls.get((render_queue, log.id), ()):
+            promote_job(redis_conn, log.id, job_id, render_queue)
 
 
 def sync_after_payment(db, user_id):

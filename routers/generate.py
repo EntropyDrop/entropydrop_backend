@@ -22,6 +22,9 @@ from config import settings
 from pipeline_registry import (
     MODEL_PIPELINES,
     SKING_DDJ_V131,
+    SKING_DDJ_V137,
+    SKIN_QUEUE_NAMES,
+    skin_queues,
     SKING_DDJ_MODEL_PREFIX,
     get_pipeline,
     is_sking_ddj_model,
@@ -287,7 +290,8 @@ def enqueue_real_to_render_task(
     pipeline = get_pipeline(log.model_version)
 
     prefix = generation_queue_prefix(log, is_pro_active)
-    queue = Queue(f"{prefix}queue_real_to_render", connection=redis_conn)
+    render_queue, _ = skin_queues(log.model_version)
+    queue = Queue(prefix + render_queue, connection=redis_conn)
     return queue.enqueue(
         "tasks.submit_real_to_render",
         args=(
@@ -326,7 +330,8 @@ def enqueue_real_to_render_resume_task(
         )
     pipeline = get_pipeline(log.model_version)
     prefix = generation_queue_prefix(log, is_pro_active)
-    queue = Queue(f"{prefix}queue_real_to_render", connection=redis_conn)
+    render_queue, _ = skin_queues(log.model_version)
+    queue = Queue(prefix + render_queue, connection=redis_conn)
     return queue.enqueue(
         "tasks.resume_real_to_render",
         args=(
@@ -374,8 +379,9 @@ def enqueue_render_to_uv_task(
     pipeline = get_pipeline(log.model_version)
 
     prefix = generation_queue_prefix(log, is_pro_active)
+    _, uv_queue = skin_queues(log.model_version)
     queue = Queue(
-        f"{prefix}queue_render_to_uv",
+        prefix + uv_queue,
         connection=redis_conn,
     )
     return queue.enqueue(
@@ -478,14 +484,15 @@ def get_queue_position(db: Session, log_id: str) -> int:
         return 0
     if uses_real_to_render_pipeline(log):
         try:
+            render_queue, uv_queue = skin_queues(log.model_version)
             # One Redis snapshot counts queued stage-2 UV work ahead of queued
             # stage-1 task groups and avoids double-counting during promotion.
             return int(redis_conn.eval(
                 TASK_GROUP_QUEUE_POSITION_SCRIPT, 4,
-                "rq:queue:high_queue_render_to_uv",
-                "rq:queue:queue_render_to_uv",
-                "rq:queue:high_queue_real_to_render",
-                "rq:queue:queue_real_to_render",
+                f"rq:queue:high_{uv_queue}",
+                f"rq:queue:{uv_queue}",
+                f"rq:queue:high_{render_queue}",
+                f"rq:queue:{render_queue}",
                 make_generation_job_id(log.id, "real_to_render"),
                 make_generation_job_id(log.id, "real_to_render_resume"),
                 make_generation_job_id(log.id, "render_to_uv"),
@@ -534,7 +541,7 @@ def display_log_name(log):
 
 ALLOWED_MODES = {"aigc_image_to_skin", "aigc_text_to_skin", "aigc_image_edit_to_skin"}
 
-AVAILABLE_IMAGE_TO_SKIN_MODELS = [SKING_DDJ_V131]
+AVAILABLE_IMAGE_TO_SKIN_MODELS = [SKING_DDJ_V131, SKING_DDJ_V137]
 
 AVAILABlE_TEXT_TO_IMAGE_MODELS = [
     'z_image'
@@ -2162,10 +2169,8 @@ def requeue_existing_dense_uv_stage_one_job(log: models.GenerationLog) -> bool:
             f"Refusing to resubmit {job_id}: unexpected function "
             f"{job.func_name!r}"
         )
-    if job.origin not in {
-        "queue_real_to_render",
-        "high_queue_real_to_render",
-    }:
+    render_queue, _ = skin_queues(log.model_version)
+    if job.origin not in {render_queue, f"high_{render_queue}"}:
         raise RuntimeError(
             f"Refusing to resubmit {job_id}: unexpected queue "
             f"{job.origin!r}"
@@ -2289,10 +2294,7 @@ def re_enqueue_if_missing():
             Queue("high_queue_image_edit", connection=redis_conn),
             Queue("queue_image_to_skin", connection=redis_conn),
             Queue("high_queue_image_to_skin", connection=redis_conn),
-            Queue("queue_real_to_render", connection=redis_conn),
-            Queue("high_queue_real_to_render", connection=redis_conn),
-            Queue("queue_render_to_uv", connection=redis_conn),
-            Queue("high_queue_render_to_uv", connection=redis_conn),
+            *(Queue(name, connection=redis_conn) for name in SKIN_QUEUE_NAMES),
         ]
         
         active_log_ids = collect_active_generation_log_ids(

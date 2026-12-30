@@ -75,9 +75,9 @@ def test_get_models(client):
     response = client.get("/skin/api/models")
     assert response.status_code == 200
     data = response.json()
-    assert data["image_to_skin_models"] == ["SKING_DDJ_v131"]
+    assert data["image_to_skin_models"] == ["SKING_DDJ_v131", "SKING_DDJ_v137"]
     assert data["image_to_skin_options"]
-    assert all(option["model_version"] == "SKING_DDJ_v131" for option in data["image_to_skin_options"])
+    assert {option["model_version"] for option in data["image_to_skin_options"]} == set(data["image_to_skin_models"])
     assert data["text_to_skin_options"] == []
     assert data["image_edit_to_skin_options"] == []
 
@@ -455,7 +455,8 @@ def test_generation_result_update_rejects_model_version_change():
 
 
 def test_model_pipeline_mapping_is_immutable():
-    assert set(routers.generate.MODEL_PIPELINES) == {SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131}
+    from pipeline_registry import SKING_DDJ_V137
+    assert set(routers.generate.MODEL_PIPELINES) == {SKING_DDJ_V101C, SKING_DDJ_V104B, SKING_DDJ_V130, SKING_DDJ_V131, SKING_DDJ_V137}
     current = routers.generate.MODEL_PIPELINES[SKING_DDJ_V131]
     assert current.dense_uv_checkpoint_file == "SKING_DDJ_v131/parser.pt"
     assert current.DMR_mappings_dir == "SKING_DDJ_v131/mappings"
@@ -550,7 +551,8 @@ def test_sking_ddj_model_routes_to_real_to_render_without_retry(
 
     assert len(enqueued) == 1
     queue_name, args, kwargs = enqueued[0]
-    assert queue_name == "high_queue_real_to_render"
+    expected = "high_queue_real_to_render_v137" if model_version == "SKING_DDJ_v137" else "high_queue_real_to_render"
+    assert queue_name == expected
     assert args[0] == "tasks.submit_real_to_render"
     assert kwargs["args"] == (
         "dense-route",

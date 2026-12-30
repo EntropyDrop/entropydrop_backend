@@ -85,6 +85,13 @@ def get_model_credit_cost(model_name: str, *, is_pro: bool = False) -> int:
     price_keys = [f"config:model_price:{model_name}"]
     if not is_pro:
         price_keys.insert(0, f"config:model_free_price:{model_name}")
+    # Preserve the current skin rate until v137 is explicitly priced in admin.
+    # An explicit v137 price (including zero) always takes precedence.
+    from pipeline_registry import SKING_DDJ_V131, SKING_DDJ_V137
+    if model_name == SKING_DDJ_V137:
+        if not is_pro:
+            price_keys.append(f"config:model_free_price:{SKING_DDJ_V131}")
+        price_keys.append(f"config:model_price:{SKING_DDJ_V131}")
     for key in price_keys:
         try:
             val = redis_conn.get(key)
