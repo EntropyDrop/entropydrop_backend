@@ -81,6 +81,17 @@ class User(Base):
         return self.is_pro
 
 
+class AccountGrowth(Base):
+    """First registration-day channel and two return flags. No visit history."""
+    __tablename__ = "account_growth"
+
+    user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    source = Column(String(16), nullable=False)
+    first_seen_at = Column(DateTime(timezone=True), nullable=False)
+    returned_d1 = Column(Boolean, nullable=False, server_default=false())
+    returned_d7 = Column(Boolean, nullable=False, server_default=false())
+
+
 class AuthSession(Base):
     """Server-revocable browser login session; only a token hash is persisted."""
     __tablename__ = "auth_sessions"

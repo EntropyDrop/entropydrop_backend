@@ -2,6 +2,37 @@
 
 FastAPI backend for EntropyDrop skin generation, collections, orders, subscriptions, and the public ledger API.
 
+## Registration, retention and digital sales
+
+Run `alembic upgrade head` before rolling out the API. Revision `71c40895f3ae`
+adds only `account_growth`, with one optional row per account. Older services
+can run alongside it. Keep the table if rolling back the API to preserve data.
+
+The website sends `POST /api/users/me/activity` when a signed-in account is
+visible, at most once per UTC day. Only a fixed channel label is accepted, for
+example `{"source":"youtube"}`. The first observation on the registration day
+wins across tabs and sessions. Later activity can only mark returns on UTC days
+1 and 7. No campaign text, tracking cookie, full URL or visit history is stored.
+The account service skips administrators and requests bearing DNT or Global
+Privacy Control. Account deletion removes the observation.
+
+Administrators can read `GET /api/monitor/growth-stats?days=30`. The window
+includes today in UTC and accepts 1 through 365 days. Counts exclude administrators.
+
+- Divide `generated` and `paid_signups` by `signups` to measure new accounts that
+  completed a skin or photo-pet generation or paid for a digital order so far.
+  Channels lacking a registration-day observation remain `unattributed`.
+- Divide `d1_retained` and `d7_retained` by the corresponding eligible count.
+  Eligibility requires an observation on registration day and a fully elapsed
+  return day. Display an unavailable value when the denominator is zero.
+- Sales cover all accounts with paid USD Credit Pack and Pro orders in the
+  selected period, including repeat buyers. Each checkout counts once.
+  `gross_cents` includes tax. `refund_cents` includes successful refunds against
+  those orders as of the report, independent of refund date. Pending and failed
+  refunds do not reduce the amount. When `unknown_refund_orders` is positive,
+  known refunds are a lower bound. Disputes are counted separately. Provider
+  fees, unsettled purchases and physical orders are outside this report.
+
 ## Campaign notification links
 
 Apply migration `d6a28f7c913e` with `alembic upgrade head` before deploying this

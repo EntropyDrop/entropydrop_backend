@@ -86,6 +86,52 @@ def test_empty_and_legacy_database_upgrade_to_head(postgres, legacy):
         assert actual == set(table.columns.keys()), name
 
 
+def test_account_growth_migration_first_observation_race_and_deletion(postgres):
+    from account_growth import AccountActivity, growth_stats, observe_activity
+
+    engine, url = postgres
+    migrate(url, "upgrade", "e84072da9c35")
+    joined = datetime(2026, 6, 1, 23, 58, tzinfo=timezone.utc)
+    with Session(engine) as db:
+        db.add(models.User(id="first", email="first@example.test", created_at=joined))
+        db.commit()
+    migrate(url, "upgrade", "71c40895f3ae")
+    barrier = threading.Barrier(2)
+
+    def register(source):
+        with Session(engine) as db:
+            user = db.get(models.User, "first")
+            barrier.wait(timeout=10)
+            observe_activity(db, user, AccountActivity(source=source), joined + timedelta(seconds=1))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(register, ["chatgpt", "tiktok"]))
+
+    with Session(engine) as db:
+        first = db.query(models.AccountGrowth).one()
+        assert first.source in {"chatgpt", "tiktok"}
+        user = db.get(models.User, "first")
+        observe_activity(db, user, AccountActivity(source="direct"), joined + timedelta(minutes=3))
+        db.add(models.GenerationLog(user_id=user.id, mode="aigc_text_to_skin", status="success", created_at=joined))
+        db.add(models.Order(
+            user_id=user.id, status="partially_refunded", order_type="credits", total_price=5.05,
+            paid_at=joined + timedelta(hours=5), stripe_checkout_session_id="test_session",
+            payment_review_state={"refunds": {"ref_1": {"amount": 205, "status": "succeeded"}}},
+        ))
+        db.commit()
+        summary = growth_stats(db, 30, joined + timedelta(days=8))
+        assert len(summary["channels"]) == 1
+        row = summary["channels"][0]
+        assert row["source"] == first.source
+        assert row["d1_retained"] == row["generated"] == row["paid_signups"] == 1
+        assert row["gross_cents"] == 505 and row["refund_cents"] == 205
+        db.delete(user)
+        db.commit()
+        assert db.query(models.AccountGrowth).count() == 0
+    migrate(url, "downgrade", "e84072da9c35")
+    assert not sa.inspect(engine).has_table("account_growth")
+
+
 def test_upgrade_wipes_legacy_paypal_orders_while_preserving_addresses(postgres):
     engine, url = postgres
     migrate(url, "upgrade", "e3a97d50c812")

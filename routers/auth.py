@@ -12,7 +12,8 @@ from config import allowed_web_origins, settings
 import models
 import schemas
 import auth
-from datetime import datetime, date
+from datetime import datetime, date, timezone
+from account_growth import AccountActivity, observe_activity
 import backend_utils
 from backend_utils import is_text_to_skin_enabled, is_image_to_skin_enabled, is_image_edit_to_skin_enabled, is_payment_enabled
 from rate_limit import limiter, get_authenticated_or_remote_address
@@ -234,6 +235,20 @@ def get_my_profile(
     current_user: models.User = Depends(auth.get_current_user),
 ):
     return _my_profile(current_user, response, db)
+
+
+@router.post("/api/users/me/activity", status_code=204)
+@limiter.limit("15/minute; 100/hour", key_func=get_authenticated_or_remote_address)
+def account_activity(
+    activity: AccountActivity,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.authenticated_account),
+):
+    _validate_session_request_origin(request)
+    if request.headers.get("dnt") != "1" and request.headers.get("sec-gpc") != "1":
+        observe_activity(db, current_user, activity, datetime.now(timezone.utc))
+    return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/api/users/agree_terms", response_model=schemas.UserResponse)

@@ -18,8 +18,9 @@ from models import (
     User, GenerationLog, Order, CollectionItem, UserLike, UserFeedback,
     Collection, OrderItem, ForumPost, ForumComment,
     ForumPostLike, ForumNotification, CreditLog, AuthSession, SpaceApiKey,
-    SpaceAgentAuthorization, DigitalCheckout, PetPhotoJob,
+    SpaceAgentAuthorization, DigitalCheckout, PetPhotoJob, AccountGrowth,
 )
+from account_growth import growth_stats
 from account_deletion import (
     ensure_deletable_target,
     ensure_user_writable,
@@ -292,6 +293,19 @@ def get_monitor_stats(
         "history": history,
         "history_24h": history_24h
     }
+
+
+@router.get("/growth-stats")
+@limiter.limit("30/minute; 600/hour", key_func=get_authenticated_or_remote_address, override_defaults=True)
+def get_growth_stats(
+    request: Request,
+    response: Response,
+    days: int = Query(default=30, ge=1, le=365),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return growth_stats(db, days)
 
 
 def _clean_feedback_model_token(value: Optional[str]) -> Optional[str]:
@@ -1099,6 +1113,7 @@ def admin_delete_user_by_email(
     ).delete(synchronize_session=False)
 
     # 8. Delete auth sessions / Space API keys / Space agent grants and finally the user
+    db.query(AccountGrowth).filter(AccountGrowth.user_id == user_id).delete(synchronize_session=False)
     db.query(AuthSession).filter(AuthSession.user_id == user_id).delete(synchronize_session=False)
     db.query(SpaceApiKey).filter(SpaceApiKey.user_id == user_id).delete(synchronize_session=False)
     db.query(SpaceAgentAuthorization).filter(SpaceAgentAuthorization.user_id == user_id).delete(synchronize_session=False)

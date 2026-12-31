@@ -205,11 +205,12 @@ def verify_google_token(token: str):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid Google token")
 
-def get_current_user(
+def authenticated_account(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Security(security),
     db: Session = Depends(get_db),
 ):
+    """Authenticate without applying login rewards or other account changes."""
     token = credentials.credentials
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
@@ -225,12 +226,20 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Token has expired")
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Could not validate credentials")
-    
+    request.state.rate_limit_principal = f"user:{user.id}"
+    return user
+
+
+def get_current_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Security(security),
+    db: Session = Depends(get_db),
+):
+    user = authenticated_account(request, credentials, db)
     import backend_utils
     backend_utils.award_daily_login_credits(
         db, user, recheck_monthly=request.url.path.rstrip("/").endswith("/api/users/me"),
     )
-    request.state.rate_limit_principal = f"user:{user.id}"
     return user
 
 def get_current_admin(user: models.User = Depends(get_current_user)):
