@@ -296,6 +296,19 @@ def test_photo_migrations_preserve_legacy_receipts_without_assuming_visibility()
     engine.dispose()
 
 
+def test_upgrade_blocks_old_submissions_before_billing_but_keeps_receipts_readable(client, db, queue, monkeypatch):
+    monkeypatch.setattr(photo.settings, "PET_MIN_CLIENT_VERSION", 2)
+    denied = submit(client)
+    assert denied.status_code == 409 and denied.json()["detail"] == "pet_client_upgrade_required"
+    assert queue.owner.credits == 20 and not db.query(PetPhotoJob).count()
+    queue.redis.pipeline.assert_not_called()
+    client.headers["X-Pet-Client"] = "2"
+    job = submit(client)
+    del client.headers["X-Pet-Client"]
+    assert job.status_code == 202 and queue.owner.credits == 15
+    assert status(client, job.json()).status_code == 200
+
+
 def test_retry_charges_once_and_queues_only_a_sanitized_thumbnail(client, db, queue):
     response = submit(client)
     assert response.status_code == 202 and "no-store" in response.headers["cache-control"]

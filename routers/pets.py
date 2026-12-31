@@ -6,7 +6,7 @@ import re
 from typing import Annotated, Literal
 import unicodedata
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
@@ -19,9 +19,18 @@ from models import Pet, PetLike, PetPhotoJob, PetReferenceImage, User
 from routers import pet_codex
 
 
-def private_response(response: Response):
+def private_response(request: Request, response: Response):
     # Even discovery can include viewer-specific likes and ownership.
     response.headers["Cache-Control"] = "private, no-store"
+    # This shared dependency also covers photo submissions, before charging
+    # or enqueueing. Keep reads available for old saves and outstanding jobs.
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        minimum = settings.PET_MIN_CLIENT_VERSION
+        version = request.headers.get("X-Pet-Client", "1")
+        if minimum > 1 and (not re.fullmatch(r"[1-9][0-9]{0,3}", version) or int(version) < minimum):
+            raise HTTPException(409, "pet_client_upgrade_required", headers={
+                "Cache-Control": "private, no-store", "X-Pet-Min-Client": str(minimum),
+            })
 
 
 router = APIRouter(prefix="/api/pets", tags=["pets"], dependencies=[Depends(private_response)])
@@ -41,13 +50,17 @@ def validate_config(species: Species, config: dict):
     # Earlier v1 cats omit some or all face controls. Preserve their payloads
     # exactly and validate every supplied field, including explicit nulls.
     required = fields - {"face", "head", "cheeks", "nose"} if species == "cat" else fields
-    allowed = fields | {"marks", "markingMap"} if species == "dog" else fields
+    optional_colors = schema.get("optionalColors", ())
+    optional_options = schema.get("optionalOptions", {})
+    allowed = fields | set(optional_colors) | set(optional_options)
+    if species == "dog":
+        allowed.update(("marks", "markingMap"))
     if not required <= config.keys() <= allowed:
         raise invalid
-    for key, values in schema["options"].items():
+    for key, values in (schema["options"] | optional_options).items():
         if key in config and config[key] not in values:
             raise invalid
-    for key in schema["colors"]:
+    for key in (*schema["colors"], *optional_colors):
         if key not in config:
             continue
         value = config[key]

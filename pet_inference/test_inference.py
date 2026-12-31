@@ -174,3 +174,124 @@ class PhotoTests(unittest.TestCase):
         with patch.object(OpenerDirector, "open", side_effect=TimeoutError("private image info")):
             with self.assertRaisesRegex(RuntimeError, "^pet_model_unavailable$"):
                 infer_pet(photo())
+
+
+class ColorSamplingTests(unittest.TestCase):
+    def test_points_are_unique_integer_pairs_and_cost_is_bounded(self):
+        from pet_inference.appearance import _points, MAX_POINTS
+        self.assertEqual(_points([0, 1000]), [(0, 1000)])
+        for invalid in (None, "500", True, [True, 2], [0.0, 1], [-1, 0], [0, 1001], [[[1, 1]]], [50], {}):
+            self.assertEqual(_points(invalid), [])
+        self.assertEqual(_points([[5, 10], [5, 10], None, [], [1000, 0], [1, False]]), [(5, 10), (1000, 0)])
+        self.assertEqual(len(_points([[i, i] for i in range(1000)])), MAX_POINTS)
+
+    def test_filter_before_median_and_reject_points_on_the_other_patch(self):
+        from pet_inference.appearance import _sample
+        image = Image.new("RGB", (100, 40), "#806040")
+        image.paste("#886644", (25, 0, 50, 40))
+        image.paste("#603820", (50, 0, 75, 40))
+        image.paste("#158022", (75, 0, 100, 40))
+        coords = [[900, 0], [640, 800], [120, 500], [390, 500], [120, 500]]
+        self.assertEqual(_sample(image, coords, "#806040", "#603820"), [132, 99, 66])
+        c = infer(dict(species="dog", preset="shiba", coat="#806040", accent="#603820",
+                       samples={"coat": coords, "accent": [[900, 0]]}), photo(image))["config"]
+        self.assertEqual((c["coat"], c["accent"]), ("#836241", "#603820"))
+
+    def test_distant_multi_points_cannot_grey_out_white_fur(self):
+        traits = dict(species="cat", preset="british", coat="#ffffff",
+                      samples={"coat": [[500, 500], [250, 120], ["bad", None]]})
+        self.assertEqual(infer(traits, photo(Image.new("RGB", (80, 80), "#c5c5c5")))["config"]["coat"], "#ffffff")
+
+    def test_husky_multi_points_must_agree_on_both_regions(self):
+        image = Image.new("RGB", (80, 80), "#eeeeee")
+        image.paste("#111111", (0, 0, 80, 32))
+        traits = dict(species="dog", preset="husky", coat="#eeeeee", accent="#111111")
+        for chest, coat in (([[100, 900], [650, 800]], "#111111"), (None, "#eeeeee")):
+            got = infer(dict(traits, samples={"cap": [[250, 250], [740, 230]], "chest": chest}), photo(image))
+            self.assertEqual(got["config"]["coat"], coat)
+
+    def test_optional_chest_and_feet_are_independent_and_follow_actual_fur(self):
+        pic = Image.new("RGB", (100, 100), "#917050")
+        pic.paste("#434341", (0, 70, 100, 100))
+        traits = dict(species="cat", preset="american", coat="#977758", pattern="tabby")
+        details = {"belly": {"color": "#917050", "points": [[400, 500], [500, 600]]},
+                   "paws": {"color": "#434341", "points": [[320, 900], [600, 920]]},
+                   "coat": "#123456", "pattern": "spotted"}
+        with patch.object(OpenerDirector, "open", side_effect=[reply(traits), reply(details)]) as send:
+            c = infer_pet(photo(pic))["config"]
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual((c["bellyColor"], c["pawColor"], c["coat"], c["pattern"]),
+                         ("#917050", "#434341", "#977758", "tabby"))
+        with patch.object(OpenerDirector, "open", side_effect=[reply(dict(traits, pattern="spotted")), reply(details)]):
+            c = infer_pet(photo(pic))["config"]
+        self.assertNotIn("pawColor", c)
+        self.assertEqual(c["bellyColor"], "#917050")
+
+    def test_unavailable_or_invalid_detail_does_not_lose_a_valid_design(self):
+        t = dict(species="cat", preset="american", coat="#998855", pattern="tabby")
+        from pet_inference.appearance import fit
+        image = Image.new("RGB", (60, 60), "#987315")
+        expected = fit(image, t)
+        for details in [TimeoutError(), reply([]), reply("bad"), reply({"belly": {"color": True}}),
+                        reply({"belly": {"points": [[500, 500]], "color": "#00ff00"},
+                               "paws": {"color": "#111111", "points": [False]}})]:
+            with patch.object(OpenerDirector, "open", side_effect=[reply(t), details]):
+                self.assertEqual(infer_pet(photo(image)), expected)
+
+    def test_bicolor_evidence_places_patch_on_correct_side_and_never_guesses_from_brightness(self):
+        from pet_inference.regions import refine_regions
+        from pet_inference.appearance import fit
+        image = Image.new("RGB", (100, 100), "#fefefe")
+        image.paste("#202020", (65, 0, 100, 40))
+        t = dict(species="dog", preset="jackRussell", pattern="bicolor", coat="#fefefe", accent="#202020")
+        pale = {"color": "#fefefe", "points": [[400, 650], [450, 700]]}
+        patch_r = {"color": "#202020", "points": [[700, 250], [750, 240]]}
+        for details in ({"back": pale, "cap": patch_r}, {"bib": pale, "cap": pale},
+                        {"bib": pale, "cap": patch_r, "back": pale, "right": {"color": "#202020"}}):
+            y = fit(image, t)
+            refine_regions(image, y, details)
+            self.assertEqual(y, fit(image, t))
+        y = fit(image, t)
+        refine_regions(image, y, {"bib": pale, "cap": patch_r, "back": pale, "right": patch_r, "left": pale})
+        self.assertEqual(y["config"]["marks"], {"patchL": "#202020", "earL": "#202020"})
+        self.assertEqual(y["config"]["pattern"], "solid")
+
+    def test_calico_requires_ginger_pixels_not_just_a_color_guess(self):
+        t = dict(species="cat", preset="calico", coat="#ffffff", accent="#333333")
+        detail = {"ginger": {"color": "#df9753", "points": [[200, 320], [780, 800]]}}
+        for color, expected in (("#ffffff", "#ffffff"), ("#df9753", "#df9753")):
+            with patch.object(OpenerDirector, "open", side_effect=[reply(t), reply(detail)]):
+                c = infer_pet(photo(Image.new("RGB", (60, 60), color)))["config"]
+                self.assertEqual(c["coat"], expected)
+
+    def test_unrelated_patches_cannot_average_into_husky_inversion(self):
+        image = Image.new("RGB", (120, 90), "#808080")
+        image.paste("#000000", (0, 0, 35, 90))
+        image.paste("#ffffff", (85, 0, 120, 90))
+        t = dict(species="dog", preset="husky", coat="#c0c0c0", accent="#404040",
+                 samples={"cap": [[100, 200], [500, 200]], "chest": [[500, 750], [900, 750]]})
+        c = infer(t, photo(image))["config"]
+        self.assertEqual((c["coat"], c["accent"]), ("#c0c0c0", "#404040"))
+
+    def test_tuxedo_requires_independent_bib_and_cap_before_swapping(self):
+        image = Image.new("RGB", (100, 100), "#898989")
+        t = dict(species="cat", preset="tuxedo", coat="#ffffff", accent="#898989")
+        cap = {"color": "#898989", "points": [[200, 100], [300, 150]]}
+        white = {"color": "#ffffff", "points": [[400, 800], [500, 710]]}
+        def config(bib):
+            with patch.object(OpenerDirector, "open", side_effect=[
+                    reply(t), reply({"bib": bib, "cap": cap, "back": white})]):
+                return infer_pet(photo(image))["config"]
+        self.assertEqual(config(dict(white, points=cap["points"]))["coat"], "#ffffff")
+        self.assertEqual(config(white)["coat"], "#ffffff")
+        image.paste("#ffffff", (0, 30, 100, 100))
+        c = config(white)
+        self.assertEqual((c["coat"], c["accent"], c["backColor"]), ("#898989", "#ffffff", "#ffffff"))
+
+    def test_skip_optional_regions_when_first_call_exhausted_its_budget(self):
+        from unittest.mock import Mock
+        with patch("pet_inference.time", Mock(monotonic=Mock(side_effect=[1, 48]))), \
+             patch.object(OpenerDirector, "open", return_value=reply({
+                 "species": "cat", "preset": "american", "pattern": "tabby", "coat": "#ababab"})) as send:
+            self.assertEqual(infer_pet(photo())["species"], "cat")
+            send.assert_called_once()

@@ -66,6 +66,31 @@ def test_guest_access(client, db):
     assert client.post("/api/pets", json=payload()).status_code == 401
 
 
+@pytest.mark.parametrize("base", ["/api/pets", "/skin/api/pets"])
+def test_client_upgrade_preserves_v1_saves_and_prevents_old_writes(client, db, login, monkeypatch, base):
+    from config import settings
+    legacy = client.post(base, json=payload()).json()
+    path = base + "/" + legacy["id"]
+    monkeypatch.setattr(settings, "PET_MIN_CLIENT_VERSION", 2)
+    assert client.get(path).json()["config"] == CAT
+    for value in [None, "1", "bogus", "2.0", "-2", "9999999"]:
+        headers = {} if value is None else {"X-Pet-Client": value}
+        denied = client.post(base, json=payload(), headers=headers)
+        assert denied.status_code == 409 and denied.json()["detail"] == "pet_client_upgrade_required"
+        assert denied.headers["x-pet-min-client"] == "2" and "no-store" in denied.headers["cache-control"]
+    current = {"X-Pet-Client": "2"}
+    assert client.post(base, json=payload(species="dog"), headers=current).status_code == 201
+    edits = dict(schema_version=1, config=dict(CAT, cheekColor="#654321"), revision=1)
+    saved = client.patch(path, json=edits, headers=current).json()
+    assert saved["schema_version"] == 1 and saved["config"] == edits["config"]
+    reset = dict(schema_version=1, config=CAT, revision=saved["revision"])
+    assert client.patch(path, json=reset).status_code == 409
+    assert client.put(path + "/primary", json={"primary": True, "revision": 2}).status_code == 409
+    assert client.delete(path + "?revision=2").status_code == 409
+    assert client.get(path).json()["config"] == edits["config"]
+    assert client.patch(path, json=reset, headers=current).json()["config"] == CAT
+
+
 def test_legacy_migration_preserves_visibility_without_granting_reuse():
     versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
     migration = runpy.run_path(str(versions / "b926d31ce7a4_pet_rights.py"))
@@ -362,6 +387,9 @@ def test_v1_cat_face_fields_round_trip_independently(client, login):
         {"preset": "ragdoll", "pattern": "ragdoll"}, {"face": "classic"}, {"face": "ragdoll"},
         {"head": "standard", "cheeks": "auto", "nose": "#AB01fe"},
         {"face": "ragdoll", "head": "wide", "cheeks": "round", "nose": "auto"},
+        {"bellyColor": "#916843"}, {"pawColor": "#ADA4A3"},
+        {"bellyColor": "#bbdd99", "pawColor": "#e2a243"}, {"pattern": "tuxedo", "backColor": "#ffeedd"},
+        {"muzzleColor": "#8d8e92", "cheekColor": "#939699"},
     ]:
         config = {**CAT, **face}
         saved = client.post("/api/pets", json={**payload(), "config": config})
@@ -386,6 +414,13 @@ def test_rejects_invalid_cat_face_fields_and_keeps_dog_rules(client, login):
         "head": ["auto", "round", None, 1],
         "cheeks": ["narrow", "FULL", None, []],
         "nose": ["odd", "#abc", "112233", "#aabbccff", "#zz0000", "#123456\n", None, {}],
+        "bellyColor": ["odd", "auto", "#abc", None, []],
+        "pawColor": ["123456", "#12345678", "#FFFFFF\n", None, {}],
+        "backColor": [True, None, "#ffffffdd"],
+        "muzzleColor": ["#bad", "odd", "auto", None],
+        "cheekColor": ["#ffccddcc", False, [], None],
+        "earStyle": ["butterfly"],
+        "faceStyle": ["hound"],
         "eyes": ["auto"],
         "coat": ["auto"],
     }.items():
@@ -398,9 +433,27 @@ def test_rejects_invalid_cat_face_fields_and_keeps_dog_rules(client, login):
     unchanged = client.get(path).json()
     assert unchanged["revision"] == 1 and unchanged["config"] == CAT
     for config in [dict(DOG, face="ragdoll"), dict(DOG, nose="auto"), dict(DOG, cheeks="slim"), dict(DOG, eyes="odd"),
+                   dict(DOG, cheekColor="#123456"), dict(DOG, muzzleColor="#654321"),
+                   dict(DOG, bellyColor="#aabbcc"), dict(DOG, pawColor="#ffeedd"), dict(DOG, backColor="#ffeedd"),
                    {k: v for k, v in DOG.items() if k != "head"}, {k: v for k, v in DOG.items() if k != "nose"}]:
         result = client.post("/api/pets", json={**payload(species="dog"), "config": config})
         assert result.status_code == 422
+
+
+def test_optional_dog_styles_round_trip_and_legacy_reset(client, login):
+    base = payload(species="dog")
+    for field, styles in {"faceStyle": ("hound", "bulldog"), "earStyle": ("butterfly",)}.items():
+        for value in styles:
+            config = dict(DOG, **{field: value})
+            created = client.post("/api/pets", json={**base, "config": config})
+            assert created.status_code == 201
+            path = "/api/pets/" + created.json()["id"]
+            assert client.get(path).json()["config"] == config
+            saved = client.patch(path, json={"revision": 1, "schema_version": 1, "config": DOG})
+            assert saved.status_code == 200 and client.get(path).json()["config"] == DOG
+        for invalid in (None, "auto", "#abcdef", [], {}, 3, "butterfly" if field == "faceStyle" else "hound"):
+            config = dict(DOG, **{field: invalid})
+            assert client.post("/api/pets", json={**base, "config": config}).status_code == 422
 
 
 def test_thirty_shared_slots_per_account(client, db, login):

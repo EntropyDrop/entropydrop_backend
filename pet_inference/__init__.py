@@ -4,11 +4,13 @@ from http.client import HTTPException
 from io import BytesIO
 import json
 import os
+import time
 from urllib import request
 
 from PIL import Image, ImageOps
 
 from .appearance import PROMPT, fit
+from .regions import region_prompt, refine_regions
 
 __all__ = ["infer_pet"]
 
@@ -43,18 +45,18 @@ class _NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def _describe(image: Image.Image) -> dict:
+def _describe(image: Image.Image, prompt: str = PROMPT) -> dict:
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
     content = [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
-        {"type": "text", "text": PROMPT},
+        {"type": "text", "text": prompt},
     ]
     payload = {
         "model": "qwen4-35b",
         "messages": [{"role": "user", "content": content}],
-        "temperature": 0, "max_tokens": 768, "stream": False,
+        "temperature": 0, "max_tokens": 768 if prompt == PROMPT else 320, "stream": False,
         "response_format": {"type": "json_object"},
         "chat_template_kwargs": {"reasoning_effort": "off"},
     }
@@ -64,7 +66,7 @@ def _describe(image: Image.Image) -> dict:
     try:
         req = request.Request(base + "/chat/completions", data=json.dumps(payload).encode(),
                               headers={"Content-Type": "application/json"})
-        with opener.open(req, timeout=45) as response:
+        with opener.open(req, timeout=45 if prompt == PROMPT else 15) as response:
             body = response.read(128 * 1024)
     except (OSError, ValueError, HTTPException):
         raise RuntimeError("pet_model_unavailable") from None
@@ -82,5 +84,16 @@ def infer_pet(image_bytes: bytes) -> dict:
 
     Transport and model failures raise RuntimeError, without image data in logs.
     """
+    start = time.monotonic()
     image = _thumbnail(image_bytes)
-    return fit(image, _describe(image))
+    traits = _describe(image)
+    design = fit(image, traits)
+    prompt = region_prompt(design, traits)
+    if prompt and time.monotonic() - start < 45:
+        try:
+            regions = _describe(image, prompt)
+        except RuntimeError:
+            # The optional local check must never discard a usable design.
+            return design
+        refine_regions(image, design, regions)
+    return design

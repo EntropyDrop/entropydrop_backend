@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import re
+from statistics import median
 
 from PIL import Image, ImageStat
 
@@ -14,6 +15,7 @@ PRESETS = {
 }
 HEX = re.compile(r"#[0-9a-fA-F]{6}")
 SWATCH_LIMIT = 60
+MAX_POINTS = 8
 # Only regions interpreted by the renderer without a hand-painted pixel grid.
 DOG_MARKS = ("brows", "blaze", "cheeks", "muzzleFur", "chest", "ankles", "paws",
              "earFur", "patchL", "patchR", "back", "earL", "earR", "innerEar", "chin")
@@ -81,16 +83,40 @@ def _hex(value):
     return isinstance(value, str) and HEX.fullmatch(value) is not None
 
 
-def _sample(image: Image.Image, point) -> list[int] | None:
-    if not (isinstance(point, list) and len(point) == 2 and
-            all(type(n) is int and 0 <= n <= 1000 for n in point)):
-        return None
+def _points(value):
+    """Bound crop cost and drop invalid or repeated coordinates, never clamp them."""
+    if not isinstance(value, list):
+        return []
+    single = len(value) == 2 and all(type(n) is int for n in value)
+    points = [value] if single else value[:MAX_POINTS]
+    return list(dict.fromkeys(
+        tuple(p) for p in points if isinstance(p, list) and len(p) == 2
+        and all(type(n) is int and 0 <= n <= 1000 for n in p)
+    ))
+
+
+def _patch(image, point):
     width, height = image.size
     x, y = (round(n * (size - 1) / 1000) for n, size in zip(point, image.size))
     radius = max(1, min(width, height) // 64)
     patch = image.crop((max(0, x-radius), max(0, y-radius),
                         min(width, x+radius+1), min(height, y+radius+1)))
     return ImageStat.Stat(patch).median
+
+
+def _sample(image: Image.Image, points, estimate=None, other=None) -> list[int] | None:
+    """Reject stray patches *before* aggregating. Two opposite colors must not
+    average to a plausible but unobserved swatch.
+    """
+    patches = []
+    for point in _points(points):
+        rgb = _patch(image, point)
+        if estimate is not None:
+            delta = _distance(rgb, estimate)
+            if delta > SWATCH_LIMIT or (other and _distance(rgb, other) + 20 < delta):
+                continue
+        patches.append(rgb)
+    return [round(median(channel)) for channel in zip(*patches)] if patches else None
 
 
 def _distance(median, estimate):
@@ -104,14 +130,52 @@ def _matches_other(median, expected, other):
     return distance <= SWATCH_LIMIT and _distance(median, expected) > distance + SWATCH_LIMIT
 
 
-def _swatch(median, estimate: str) -> str:
+def _majority(image, points, supports):
+    """An average of unrelated patches is not evidence of an inversion."""
+    positions = _points(points)
+    return sum(supports(_patch(image, p)) for p in positions) > len(positions) / 2
+
+
+def _swatch(median, estimate: str, *, multi=False) -> str:
     """Refine the predicted color only if the local fur agrees with it."""
     # A missed location (e.g. grass) or a dark cast shadow should not recolor
     # the entire pet. Keep a third of the neutral-light estimate otherwise.
     if median is None or _distance(median, estimate) > SWATCH_LIMIT:
         return estimate
     prior = bytes.fromhex(estimate[1:])
-    return "#" + bytes(round((a + 2*b) / 3) for a, b in zip(prior, median)).hex()
+    # Multiple suggestions often include shadows or specular highlights.
+    # Scale all channels together to preserve hue, bounding the largest shift.
+    weight = 2 / 3
+    if multi:
+        weight = min(weight, 20 / max(1, _distance(median, estimate)))
+    return "#" + bytes(round(a + weight * (b-a)) for a, b in zip(prior, median)).hex()
+
+
+def _refine(image, points, estimate, other=None):
+    multi = isinstance(points, list) and any(isinstance(p, list) for p in points[:MAX_POINTS])
+    rgb = _sample(image, points, estimate, other if multi else None)
+    if multi and rgb:
+        # Neutral white and cream are readily tinted by ambient light.
+        # Don't darken daylight white based on several points in shade.
+        prior = bytes.fromhex(estimate[1:])
+        if min(prior) >= 215 and max(prior) - min(prior) <= 32 and sum(rgb) < sum(prior):
+            return estimate
+    return _swatch(rgb, estimate, multi=multi)
+
+
+def _dog_shape(config, traits):
+    """Opt in only with visible, compatible traits. Legacy fields remain
+    meaningful to readers which do not know about the new meshes.
+    """
+    if (config["preset"] == "bloodhound" and traits.get("ears") == "long-floppy"
+            and traits.get("muzzle") == "long"):
+        config.update(faceStyle="hound", head="narrow")
+    if (config["preset"] == "bulldog" and traits.get("muzzle") in ("short", "flat")
+            and traits.get("ears") in ("folded", "floppy") and config["head"] == "wide"):
+        config.update(faceStyle="bulldog", muzzle="flat", ears="folded")
+    if (traits.get("ears") in ("bat", "upright") and traits.get("fur") == "feathered"
+            and config["body"] == "toy"):
+        config.update(ears="bat", earStyle="butterfly")
 
 
 def fit(image: Image.Image, traits: dict) -> dict:
@@ -144,19 +208,25 @@ def fit(image: Image.Image, traits: dict) -> dict:
         husky_regions = (species == "dog" and config["pattern"] == "husky"
                          and ("cap" in samples or "chest" in samples))
         regions = {"coat": "cap", "accent": "chest"} if husky_regions else {"coat": "coat", "accent": "accent"}
-        fur = {key: _sample(image, samples.get(region))
+        fur = {key: samples.get(region)
                for key, region in regions.items() if _hex(traits.get(key))}
         # Only two independently named regions can establish an inversion.
         # Generic coat/accent samples repeat the model's original assignment.
         if (husky_regions
-                and _matches_other(fur.get("coat"), config["coat"], config["accent"])
-                and _matches_other(fur.get("accent"), config["accent"], config["coat"])):
+                and _majority(image, fur.get("coat"),
+                              lambda rgb: _matches_other(rgb, config["coat"], config["accent"]))
+                and _majority(image, fur.get("accent"),
+                              lambda rgb: _matches_other(rgb, config["accent"], config["coat"]))):
             config["coat"], config["accent"] = config["accent"], config["coat"]
-        for key, median in fur.items():
-            config[key] = _swatch(median, config[key])
+        priors = dict(config)
+        for key, points in fur.items():
+            other = "accent" if key == "coat" else "coat"
+            config[key] = _refine(image, points, priors[key], priors[other] if other in fur else None)
     if species == "dog" and isinstance(traits.get("marks"), dict):
         marks = {key: value.lower() for key, value in traits["marks"].items()
                  if key in DOG_MARKS and _hex(value)}
         if marks:
             config["marks"] = marks
+    if species == "dog":
+        _dog_shape(config, traits)
     return {"species": species, "config": config}

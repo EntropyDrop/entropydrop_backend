@@ -68,7 +68,7 @@ List items, details and save responses include `source_type`, `parent_id` and th
 - The workshop explains that saving publicly authorizes EntropyDrop to use the public design for model training. The CC license for other users only covers the design. Neither a CC license nor visibility alone establishes training permission.
 - Setting `is_public: false` removes the current public grant and hides the pet from discovery and liked lists. The pet retains its likes and other users' previous copies keep their license snapshots. The API reports `parent_id: null` whenever the source has been deleted or is inaccessible to the viewer.
 
-### Cat face controls in schema version 1
+### Optional cat controls in schema version 1
 
 Each of these cat fields is optional. The API preserves omitted fields, so earlier designs can still be saved and loaded without a migration. A supplied field must have a valid string value. Explicit nulls return 422.
 
@@ -78,10 +78,43 @@ Each of these cat fields is optional. The API preserves omitted fields, so earli
 | `head` | `narrow`, `standard`, `wide` |
 | `cheeks` | `auto`, `slim`, `round`, `full` |
 | `nose` | `auto` or a six-digit hexadecimal color such as `#e4959c` |
+| `bellyColor` | Six-digit hex color for the bib and underside of tabby and spotted cats |
+| `pawColor` | Six-digit hex color for tabby paws |
+| `backColor` | Six-digit hex ground color behind the dark patches of a tuxedo cat |
+| `muzzleColor` | Six-digit hex color for the whisker pads and lower jaw of a tabby, spotted or tuxedo cat |
+| `cheekColor` | Six-digit hex color for the adjacent facial fur of a tabby, spotted or tuxedo cat, including the eye surround on a tuxedo cat |
 
 The workshop renders saved cats without `face` using `classic`, including earlier Ragdolls. The new Ragdoll preset sets `face` to `ragdoll`. Face shape is independent of head width and coat pattern.
 
 Cat `eyes` still accepts `odd` or a six-digit hexadecimal color. Dog designs still require `head` and a hexadecimal `nose` color.
+
+### Optional dog controls in schema version 1
+
+| Field | Accepted values |
+| --- | --- |
+| `faceStyle` | `hound` for a level muzzle with a flush nose or `bulldog` for a shaded brow and low, square jowls |
+| `earStyle` | `butterfly` for outward-facing, feathered ears |
+
+Keep the standard `head`, `muzzle` and `ears` fields. Omit an override to
+restore the shape defined by those fields. As with cat colors, null and
+unknown values are invalid.
+
+### Rollout order for optional fields
+
+No stored design needs rewriting. An omitted cat region uses the original
+mask. For a custom region, use `#RRGGBB`. Update the receipt processor and
+API validation first, then readers and the workshop, then the photo worker.
+An older strict validator rejects results with unknown keys. If generation
+is rolled back, keep the new readers and validators for designs already saved.
+
+The client write protocol is separate from the stored `schema_version: 1`.
+Send `X-Pet-Client: 2` on pet writes, including photo jobs and Codex exports.
+After publishing and checking the site, set `PET_MIN_CLIENT_VERSION=2` on
+the API. The default of 1 allows a staged rollout. An obsolete writer gets
+409 `pet_client_upgrade_required` before saving, charging or enqueueing.
+Reload the workshop before submitting again. Reads, existing receipts and
+the legacy `/skin/api/pets` path remain supported. For a rollback, lower the
+minimum only if the replacement writer also preserves the optional fields.
 
 ## Migration and maintenance
 

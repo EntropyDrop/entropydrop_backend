@@ -239,7 +239,16 @@
       "paint3",
       "paint4"
     ],
-    "pixels": ".1234CATBFMQHKPLRJGSWD"
+    "pixels": ".1234CATBFMQHKPLRJGSWD",
+    "optionalOptions": {
+      "faceStyle": [
+        "hound",
+        "bulldog"
+      ],
+      "earStyle": [
+        "butterfly"
+      ]
+    }
   },
   "cat": {
     "options": {
@@ -321,6 +330,13 @@
       "eyes",
       "nose",
       "accessoryColor"
+    ],
+    "optionalColors": [
+      "bellyColor",
+      "pawColor",
+      "backColor",
+      "muzzleColor",
+      "cheekColor"
     ]
   }
 }
