@@ -227,7 +227,7 @@ def test_pro_pass_catalog_and_cancel_endpoint_removed(client):
     assert client.post("/api/users/me/cancel_subscription").status_code == 404
 
 
-def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client, db, pro_user, monkeypatch):
+def test_pro_pass_90d_checkout_uses_one_time_payment_and_auto_billing_address(client, db, pro_user, monkeypatch):
     captured = {}
 
     def fake_post(url, headers=None, data=None, timeout=None):
@@ -239,6 +239,7 @@ def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client,
 
     monkeypatch.setattr(payment_utils.settings, "STRIPE_SECRET_KEY", "sk_test_fake")
     monkeypatch.setattr(payment_utils.settings, "STRIPE_REQUIRE_TOS_CONSENT", True)
+    monkeypatch.setattr(payment_utils.settings, "STRIPE_DIGITAL_TAX_BEHAVIOR", "disabled")
     monkeypatch.setattr(payment_utils.requests, "post", fake_post)
 
     res = client.post(
@@ -251,7 +252,7 @@ def test_pro_pass_90d_checkout_uses_one_time_payment_and_billing_address(client,
     assert body["duration_days"] == 93
     assert body["cycles"] == 3
     assert captured["form"]["mode"] == "payment"
-    assert captured["form"]["billing_address_collection"] == "required"
+    assert captured["form"]["billing_address_collection"] == "auto"
     assert not any(k.startswith(("shipping_address_collection", "phone_number_collection")) for k in captured["form"])
     assert captured["form"]["consent_collection[terms_of_service]"] == "required"
     assert captured["form"]["line_items[0][price_data][unit_amount]"] == "2100"

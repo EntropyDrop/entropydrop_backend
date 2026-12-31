@@ -181,6 +181,7 @@ def test_provider_post_only_opts_into_configured_features(
         )
     else:
         assert data["customer"] == buyer.stripe_customer_id
+        assert data["billing_address_collection"] == "auto"
         assert not any("tax" in name for name in data)
     if invoices:
         assert data["invoice_creation[enabled]"] == "true"

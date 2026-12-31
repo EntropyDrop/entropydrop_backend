@@ -115,7 +115,11 @@ def _configure_digital_session(params, owner):
     params.update(origin_context="web", integration_identifier="hosted_web_0001",
                   adaptive_pricing={"enabled": False})
     behavior = settings.STRIPE_DIGITAL_TAX_BEHAVIOR
-    if behavior != "disabled":
+    if behavior == "disabled":
+        # Freeze the address policy for retries. Let Checkout request only
+        # what the selected payment method needs for untaxed digital goods.
+        params["billing_address_collection"] = "auto"
+    else:
         code = (settings.STRIPE_CREDITS_TAX_CODE if metadata["kind"] == "credits"
                 else settings.STRIPE_PRO_TAX_CODE).strip()
         if not re.fullmatch(r"txcd_[0-9]{8}", code):

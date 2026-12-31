@@ -64,6 +64,7 @@ def sweep(db, minutes=2):
 def test_missing_webhook_and_no_return_recover_once_while_sales_paused(
     client, db, buyer, monkeypatch, kind, grant,
 ):
+    monkeypatch.setattr(payment_utils.settings, "STRIPE_DIGITAL_TAX_BEHAVIOR", "disabled")
     if kind in ("extension", "upgrade"):
         buyer.pro_level = "pro-plus"
         buyer.pro_expires_at = datetime.now(timezone.utc) + timedelta(days=31)
@@ -73,6 +74,7 @@ def test_missing_webhook_and_no_return_recover_once_while_sales_paused(
     assert purchase.state == "pending" and purchase.creation_params is None
     assert purchase.product["purchase_id"] == purchase.id
     assert checkout.call_args.kwargs["idempotency_key"] == f"digital:{purchase.id}"
+    assert checkout.call_args.kwargs["billing_address_collection"] == "auto"
     assert db.query(models.Order).count() == 0
     assert any(row["code"] == "unsettled_orders" for row in get_user_deletion_blockers(db, buyer))
     payload = paid_session(purchase.product)
@@ -103,11 +105,18 @@ def test_missing_webhook_and_no_return_recover_once_while_sales_paused(
     assert [log.amount for log in db.query(models.CreditLog)] == ([grant] if grant else [])
 
 
-def test_lost_create_response_replays_identical_request_and_key_before_recovery(client, db, buyer, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_lost_create_response_replays_identical_request_and_key_before_recovery(client, db, buyer, monkeypatch, legacy):
+    monkeypatch.setattr(payment_utils.settings, "STRIPE_DIGITAL_TAX_BEHAVIOR", "disabled")
     checkout = create(client, monkeypatch, "credits", lose_response=True)
     params = checkout.call_args.kwargs
     purchase = db.query(models.DigitalCheckout).one()
     assert purchase.state == "creating" and purchase.creation_params == params
+    if legacy:
+        # Older attempts omitted the option and used the transport's required default.
+        params = {k: v for k, v in params.items() if k != "billing_address_collection"}
+        purchase.creation_params = params
+        db.commit()
     checkout.side_effect = None
     monkeypatch.setattr(payment_utils, "get_stripe_checkout_session_api", Mock(return_value=paid_session(params["metadata"])))
     purchase = sweep(db)

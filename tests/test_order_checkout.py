@@ -346,6 +346,7 @@ def test_stripe_checkout_transport_encodes_nested_shipping_and_line_items(monkey
     assert encoded["mode"] == "payment"
     assert encoded["line_items[0][price_data][unit_amount]"] == "8000"
     assert encoded["payment_intent_data[statement_descriptor_suffix]"] == "FIGURE"
+    assert encoded["billing_address_collection"] == "required"
     assert [encoded[f"shipping_address_collection[allowed_countries][{i}]"] for i in range(237)] == countries
     assert encoded["phone_number_collection[enabled]"] == "true"
     assert not any(k.startswith("payment_intent_data[shipping]") for k in encoded)

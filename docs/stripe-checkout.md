@@ -43,6 +43,11 @@ Physical fulfillment has its own payment and inventory checks.
 | `STRIPE_INVOICE_CREATION_ENABLED` | `false` | Request a paid invoice from the same one-time Checkout Session |
 | `STRIPE_REQUIRE_TOS_CONSENT` | `false` | Require the configured Stripe terms acknowledgment |
 
+New Credit Pack and Pro sessions use `billing_address_collection=auto` when
+automatic tax is disabled. Stripe can still request address fields when needed.
+Taxed digital sessions keep `required`. Existing sessions and retries keep their
+original options. Physical orders retain their billing, shipping and phone requirements.
+
 Set the business location, applicable registrations and both product tax codes in the
 correct environment before enabling tax. Confirm tax treatment separately for each
 product. The API refuses a taxable purchase with a missing or malformed code. Taxed
