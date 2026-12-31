@@ -16,6 +16,7 @@ import auth
 from database import get_db
 from s3_utils import get_cdn_url, get_s3_url, delete_from_s3, upload_to_s3, generate_presigned_url_get
 import backend_utils
+import generation_timing
 import licenses
 from generation_priority import STAGE_QUEUES
 from config import settings
@@ -810,6 +811,7 @@ async def generate_image(
     seed: Optional[int] = Form(None, ge=0, le=2147483647),
     n_step: Optional[int] = Form(None),
     guidance: Optional[float] = Form(None),
+    measure_stages: bool = Form(False),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
@@ -1052,6 +1054,8 @@ async def generate_image(
 
     try:
         db.refresh(log)
+        if measure_stages is True and not current_user.is_admin:
+            generation_timing.mark(log_id, "queued")
         enqueue_generation_task(log, current_user.is_pro_active, content_type or "image/png")
     except Exception as e:
         db.rollback()
@@ -1397,6 +1401,7 @@ def process_result_message(raw_message) -> bool:
             .first()
         )
         if log:
+            previous_status = log.status
             updated = apply_generation_result_update(log, data)
             refunded = (
                 refund_generation_credits(db, log)
@@ -1405,6 +1410,8 @@ def process_result_message(raw_message) -> bool:
             )
             db.commit()
             if updated:
+                if status != previous_status:
+                    generation_timing.mark(log_id, status)
                 print(f"[*] Task {log_id} status updated to {status}")
                 if refunded:
                     print(f"[*] Task {log_id} refunded {refunded} credits")
@@ -1536,6 +1543,8 @@ async def toggle_like(
 )
 async def get_history(
     request: Request,
+    response: Response,
+    timings: bool = False,
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -1549,7 +1558,13 @@ async def get_history(
     )
     total = query.count()
     logs = query.order_by(models.GenerationLog.created_at.desc()).offset(skip).limit(page_size).all()
-    
+    stages = {}
+    if timings:
+        response.headers["Cache-Control"] = "private, no-store"
+        completed = [log.id for log in logs if log.status == "success"]
+        if completed:
+            stages = await asyncio.to_thread(generation_timing.read, completed)
+
     results = []
     for log in logs:
         result_url = log.result_url
@@ -1563,6 +1578,7 @@ async def get_history(
         
         results.append({
             "id": log.id,
+            **({"stage_timing": stages[log.id]} if log.id in stages else {}),
             "name": display_log_name(log),
             "prompt": log.prompt,
             "mode": log.mode,
@@ -1856,6 +1872,8 @@ async def search_discovery_logs(
 @router.get("/logs/{id}")
 async def get_log(
     id: str,
+    response: Response,
+    timings: bool = False,
     db: Session = Depends(get_db),
     current_user: Optional[models.User] = Depends(auth.get_current_user_optional)
 ):
@@ -1888,8 +1906,14 @@ async def get_log(
             models.UserFeedback.log_id == log.id,
         ).first() is not None
 
+    stages = {}
+    if timings:
+        response.headers["Cache-Control"] = "private, no-store"
+        if current_user and current_user.id == log.user_id and log.status == "success":
+            stages = await asyncio.to_thread(generation_timing.read, [log.id])
     return {
         "id": log.id,
+        **({"stage_timing": stages[log.id]} if log.id in stages else {}),
         "name": display_log_name(log),
         "prompt": log.prompt,
         "mode": log.mode,

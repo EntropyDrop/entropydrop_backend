@@ -446,3 +446,31 @@ def test_v137_dedicated_queues_keep_repair_and_poll_identity(db, subscriber, red
     assert not generate.apply_generation_result_update(log, {"model_version": "SKING_DDJ_v131", "status": "success"})
     assert generate.apply_generation_result_update(log, {"model_version": SKING_DDJ_V137, "status": "success",
                                                          "result": "generations/ok.png"})
+
+
+def test_worker_stage_clock_is_opt_in_monotonic_and_temporary(redis_conn, monkeypatch):
+    import generation_timing as timing
+    monkeypatch.setattr(timing, "_cache", redis_conn)
+    job = "sample"
+    key = timing._key(job)
+    # Neither an old client nor a retried receipt can start a clock.
+    timing.mark(job, "processing")
+    assert not redis_conn.exists(key)
+
+    timing.mark(job, "queued")
+    timing.mark(job, "processing")
+    original = redis_conn.hget(key, "processing")
+    time.sleep(0.01)
+    timing.mark(job, "processing")
+    assert original and original == redis_conn.hget(key, "processing")
+    assert 0 < redis_conn.ttl(key) <= 7200
+    assert timing.read([job]) == {}
+    for phase in ("pending_skin", "processing_skin", "success"):
+        timing.mark(job, phase)
+    assert timing.read(["no-such-job", job]) == {
+        job: {"queue_wait": "lt1", "processing": "lt1", "poll_delay": "lt1"}
+    }
+    redis_conn.delete(key)
+    timing.mark(job, "success")
+    assert timing.read([job]) == {}
+    assert not redis_conn.exists(key)

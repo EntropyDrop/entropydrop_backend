@@ -2108,3 +2108,79 @@ def test_generate_uses_decoded_image_type(client, db, monkeypatch, fmt, mime, su
         store.assert_not_called()
         enqueue.assert_not_called()
         assert db.query(GenerationLog).count() == 0
+
+
+def test_generation_timings_split_both_queues_and_ignore_missing_or_reversed_receipts():
+    import generation_timing as timing
+    # The two queues took 8 + 9 seconds, processing took 50 + 20.
+    assert timing._bands([1000, 9000, 59000, 68000, 88000], 117000) == {
+        "queue_wait": "15to30", "processing": "60to120", "poll_delay": "15to30",
+    }
+    for invalid in ([1, None, 2, 3, 4], [1, 2, 0, 3, 4], [1, 2, 3, 4, 6], [1], []):
+        assert timing._bands(invalid, 5) == {}
+    assert [timing._band(seconds * 1000) for seconds in (0, 1, 3, 5, 15, 30, 60, 120, 300)] == [
+        "lt1", "1to3", "3to5", "5to15", "15to30", "30to60", "60to120", "120to300", "gte300",
+    ]
+
+
+@patch("rq.Queue.enqueue")
+def test_generation_stage_clock_tracks_only_requested_and_applied_transitions(mock_enqueue, generate_from_image, db, monkeypatch):
+    from routers import generate
+    import json
+    mark = MagicMock()
+    monkeypatch.setattr(generate.generation_timing, "mark", mark)
+    monkeypatch.setattr(generate, "ack_result_message", MagicMock())
+    response = generate_from_image(is_public=True, public_license_consent=True)
+    assert response.status_code == 200
+    mark.assert_not_called()
+    response = generate_from_image(is_public=True, public_license_consent=True, measure_stages="1")
+    assert response.status_code == 200
+    job_id = response.json()["id"]
+    mark.assert_called_once_with(job_id, "queued")
+    for status in ("processing", "processing", "pending_skin", "processing", "processing_skin", "success"):
+        payload = {"log_id": job_id, "status": status}
+        if status == "success":
+            payload["result"] = "generations/test.png"
+        assert generate.process_result_message(json.dumps(payload))
+    assert [call.args for call in mark.call_args_list] == [
+        (job_id, phase) for phase in ("queued", "processing", "pending_skin", "processing_skin", "success")
+    ]
+    assert db.get(GenerationLog, job_id).status == "success"
+
+
+def test_generation_timing_bands_never_in_public_log_or_unrequested_history(client, db, monkeypatch):
+    import generation_timing as timing
+    bands = {"queue_wait": "15to30", "processing": "60to120", "poll_delay": "3to5"}
+    read = MagicMock(return_value={"mine": bands})
+    monkeypatch.setattr(timing, "read", read)
+    for log_id, owner in [("mine", "test_user_generate"), ("other", "someone-else")]:
+        db.add(GenerationLog(id=log_id, mode="aigc_image_to_skin", user_id=owner, status="success", is_public=True))
+    db.commit()
+    assert "stage_timing" not in client.get("/api/logs/other?timings=1").json()
+    assert "stage_timing" not in client.get("/api/logs/mine").json()
+    assert "stage_timing" not in client.get("/api/history").json()["items"][0]
+    read.assert_not_called()
+    history = client.get("/api/history?timings=1")
+    assert history.json()["items"][0]["stage_timing"] == bands
+    read.assert_called_once_with(["mine"])
+    mine = client.get("/api/logs/mine?timings=1")
+    assert mine.json()["stage_timing"] == bands
+    assert mine.headers["cache-control"] == history.headers["cache-control"] == "private, no-store"
+    app.dependency_overrides[get_current_user_optional] = lambda: None
+    public = client.get("/api/logs/mine?timings=1")
+    assert public.status_code == 200 and "stage_timing" not in public.json()
+    assert read.call_count == 2
+
+
+@patch("rq.Queue.enqueue")
+def test_generation_timing_cache_outage_does_not_block_paid_job(mock_enqueue, generate_from_image, db, monkeypatch):
+    import generation_timing as timing
+    from redis.exceptions import ConnectionError
+    broken = MagicMock()
+    broken.eval.side_effect = broken.pipeline.side_effect = ConnectionError("telemetry unavailable")
+    monkeypatch.setattr(timing, "_cache", broken)
+    response = generate_from_image(is_public=True, public_license_consent=True, measure_stages="1")
+    assert response.status_code == 200
+    assert db.get(GenerationLog, response.json()["id"]).status == "pending"
+    mock_enqueue.assert_called_once()
+    assert timing.read(["mine"]) == {}
