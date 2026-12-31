@@ -46,9 +46,13 @@ keeps the first design.
   For conflicting tuxedo colors, check where the dark cap ends. The worker
   can also check a missing ginger patch on a calico. Optional cat colors are
   `bellyColor`, `pawColor`, `backColor`, `muzzleColor` and `cheekColor`.
-- Use compatible preset and visible traits for `faceStyle` (hound or bulldog)
-  and `earStyle` (butterfly). Hounds can get a second look at the hanging ears
-  and muzzle. This shares the same one-request allowance as saddle checks.
+- For a two-color calico face, require ordered samples on both sides of the
+  image before setting `calicoFace` to `flipped`. The body keeps its colors.
+- Derive `faceStyle` (hound, bulldog or chihuahua), `earStyle` (butterfly,
+  pointed, drop or button), `bodyLength` and `headHeight` from compatible
+  traits. Hounds can get a second look at the hanging ears and muzzle.
+  Spotted dogs, bulldog faces and masked dogs with button ears can use
+  paired outer-ear samples. All checks share one follow-up request.
 
 Omitted fields preserve the original rendering. See
 [schema and rollout order](../docs/pets.md#rollout-order-for-optional-fields).
@@ -58,7 +62,7 @@ one pet, and `RuntimeError` for an unavailable service or unusable response.
 
 ## Development
 
-Run `python -m unittest pet_inference.test_inference pet_inference.test_faces` without a model service.
+Run `python -m pytest pet_inference` without a model service.
 When editor presets change, run `node pet_inference/export_presets.mjs`
 with the frontend checkout beside the backend. Refresh `data/pet-v1.json`
 with the frontend schema exporter if the option lists change.

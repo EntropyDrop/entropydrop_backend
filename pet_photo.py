@@ -67,7 +67,8 @@ def require_memory_only():
 
 def photo_license_for_save(db, user, job_id, species):
     job = db.query(PetPhotoJob).filter_by(id=job_id, user_id=user.id, status="completed").first()
-    if not job or job.credits_refunded or job.result["species"] != species:
+    design = _validated_result(job.result) if job else None
+    if not design or job.credits_refunded or design["species"] != species:
         raise HTTPException(422, "invalid_photo_job")
     return job.license
 
@@ -130,10 +131,10 @@ def _validated_result(result):
     if not isinstance(result, dict) or result.get("species") not in ("cat", "dog") or not isinstance(result.get("config"), dict):
         return None
     try:
-        validate_config(result["species"], result["config"])
+        config = validate_config(result["species"], result["config"])
     except (HTTPException, KeyError, TypeError, ValueError):
         return None
-    return {"species": result["species"], "config": result["config"]}
+    return {"species": result["species"], "config": config}
 
 
 def _complete(db, job, design):
@@ -240,7 +241,7 @@ def _describe(job):
             "queue_position": ahead, "credits_charged": job.credits_charged,
             "credits_refunded": job.credits_refunded, "license": {"code": job.license},
             "is_public": job.is_public, "saved_pet_id": job.saved_pet_id,
-            "result": job.result, "error": job.error}
+            "result": _validated_result(job.result), "error": job.error}
 
 
 @router.post("", status_code=202)

@@ -243,10 +243,20 @@
     "optionalOptions": {
       "faceStyle": [
         "hound",
-        "bulldog"
+        "bulldog",
+        "chihuahua"
       ],
       "earStyle": [
-        "butterfly"
+        "butterfly",
+        "drop",
+        "pointed",
+        "button"
+      ],
+      "headHeight": [
+        "tall"
+      ],
+      "bodyLength": [
+        "long"
       ]
     }
   },
@@ -337,6 +347,11 @@
       "backColor",
       "muzzleColor",
       "cheekColor"
-    ]
+    ],
+    "optionalOptions": {
+      "calicoFace": [
+        "flipped"
+      ]
+    }
   }
 }

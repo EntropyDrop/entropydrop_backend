@@ -70,7 +70,7 @@ List items, details and save responses include `source_type`, `parent_id` and th
 
 ### Optional cat controls in schema version 1
 
-Each of these cat fields is optional. The API preserves omitted fields, so earlier designs can still be saved and loaded without a migration. A supplied field must have a valid string value. Explicit nulls return 422.
+Older imports may omit any of these fields. The account API fills missing face controls with their historical defaults on read and save. Region colors and calico orientation remain optional. A supplied field must have a valid string value. Explicit nulls return 422.
 
 | Field | Accepted values |
 | --- | --- |
@@ -83,6 +83,7 @@ Each of these cat fields is optional. The API preserves omitted fields, so earli
 | `backColor` | Six-digit hex ground color behind the dark patches of a tuxedo cat |
 | `muzzleColor` | Six-digit hex color for the whisker pads and lower jaw of a tabby, spotted or tuxedo cat |
 | `cheekColor` | Six-digit hex color for the adjacent facial fur of a tabby, spotted or tuxedo cat, including the eye surround on a tuxedo cat |
+| `calicoFace` | `flipped` swaps the two colored patches of a calico face, crown and ears while preserving the white blaze and body markings |
 
 The workshop renders saved cats without `face` using `classic`, including earlier Ragdolls. The new Ragdoll preset sets `face` to `ragdoll`. Face shape is independent of head width and coat pattern.
 
@@ -92,8 +93,10 @@ Cat `eyes` still accepts `odd` or a six-digit hexadecimal color. Dog designs sti
 
 | Field | Accepted values |
 | --- | --- |
-| `faceStyle` | `hound` for a level muzzle with a flush nose or `bulldog` for a shaded brow and low, square jowls |
-| `earStyle` | `butterfly` for outward-facing, feathered ears |
+| `faceStyle` | `hound` for a level muzzle with a flush nose, `bulldog` for a shaded brow and low, square jowls, or `chihuahua` for a block-shaped head and short muzzle |
+| `earStyle` | `butterfly` for outward-facing feathered ears, `drop` for tapered hanging ears, `pointed` for upright tips, or `button` for small folded ears |
+| `headHeight` | `tall` raises the crown independently of head width |
+| `bodyLength` | `long` increases the distance between shoulders and hips without changing leg length |
 
 Keep the standard `head`, `muzzle` and `ears` fields. Omit an override to
 restore the shape defined by those fields. As with cat colors, null and
@@ -101,15 +104,17 @@ unknown values are invalid.
 
 ### Rollout order for optional fields
 
-No stored design needs rewriting. An omitted cat region uses the original
+All pet records use one canonical configuration. An omitted cat region uses the original
 mask. For a custom region, use `#RRGGBB`. Update the receipt processor and
 API validation first, then readers and the workshop, then the photo worker.
 An older strict validator rejects results with unknown keys. If generation
 is rolled back, keep the new readers and validators for designs already saved.
 
 The client write protocol is separate from the stored `schema_version: 1`.
-Send `X-Pet-Client: 2` on pet writes, including photo jobs and Codex exports.
-After publishing and checking the site, set `PET_MIN_CLIENT_VERSION=2` on
+Send `X-Pet-Client: 3` on pet writes, including photo jobs and Codex exports.
+Even before the global minimum changes, replacing the configuration of a
+design with the new proportion, face, ear or calico controls requires v3.
+After publishing and checking the site, set `PET_MIN_CLIENT_VERSION=3` on
 the API. The default of 1 allows a staged rollout. An obsolete writer gets
 409 `pet_client_upgrade_required` before saving, charging or enqueueing.
 Reload the workshop before submitting again. Reads, existing receipts and
@@ -118,11 +123,30 @@ minimum only if the replacement writer also preserves the optional fields.
 
 ## Migration and maintenance
 
+### Canonical configuration backfill
+
+Use the current API image after all writers support the current fields. Back up both tables first. The migration keeps the stable `schema_version` envelope at 1, which Space and the workshop share. It validates every saved pet and each non-null photo result against the same allowlist. It fills omitted cat fields with `face=classic`, `head=standard`, `cheeks=auto` and `nose=auto`. Explicit values win. A dog without an optional shape override already uses the current representation. Inferring a new shape from its breed alone could change a custom design.
+
+The editable pet and the original photo result remain independent. Only changed JSON columns are written. Reference images, ownership, revision numbers, timestamps, visibility and license fields stay untouched. The dry run reports only counts.
+
+```python
+from database import engine
+from pet_config_migration import migrate_pet_configs
+
+with engine.begin() as connection:
+    preview = migrate_pet_configs(connection)
+print(preview)
+```
+
+Resolve any invalid rows before applying. Pass `apply=True` in a fresh transaction to rescan and apply. If either source contains invalid data, the migration returns the counts and writes nothing. On PostgreSQL the transaction takes an exclusive table lock on both tables with `NOWAIT`. Ordinary reads continue. Retry from a new transaction if another writer holds a conflicting lock. After commit, repeat the dry run and verify `invalid`, `pets_pending` and `results_pending` are zero. No table definition changes are needed.
+
+### Table history and validation
+
 Alembic `b926d31ce7a4` follows `13e82c5a70bf` (pet tables) and `a731ef3d509c` (primary selection). It preserves existing designs and visibility, clears any private primary selection and labels legacy designs `human-edited` with `unknown` rights and no public grant. Downgrading this migration loses provenance and license snapshots. Downgrading `a731ef3d509c` removes selections and downgrading `13e82c5a70bf` drops both tables.
 
 The allowlist in `data/pet-v1.json` is generated by `node scripts/export-pet-schema.mjs` in the frontend. Review a diff before adopting an additive change. Incompatible changes require a new version and a reader or migration for existing records.
 
-Run `python -m pytest tests/test_pets.py tests/test_pet_codex.py` for the API checks. Set `PET_FRONTEND_TEST_DIR` to a local frontend checkout with installed site dependencies and Chrome to run `python -m pytest tests/test_pet_browser.py`. The latter creates an isolated service and two ephemeral test users. Run `test_pet_quota_and_revision_races` from `tests/test_postgres_review.py` with a disposable PostgreSQL instance for real row locking.
+Run `python -m pytest tests/test_pets.py tests/test_pet_config_migration.py tests/test_pet_photo.py tests/test_pet_codex.py` for the API checks. Set `PET_FRONTEND_TEST_DIR` to a local frontend checkout with installed site dependencies and Chrome to run `python -m pytest tests/test_pet_browser.py`. The latter creates an isolated service and two ephemeral test users. Run `test_pet_quota_and_revision_races` from `tests/test_postgres_review.py` with a disposable PostgreSQL instance for real row locking.
 
 ## Photo generation
 

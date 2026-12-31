@@ -16,10 +16,11 @@ import licenses
 from main import app
 from models import User, Pet, PetLike
 
-CAT = dict(preset="orange-tabby", ears="pointed", body="sleek", tail="high", muzzle="regular",
+LEGACY_CAT = dict(preset="orange-tabby", ears="pointed", body="sleek", tail="high", muzzle="regular",
            coat="#de8139", accent="#fefefe", pattern="tabby", eyes="odd", accessory="bell",
            accessoryColor="#de2c17", legScale=100, bodyScale=105)
-DOG = dict(CAT, preset="corgi", ears="upright", body="long", tail="stub", head="standard",
+CAT = dict(LEGACY_CAT, face="classic", head="standard", cheeks="auto", nose="auto")
+DOG = dict(LEGACY_CAT, preset="corgi", ears="upright", body="long", tail="stub", head="standard",
            fur="smooth", trim="#fbfbfb", pattern="bicolor", eyes="#161212", nose="#101010",
            eyeMode="same", leftEye="#204971", accessory="none", marks={"paint1": "#e1961b"},
            markingMap={"face": ["..1..."] * 5, "snout": ["A.C"] * 3})
@@ -89,6 +90,45 @@ def test_client_upgrade_preserves_v1_saves_and_prevents_old_writes(client, db, l
     assert client.delete(path + "?revision=2").status_code == 409
     assert client.get(path).json()["config"] == edits["config"]
     assert client.patch(path, json=reset, headers=current).json()["config"] == CAT
+
+
+@pytest.mark.parametrize("species,options", [
+    ("cat", {"calicoFace": "flipped"}),
+    ("dog", {"faceStyle": "chihuahua", "bodyLength": "long", "earStyle": "pointed"}),
+    ("dog", {"headHeight": "tall", "earStyle": "drop"}),
+    ("dog", {"faceStyle": "chihuahua"}),
+    ("dog", {"bodyLength": "long"}),
+    ("dog", {"headHeight": "tall"}),
+    ("dog", {"earStyle": "pointed"}),
+    ("dog", {"earStyle": "drop"}),
+    ("dog", {"earStyle": "button"}),
+])
+def test_proportion_controls_preserve_v1_and_prevent_stale_writes(client, db, login, monkeypatch, species, options):
+    from config import settings
+    data = payload(species=species)
+    if species == "cat":
+        data["config"]["pattern"] = "calico"
+    legacy = client.post("/api/pets", json=data).json()
+    url = "/api/pets/" + legacy["id"]
+    current = {"X-Pet-Client": "3"}
+    # During rollout the new editor works at the previous minimum.
+    monkeypatch.setattr(settings, "PET_MIN_CLIENT_VERSION", 2)
+    new = dict(data["config"], **options)
+    edited = dict(schema_version=1, config=new, revision=legacy["revision"])
+    saved = client.patch(url, json=edited, headers=current).json()
+    assert saved["config"] == new and saved["schema_version"] == 1
+    reset = dict(schema_version=1, config=data["config"], revision=saved["revision"])
+    # An old tab can load the latest revision while newer editors are rolling out.
+    for minimum in (2, 3):
+        monkeypatch.setattr(settings, "PET_MIN_CLIENT_VERSION", minimum)
+        blocked = client.patch(url, json=reset, headers={"X-Pet-Client": "2"})
+        assert blocked.status_code == 409 and blocked.headers["x-pet-min-client"] == "3"
+        assert client.get(url).json()["config"] == new
+    for field in options:
+        for value in (None, "unknown", ["tall"], 1):
+            malformed = dict(reset, config={**new, field: value})
+            assert client.patch(url, json=malformed, headers=current).status_code == 422
+    assert client.patch(url, json=reset, headers=current).json()["config"] == legacy["config"]
 
 
 def test_legacy_migration_preserves_visibility_without_granting_reuse():
@@ -391,12 +431,12 @@ def test_v1_cat_face_fields_round_trip_independently(client, login):
         {"bellyColor": "#bbdd99", "pawColor": "#e2a243"}, {"pattern": "tuxedo", "backColor": "#ffeedd"},
         {"muzzleColor": "#8d8e92", "cheekColor": "#939699"},
     ]:
-        config = {**CAT, **face}
+        config = {**LEGACY_CAT, **face}
         saved = client.post("/api/pets", json={**payload(), "config": config})
         assert saved.status_code == 201, saved.text
         assert saved.json()["schema_version"] == 1
         path = "/api/pets/" + saved.json()["id"]
-        assert client.get(path).json()["config"] == config
+        assert client.get(path).json()["config"] == {**CAT, **face}
 
     # A client can add controls to a legacy save, then switch back to automatic colors.
     path = "/api/pets/" + client.post("/api/pets", json=payload()).json()["id"]

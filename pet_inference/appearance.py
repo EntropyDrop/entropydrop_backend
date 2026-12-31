@@ -173,9 +173,28 @@ def _dog_shape(config, traits):
     if (config["preset"] == "bulldog" and traits.get("muzzle") in ("short", "flat")
             and traits.get("ears") in ("folded", "floppy") and config["head"] == "wide"):
         config.update(faceStyle="bulldog", muzzle="flat", ears="folded")
-    if (traits.get("ears") in ("bat", "upright") and traits.get("fur") == "feathered"
-            and config["body"] == "toy"):
-        config.update(ears="bat", earStyle="butterfly")
+    preset = config["preset"]
+    ears, muzzle = traits.get("ears"), traits.get("muzzle")
+    if (preset in ("labrador", "rottweiler") and ears == "floppy"
+            and muzzle == "regular" and config["head"] in ("standard", "wide")):
+        config["headHeight"] = "tall"
+
+    # The toy body has little space between its shoulders and hips. Lengthen
+    # the torso independently of girth and leg length when a toy build is seen.
+    if traits.get("body") == "toy":
+        config["bodyLength"] = "long"
+    if ears in ("bat", "upright") and config["body"] == "toy":
+        if traits.get("fur") == "feathered":
+            config.update(ears="bat", earStyle="butterfly")
+        elif (preset == "chihuahua" and traits.get("fur") == "smooth"
+              and muzzle == "short" and config["head"] in ("narrow", "standard")):
+            config.update(faceStyle="chihuahua", head="standard", ears="upright", earStyle="pointed")
+    elif preset == "borderCollie" and ears in ("bat", "upright"):
+        config.update(ears="upright", earStyle="pointed")
+    elif preset == "dalmatian" and ears in ("floppy", "long-floppy") and config["pattern"] == "spots":
+        config.update(ears="floppy", earStyle="drop")
+    elif preset == "pug" and ears in ("floppy", "folded") and muzzle == "flat":
+        config.update(ears="folded", earStyle="button")
 
 
 def fit(image: Image.Image, traits: dict) -> dict:

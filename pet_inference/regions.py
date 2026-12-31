@@ -24,6 +24,19 @@ Then give color and points for each visible part:
 _GINGER = _GUIDE + """Look only for the cat's orange, ginger, cream-orange or peach patches.
 Report 'ginger' from those patches, never from white or grey fur. Include
 points on the face or tail if visible. If no orange fur is visible return {}."""
+_CALICO_FACE = _GUIDE + """Compare the two sides of this calico cat's FACE only.
+Report "leftFace" for the dominant colored fur surrounding the eye on the
+LEFT of the IMAGE, "rightFace" for that on the RIGHT of the IMAGE. Use
+the viewer's left and right, regardless of the direction the cat is facing.
+Choose the main black/dark or ginger/orange patch just outside each eye.
+Ignore white fur, ears, eyes, whiskers and the nose. Place points on the
+colored fur itself. Omit a side if hidden or only white."""
+_EAR_FLAPS = _GUIDE + """Look only at the visible OUTER ear flaps of the dog.
+Report "leftEar" for the flap on the LEFT of the IMAGE, "rightEar" for
+the flap on the RIGHT of the IMAGE. Use the viewer's left and right.
+For each flap give its predominant fur color. Sample inside that color on
+the hanging or folded ear, ignoring small spots, the face, the inner ear,
+shadows and the background. Omit a flap if hidden."""
 _BIB = _GUIDE + """Report 'bib' (chest or underside, NOT muzzle), 'back' (upper torso,
 not tail), 'cap' (darkest large patch of fur on top of head or ears).
 For a dog also report 'left' and 'right' for the fur surrounding each
@@ -45,6 +58,14 @@ def _light(value):
     return min(rgb) >= 205 and max(rgb) - min(rgb) <= 42
 
 
+def _needs_ear_check(c):
+    marks = c.get("marks", {})
+    if "earFur" in marks or ("earL" in marks and "earR" in marks):
+        return False
+    return (c["pattern"] == "spots" or c.get("faceStyle") == "bulldog"
+            or (c["pattern"] == "mask" and c.get("earStyle") == "button"))
+
+
 def region_prompt(design, traits):
     """Ask only about uncertain regions of an already validated pet."""
     c = design["config"]
@@ -52,8 +73,8 @@ def region_prompt(design, traits):
     if design["species"] == "cat":
         if pattern in ("tabby", "spotted"):
             return _BELLY
-        if pattern == "calico" and _light(c["coat"]):
-            return _GINGER
+        if pattern == "calico":
+            return _GINGER if _light(c["coat"]) else _CALICO_FACE
     # Match the first branch of refine_regions, including pale bicolor hounds.
     if c.get("faceStyle") == "hound":
         return _HOUND
@@ -69,6 +90,8 @@ def region_prompt(design, traits):
     if (pattern == "tricolor" and brows and _near(brows, c["accent"], 36)
             and not _near(c["accent"], c["coat"], 60)):
         return _SADDLE
+    if design["species"] == "dog" and _needs_ear_check(c):
+        return _EAR_FLAPS
     return None
 
 
@@ -86,6 +109,90 @@ def _region(image, item):
     if sample:
         return _swatch(sample, value, multi=True)
     return None
+
+
+def _paired_regions(regions, part):
+    """Require two visible, independently sampled sides in screen order."""
+    left, right = regions.get("left" + part), regions.get("right" + part)
+    if not all(isinstance(side, dict) and _hex(side.get("color")) for side in (left, right)):
+        return None
+    a, b = _points(left.get("points")), _points(right.get("points"))
+    if min(len(a), len(b)) < 2 or max(x for x, _ in a) + 64 >= min(x for x, _ in b):
+        return None
+    return left, right
+
+
+def _ginger_pixel(rgb, value):
+    red, green, blue = rgb
+    return (red > 130 and red - green >= 12 and green - blue >= 6
+            and _distance(rgb, value) <= SWATCH_LIMIT)
+
+
+def _calico_face(image, c, regions):
+    # The mask is ginger on viewer left by default. Never swap the underlying
+    # body colors. An ear, a single spot or a white nose cannot set the layout.
+    pair = _paired_regions(regions, "Face")
+    if not pair or _near(c["coat"], c["accent"]):
+        return
+    left, right = pair
+    if not (max(bytes.fromhex(left["color"][1:])) < 130
+            and _near(left["color"], c["accent"])
+            and _ginger_pixel(bytes.fromhex(right["color"][1:]), c["coat"])
+            and _majority(image, left["points"], lambda rgb: _matches_other(rgb, c["coat"], c["accent"]))):
+        return
+
+    # A narrow patch beside the eye can be missed by a center sample. Check
+    # one patch-width around each prediction, never across the two sides.
+    def ginger_near(x, y):
+        for dx in (-32, 0, 32):
+            for dy in (-32, 0, 32):
+                p = x + dx, y + dy
+                if all(0 <= n <= 1000 for n in p) and _ginger_pixel(_patch(image, p), right["color"]):
+                    return True
+        return False
+
+    points = _points(right["points"])
+    if sum(ginger_near(*p) for p in points) > len(points) / 2:
+        c["calicoFace"] = "flipped"
+
+
+def _ear_swatch(image, item):
+    estimate = item["color"]
+    prior = bytes.fromhex(estimate[1:])
+
+    def supports(rgb):
+        if _distance(rgb, estimate) <= SWATCH_LIMIT:
+            return True
+        # A folded ear can be in deep shade. Permit a darker observation
+        # of the same hue but never use it to darken the predicted color.
+        if not (24 <= max(rgb) < max(prior) <= max(rgb) + 96):
+            return False
+        scale = max(rgb) / max(prior)
+        return all(abs(v - e * scale) <= 12 for v, e in zip(rgb, prior))
+
+    if _majority(image, item["points"], supports):
+        return _region(image, item) or estimate.lower()
+    return None
+
+
+def _ear_flaps(image, c, regions):
+    pair = _paired_regions(regions, "Ear")
+    if not pair:
+        return
+    left, right = (_ear_swatch(image, item) for item in pair)
+    if not left or not right:
+        return
+    marks = dict(c.get("marks", {}))
+    if _near(left, right, 36):
+        # One shared swatch keeps the ears editable as a pair. Existing
+        # per-ear markings still take precedence in the workshop.
+        a, b = bytes.fromhex(left[1:]), bytes.fromhex(right[1:])
+        marks["earFur"] = "#" + bytes((x + y) // 2 for x, y in zip(a, b)).hex()
+    else:
+        # Viewer left is the dog's right.
+        marks.setdefault("earR", left)
+        marks.setdefault("earL", right)
+    c["marks"] = marks
 
 
 def _underside(image, item, coat):
@@ -117,9 +224,7 @@ def _ginger(image, regions):
         r, g, b = bytes.fromhex(value[1:])
         if r > 140 and r - g >= 14 and g - b >= 8:
             for point in _points(item["points"]):
-                red, green, blue = _patch(image, point)
-                if (red > 130 and red - green >= 12 and green - blue >= 6
-                        and _distance((red, green, blue), value) <= 60):
+                if _ginger_pixel(_patch(image, point), value):
                     return value
     return None
 
@@ -286,9 +391,15 @@ def refine_regions(image, design, regions):
                 c[field] = color
         _cat_face(image, c, regions)
     elif pattern == "calico":
-        ginger = _ginger(image, regions)
-        if ginger:
-            c["coat"] = ginger
+        if _light(c["coat"]):
+            ginger = _ginger(image, regions)
+            if ginger:
+                c["coat"] = ginger
+        else:
+            _calico_face(image, c, regions)
+    elif (design["species"] == "dog" and _needs_ear_check(c)
+          and "leftEar" in regions and "rightEar" in regions and "bib" not in regions):
+        _ear_flaps(image, c, regions)
     elif pattern in ("bicolor", "tuxedo"):
         _bib(image, design, regions)
     elif pattern == "tricolor":

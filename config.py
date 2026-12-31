@@ -27,7 +27,7 @@ class Settings(BaseSettings):
 
     PET_LIMIT: int = Field(30, ge=1)
     # Raise only after the matching web bundle is available at all entry points.
-    PET_MIN_CLIENT_VERSION: int = Field(1, ge=1, le=2)
+    PET_MIN_CLIENT_VERSION: int = Field(1, ge=1, le=3)
     PET_PHOTO_ENABLED: bool | None = None
     PET_PHOTO_REDIS_URL: str = ""
 

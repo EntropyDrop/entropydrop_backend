@@ -1,7 +1,5 @@
 """Account-owned pet designs, publication, and licensed re-edits."""
 from datetime import datetime, timezone
-import json
-from pathlib import Path
 import re
 from typing import Annotated, Literal
 import unicodedata
@@ -16,81 +14,40 @@ import licenses
 from config import settings
 from database import get_db
 from models import Pet, PetLike, PetPhotoJob, PetReferenceImage, User
+from pet_config_migration import canonical_config
 from routers import pet_codex
 
 
-def private_response(request: Request, response: Response):
+def require_writer(version: str, minimum: int):
+    if minimum > 1 and (not re.fullmatch(r"[1-9][0-9]{0,3}", version) or int(version) < minimum):
+        raise HTTPException(409, "pet_client_upgrade_required", headers={
+            "Cache-Control": "private, no-store", "X-Pet-Min-Client": str(minimum),
+        })
+
+
+def private_response(request: Request, response: Response) -> str:
     # Even discovery can include viewer-specific likes and ownership.
     response.headers["Cache-Control"] = "private, no-store"
     # This shared dependency also covers photo submissions, before charging
     # or enqueueing. Keep reads available for old saves and outstanding jobs.
+    version = request.headers.get("X-Pet-Client", "1")
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        minimum = settings.PET_MIN_CLIENT_VERSION
-        version = request.headers.get("X-Pet-Client", "1")
-        if minimum > 1 and (not re.fullmatch(r"[1-9][0-9]{0,3}", version) or int(version) < minimum):
-            raise HTTPException(409, "pet_client_upgrade_required", headers={
-                "Cache-Control": "private, no-store", "X-Pet-Min-Client": str(minimum),
-            })
+        require_writer(version, settings.PET_MIN_CLIENT_VERSION)
+    return version
 
 
 router = APIRouter(prefix="/api/pets", tags=["pets"], dependencies=[Depends(private_response)])
 router.include_router(pet_codex.router)
-SCHEMA = json.loads((Path(__file__).resolve().parents[1] / "data/pet-v1.json").read_text())
 Species = Literal["dog", "cat"]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
 Revision = Annotated[int, Field(ge=1, le=2147483647)]
-COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
 
-def validate_config(species: Species, config: dict):
-    """Accept the canonical engine output, never photos, HTML, URLs or arbitrary extra fields."""
-    invalid = HTTPException(422, "invalid_pet")
-    schema = SCHEMA[species]
-    fields = {*schema["options"], *schema["colors"], "bodyScale", "legScale"}
-    # Earlier v1 cats omit some or all face controls. Preserve their payloads
-    # exactly and validate every supplied field, including explicit nulls.
-    required = fields - {"face", "head", "cheeks", "nose"} if species == "cat" else fields
-    optional_colors = schema.get("optionalColors", ())
-    optional_options = schema.get("optionalOptions", {})
-    allowed = fields | set(optional_colors) | set(optional_options)
-    if species == "dog":
-        allowed.update(("marks", "markingMap"))
-    if not required <= config.keys() <= allowed:
-        raise invalid
-    for key, values in (schema["options"] | optional_options).items():
-        if key in config and config[key] not in values:
-            raise invalid
-    for key in (*schema["colors"], *optional_colors):
-        if key not in config:
-            continue
-        value = config[key]
-        if species == "cat" and (key, value) in (("eyes", "odd"), ("nose", "auto")):
-            continue
-        if not isinstance(value, str) or not COLOR.fullmatch(value):
-            raise invalid
-    for key, low, high in (("bodyScale", 70, 145), ("legScale", 55, 155)):
-        value = config[key]
-        if type(value) is not int or not low <= value <= high or value % 5:
-            raise invalid
-    if "marks" in config:
-        marks = config["marks"]
-        if not isinstance(marks, dict) or any(
-            key not in schema["marks"] or not isinstance(value, str) or not COLOR.fullmatch(value)
-            for key, value in marks.items()
-        ):
-            raise invalid
-    if "markingMap" in config:
-        grid = config["markingMap"]
-        sizes = schema["grids"][config["muzzle"]]
-        if not isinstance(grid, dict) or "face" not in grid or grid.keys() - sizes.keys():
-            raise invalid
-        for key, rows in grid.items():
-            w, h = sizes[key]
-            if not isinstance(rows, list) or len(rows) != h or any(
-                not isinstance(row, str) or len(row) != w or set(row) - set(schema["pixels"])
-                for row in rows
-            ):
-                raise invalid
+def validate_config(species: Species, config: dict) -> dict:
+    try:
+        return canonical_config(species, config)
+    except ValueError:
+        raise HTTPException(422, "invalid_pet") from None
 
 
 class PetInput(BaseModel):
@@ -161,7 +118,7 @@ def utc_timestamp(value):
 
 def describe(pet, user, viewer_id, likes, liked, parent_id):
     return {
-        "id": pet.id, "name": pet.name, "species": pet.species, "config": pet.config,
+        "id": pet.id, "name": pet.name, "species": pet.species, "config": validate_config(pet.species, pet.config),
         "schema_version": pet.schema_version, "revision": pet.revision,
         "is_public": pet.is_public, "is_mine": pet.user_id == viewer_id,
         "is_primary": pet.user_id == viewer_id and pet.is_public and pet.is_primary,
@@ -255,7 +212,7 @@ def get_primary(db: Session = Depends(get_db), user: User = Depends(auth.get_cur
     ).one_or_none()
     return {"owner_id": user.id, "pet": None if not pet else {
         "id": pet.id, "name": pet.name, "species": pet.species, "schema_version": pet.schema_version,
-        "config": pet.config, "revision": pet.revision, "is_public": pet.is_public,
+        "config": validate_config(pet.species, pet.config), "revision": pet.revision, "is_public": pet.is_public,
     }}
 
 
@@ -349,7 +306,8 @@ def insert_pet(db, owner: User, data: NewPet, code: str, *, pet_id: str | None =
     # explicit publication records the separate public license.
     publish = data.is_public and "is_public" in data.model_fields_set
     pet = Pet(
-        id=pet_id, user_id=owner.id, name=data.name, species=data.species, config=data.config,
+        id=pet_id, user_id=owner.id, name=data.name, species=data.species,
+        config=validate_config(data.species, data.config),
         is_public=data.is_public, published_at=now if data.is_public else None,
         source_type="image-to-pet" if data.photo_job_id else "human-edited",
         parent_id=data.parent_id, photo_job_id=data.photo_job_id,
@@ -375,7 +333,9 @@ def create_pet(data: NewPet, db: Session = Depends(get_db), user: User = Depends
 
 
 @router.patch("/{pet_id}")
-def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), user: User = Depends(auth.get_current_user)):
+def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db),
+               user: User = Depends(auth.get_current_user),
+               client_version: Annotated[str, Depends(private_response)] = "1"):
     if ((data.config is None) != (data.schema_version is None)
             or (data.config is None and data.name is None and data.is_public is None)
             or ("is_public" in data.model_fields_set and data.is_public is None)):
@@ -384,8 +344,14 @@ def update_pet(pet_id: str, data: PetChanges, db: Session = Depends(get_db), use
     pet = owned(db, owner.id, pet_id, data.revision)
     require_save_access(owner, pet.is_public if data.is_public is None else data.is_public)
     if data.config is not None:
-        validate_config(pet.species, data.config)
-        pet.config = data.config
+        # During a staged rollout a v2 tab can read the current revision, yet
+        # silently discard these controls when it replaces the whole config.
+        saved = pet.config
+        if ({"calicoFace", "headHeight", "bodyLength"}.intersection(saved)
+                or saved.get("faceStyle") == "chihuahua"
+                or saved.get("earStyle") in ("button", "pointed", "drop")):
+            require_writer(client_version, 3)
+        pet.config = validate_config(pet.species, data.config)
     if data.name is not None:
         pet.name = data.name
     pet.updated_at = datetime.now(timezone.utc)

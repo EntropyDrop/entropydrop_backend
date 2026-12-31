@@ -25,7 +25,7 @@ import pet_photo_worker as worker
 from models import CreditLog, Pet, PetPhotoJob, PetReferenceImage, SpaceCreditAuthorization, SpaceCreditReservation, User
 from pet_inference.appearance import fit
 import pet_photo as photo
-from test_pets import CAT, DOG, assert_private_pro_required, login, payload, set_plan
+from test_pets import CAT, DOG, LEGACY_CAT, assert_private_pro_required, login, payload, set_plan
 
 
 URL = "/api/pets/photo-jobs"
@@ -415,7 +415,8 @@ def test_auto_save_creates_one_pet_with_the_selected_visibility_and_license(
         set_plan(db, queue.owner, "expired")
     design = {"species": species, "config": DOG if species == "dog" else CAT}
     queue.task.get_status.return_value = "finished"
-    queue.task.return_value.return_value = {**design, "is_public": not is_public, "metadata": "worker secret"}
+    worker_design = design if species == "dog" else dict(design, config=LEGACY_CAT)
+    queue.task.return_value.return_value = {**worker_design, "is_public": not is_public, "metadata": "worker secret"}
     done = status(client, job).json()
     assert done["status"] == "completed" and done["result"] == design
     pet_id = done["saved_pet_id"]
@@ -781,13 +782,14 @@ def test_legacy_job_keeps_its_source_license_on_retry_and_save(client, db, queue
     set_plan(db, queue.owner, "active")
     request_id = str(uuid4())
     job = PetPhotoJob(user_id=queue.owner.id, request_id=request_id, license=licenses.LICENSE_SOURCE,
-                      status="completed", result={"species": "cat", "config": CAT}, credits_charged=5,
+                      status="completed", result={"species": "cat", "config": LEGACY_CAT}, credits_charged=5,
                       pro_priority=False)
     db.add(job)
     db.commit()
     receipt = submit(client, request_id).json()
     assert receipt["id"] == job.id and receipt["license"]["code"] == licenses.LICENSE_SOURCE
     assert receipt == status(client, receipt).json()
+    assert receipt["result"]["config"] == CAT and job.result["config"] == LEGACY_CAT
     assert queue.owner.credits == 20 and not db.query(CreditLog).count()
     queue.workers.assert_not_called()
     save = {**payload(), "is_public": True, "photo_job_id": job.id}
