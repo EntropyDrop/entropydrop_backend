@@ -13,6 +13,7 @@ from routers import generate, order, ledger
 import digital_checkout
 import payment_alerts
 import generation_priority
+import signup_umami
 import pet_photo
 import subscription_billing
 
@@ -123,6 +124,7 @@ async def run_background_tasks() -> None:
 
     from skin_withdrawal import start_withdrawal_job
     task_specs = [
+        ("signup-daily", signup_umami.run),
         ("digital-checkout-job", digital_checkout.start_digital_checkout_job),
         ("payment-alert-job", payment_alerts.start_payment_alert_job),
         ("pro-credit-grant-job", subscription_billing.start_pro_credit_grant_job),

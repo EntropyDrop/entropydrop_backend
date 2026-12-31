@@ -5,6 +5,7 @@ import uuid
 import random
 import secrets
 from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, Text, JSON, Boolean, Float, Numeric, Index, UniqueConstraint, CheckConstraint, Date, ForeignKey, Uuid, LargeBinary, true, false, text
+from sqlalchemy import DDL, event
 from database import Base
 
 from ids import generate_base58_id
@@ -90,6 +91,43 @@ class AccountGrowth(Base):
     first_seen_at = Column(DateTime(timezone=True), nullable=False)
     returned_d1 = Column(Boolean, nullable=False, server_default=false())
     returned_d7 = Column(Boolean, nullable=False, server_default=false())
+
+
+class SignupDaily(Base):
+    """Non-identifying counters at creation time, independent of later deletions."""
+    __tablename__ = "signup_daily"
+
+    day = Column(Date, primary_key=True)
+    signups = Column(Integer, nullable=False, server_default="0")
+    covered = Column(Integer, nullable=False, server_default="0")
+    unique_ips = Column(Integer, nullable=False, server_default="0")
+    ips_3plus = Column(Integer, nullable=False, server_default="0")
+    ips_5plus = Column(Integer, nullable=False, server_default="0")
+    max_per_ip = Column(Integer, nullable=False, server_default="0")
+    partial = Column(Boolean, nullable=False, server_default=false())
+
+
+class SignupDayKey(Base):
+    __tablename__ = "signup_day_keys"
+
+    day = Column(Date, primary_key=True)
+    secret = Column(LargeBinary(32), nullable=False)
+
+
+class SignupIPBucket(Base):
+    __tablename__ = "signup_ip_buckets"
+
+    day = Column(Date, primary_key=True)
+    digest = Column(LargeBinary(32), primary_key=True)
+    hits = Column(Integer, nullable=False)
+
+
+# Match the migration for isolated installations using metadata.create_all().
+for _table in (SignupDayKey.__table__, SignupIPBucket.__table__):
+    event.listen(
+        _table, "after_create",
+        DDL("ALTER TABLE %(fullname)s SET UNLOGGED").execute_if(dialect="postgresql"),
+    )
 
 
 class AuthSession(Base):

@@ -132,6 +132,49 @@ def test_account_growth_migration_first_observation_race_and_deletion(postgres):
     assert not sa.inspect(engine).has_table("account_growth")
 
 
+def test_daily_signup_migration_and_concurrent_thresholds(postgres):
+    from fastapi import Request
+    from signup_stats import daily_signups, record_signup
+
+    engine, url = postgres
+    migrate(url, "upgrade", "9ac0b43d7e61")
+    with engine.connect() as conn:
+        kinds = dict(conn.execute(sa.text("""
+            SELECT relname, relpersistence FROM pg_class
+            WHERE relnamespace='public'::regnamespace
+              AND relname IN ('signup_daily','signup_ip_buckets','signup_day_keys')
+        """)).all())
+        assert kinds == {"signup_daily": "p", "signup_day_keys": "u", "signup_ip_buckets": "u"}
+
+    barrier = threading.Barrier(6)
+    joined = datetime(2026, 12, 31, 16, 0, tzinfo=timezone.utc)
+
+    def register(i):
+        with Session(engine) as db:
+            user = models.User(id=str(i), email=f"{i}@example.test", created_at=joined)
+            db.add(user)
+            db.flush()
+            barrier.wait(timeout=10)
+            req = Request({"type": "http", "client": ("8.8.8.8", 443), "headers": []})
+            record_signup(db, user, req)
+            db.commit()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(register, range(6)))
+    with Session(engine) as db:
+        assert db.query(models.SignupDayKey).count() == 1
+        assert db.query(models.SignupIPBucket).one().hits == 6
+        assert daily_signups(db, 1, joined)["rows"] == [{
+            "date": "2027-01-01", "signups": 6, "covered": 6, "unknown": 0,
+            "unique_ips": 1, "duplicates": 5, "ips_3plus": 1, "ips_5plus": 1,
+            "max_per_ip": 6, "partial": True,
+        }]
+    migrate(url, "downgrade", "71c40895f3ae")
+    assert not set(kinds).intersection(sa.inspect(engine).get_table_names())
+    with Session(engine) as db:
+        assert db.query(models.User).count() == 6
+
+
 def test_upgrade_wipes_legacy_paypal_orders_while_preserving_addresses(postgres):
     engine, url = postgres
     migrate(url, "upgrade", "e3a97d50c812")

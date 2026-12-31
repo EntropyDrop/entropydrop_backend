@@ -14,6 +14,7 @@ import schemas
 import auth
 from datetime import datetime, date, timezone
 from account_growth import AccountActivity, observe_activity
+from signup_stats import record_signup
 import backend_utils
 from backend_utils import is_text_to_skin_enabled, is_image_to_skin_enabled, is_image_edit_to_skin_enabled, is_payment_enabled
 from rate_limit import limiter, get_authenticated_or_remote_address
@@ -110,6 +111,8 @@ def google_login(
             priority_points=0, terms_agreed=False, profile_setup_completed=False,
         )
         db.add(user)
+        db.flush()  # Resolve uniqueness and the actual creation time before counting.
+        record_signup(db, user, request)
         db.commit()
         db.refresh(user)
     else:

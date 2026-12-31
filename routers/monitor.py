@@ -21,6 +21,7 @@ from models import (
     SpaceAgentAuthorization, DigitalCheckout, PetPhotoJob, AccountGrowth,
 )
 from account_growth import growth_stats
+from signup_stats import daily_signups
 from account_deletion import (
     ensure_deletable_target,
     ensure_user_writable,
@@ -306,6 +307,19 @@ def get_growth_stats(
 ):
     response.headers["Cache-Control"] = "private, no-store"
     return growth_stats(db, days)
+
+
+@router.get("/signup-daily")
+@limiter.limit("30/minute; 600/hour", key_func=get_authenticated_or_remote_address, override_defaults=True)
+def get_signup_daily(
+    request: Request,
+    response: Response,
+    days: int = Query(default=30, ge=1, le=365),
+    admin: User = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return daily_signups(db, days)
 
 
 def _clean_feedback_model_token(value: Optional[str]) -> Optional[str]:
