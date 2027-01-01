@@ -11,9 +11,33 @@ SKING_DDJ_V104 = "SKING_DDJ_v104"
 SKING_DDJ_V61B = "SKING_DDJ_v61b"
 SKING_DDJ_MODEL_PREFIX = "SKING_DDJ_"
 
+# These input modes have exactly one supported preparation model each.
+Q8_AUX_MODELS = {
+    "aigc_text_to_skin": "z_image",
+    "aigc_image_edit_to_skin": "flux_4b",
+}
+Q8_STAGES = {
+    "aigc_text_to_skin": "text_to_image",
+    "aigc_image_edit_to_skin": "image_edit",
+}
+
+
+def is_q8_generation(log) -> bool:
+    # Paid jobs still need recovery and withdrawal after an admission gate closes.
+    return (
+        log.mode in Q8_AUX_MODELS
+        and log.model_version == SKING_DDJ_V137
+        and log.aux_model_version == Q8_AUX_MODELS[log.mode]
+    )
+
+
+def q8_intermediate_key(log) -> str:
+    folder = "text_to_image_intermediate" if Q8_STAGES[log.mode] == "text_to_image" else "image_edit"
+    return f"{folder}/{log.id}.jpg"
+
 
 # Queue names are internal constants. Never interpolate untrusted model names.
-# Only ds has v137. Polling, retry, and UV repair must remain on its queues.
+# v137 polling, retries and UV repair stay on the dedicated render worker.
 REAL_TO_RENDER = "queue_real_to_render"
 RENDER_TO_UV = "queue_render_to_uv"
 V137_RENDER = "queue_real_to_render_v137"

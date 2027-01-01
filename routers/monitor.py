@@ -135,7 +135,9 @@ def _queue_snapshot(connection, queues_to_check, now, *, pet=False):
                 info["current_job"] = {
                     "id": job.id,
                     "enqueued_at": job.enqueued_at.isoformat() if job.enqueued_at else None,
-                    "description": "image_to_pet" if pet else job.description,
+                    "description": ("text_to_pet" if job.origin in (
+                        pet_photo.text_worker.QUEUE, pet_photo.text_worker.HIGH_QUEUE
+                    ) else "image_to_pet") if pet else job.description,
                 }
 
         worker_info.append(info)
@@ -193,9 +195,10 @@ def get_monitor_stats(
     if pet_photo.enabled():
         try:
             pet_photo.require_memory_only()
-            pet_queues, pet_workers = _queue_snapshot(
-                pet_photo.connection, [pet_photo.QUEUE, pet_photo.HIGH_QUEUE], now, pet=True
-            )
+            names = [pet_photo.QUEUE, pet_photo.HIGH_QUEUE]
+            if settings.PET_TEXT_ENABLED:
+                names.extend([pet_photo.text_worker.QUEUE, pet_photo.text_worker.HIGH_QUEUE])
+            pet_queues, pet_workers = _queue_snapshot(pet_photo.connection, names, now, pet=True)
         except RedisError:
             pet_queue_available = False
         else:
@@ -483,7 +486,7 @@ def _unfinished_tasks():
             literal("pet"),
             PetPhotoJob.id,
             literal(None),
-            literal("image_to_pet"),
+            case((PetPhotoJob.text_species.is_not(None), "text_to_pet"), else_="image_to_pet"),
             PetPhotoJob.status,
             func.coalesce(PetPhotoJob.monitor_failure, PetPhotoJob.error,
                           case((PetPhotoJob.status == "failed", "generation_failed"))),
@@ -742,6 +745,8 @@ async def toggle_mode_status(
 ):
     if mode_name not in ("text_to_skin", "image_to_skin", "image_edit_to_skin", "payment"):
         raise HTTPException(status_code=400, detail="Invalid mode name")
+    if req.enabled and mode_name in ("text_to_skin", "image_edit_to_skin") and not settings.SKIN_Q8_ENABLED:
+        raise HTTPException(status_code=409, detail="The Q8 skin worker integration is disabled in this deployment.")
     try:
         redis_conn.set(f"config:{mode_name}_enabled", "1" if req.enabled else "0")
         return {"mode": mode_name, "enabled": req.enabled}

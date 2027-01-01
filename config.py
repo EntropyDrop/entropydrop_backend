@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # Redis Config
     REDIS_URL: str = "redis://localhost:6379/0"
     GLOBAL_SOCKS_PROXY: str = ""
+    # Deployment gate. Each Q8 entry point also needs its own Redis opt-in.
+    SKIN_Q8_ENABLED: bool = False
     # Default values, should be configured in .env file
     # Format: postgresql://[user]:[password]@[host]:[port]/[db_name]
     DATABASE_URL: str = ""
@@ -29,13 +31,14 @@ class Settings(BaseSettings):
     # Raise only after the matching web bundle is available at all entry points.
     PET_MIN_CLIENT_VERSION: int = Field(1, ge=1, le=3)
     PET_PHOTO_ENABLED: bool | None = None
+    PET_TEXT_ENABLED: bool = False
     PET_PHOTO_REDIS_URL: str = ""
 
-    @field_validator("PET_PHOTO_ENABLED", mode="before")
+    @field_validator("PET_PHOTO_ENABLED", "PET_TEXT_ENABLED", mode="before")
     @classmethod
-    def explicit_photo_switch(cls, value):
+    def explicit_photo_switch(cls, value, info):
         if value is not None and not isinstance(value, bool) and value not in ("true", "false"):
-            raise ValueError("PET_PHOTO_ENABLED must be true or false")
+            raise ValueError(f"{info.field_name} must be true or false")
         return value
 
     # Per-instance API resource monitoring. Each API task publishes a short

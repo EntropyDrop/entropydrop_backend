@@ -474,3 +474,106 @@ def test_worker_stage_clock_is_opt_in_monotonic_and_temporary(redis_conn, monkey
     timing.mark(job, "success")
     assert timing.read([job]) == {}
     assert not redis_conn.exists(key)
+
+
+@pytest.mark.parametrize("mode,aux,stage,folder", [
+    ("aigc_text_to_skin", "z_image", "text_to_image", "text_to_image_intermediate"),
+    ("aigc_image_edit_to_skin", "flux_4b", "image_edit", "image_edit"),
+])
+def test_q8_worker_handoff_recovery_and_cancellation(
+    db, subscriber, redis_conn, monkeypatch, mode, aux, stage, folder
+):
+    """Recover each paid stage from SQL with the admission gate closed."""
+    from conftest import TestingSessionLocal
+    from pipeline_registry import SKING_DDJ_V137, V137_RENDER, V137_REPAIR
+
+    user, _ = subscriber
+    monkeypatch.setattr(generate, "SessionLocal", TestingSessionLocal)
+    source = "uploads/example.png" if stage == "image_edit" else None
+    log = generation(
+        db, user, id="example", mode=mode, model_version=SKING_DDJ_V137,
+        aux_model_version=aux, source=source, seed=0, prompt="private prompt", is_public=False,
+        provider_submission_state="not_started", created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    log_id = log.id
+    queue = Queue(priority.STAGE_QUEUES[stage], connection=redis_conn)
+    queued(redis_conn, "ahead", stage=stage, high=True)
+    generate.re_enqueue_if_missing()
+    generate.re_enqueue_if_missing()
+    assert queue.job_ids == [f"generation_{log_id}_{stage}"]
+    job = queue.jobs[0]
+    assert job.func_name == "q8_tasks.prepare_skin"
+    assert job.args == (log_id, False, mode, source, "private prompt", 0, V137_RENDER,
+                        generate.real_to_render_task_payload(log))
+    assert "private prompt" not in job.description and "uploads" not in job.description
+    assert generate.get_queue_position(db, log_id) == 1
+    job.delete()
+    log = db.get(models.GenerationLog, log_id)
+    log.pro_priority = True
+    intermediate = f"{folder}/{log_id}.jpg"
+    assert generate.apply_generation_result_update(log, {
+        "stage": stage, "status": "processing", "edited_result": intermediate,
+    })
+    assert not generate.apply_generation_result_update(log, {"stage": stage, "status": "failed"})
+    db.commit()
+
+    generate.re_enqueue_if_missing()
+    render = Queue("high_" + V137_RENDER, connection=redis_conn)
+    job, = render.jobs
+    assert job.func_name == "tasks.submit_real_to_render"
+    assert job.args[2:5] == (intermediate, "image/jpeg", "high_")
+    repair = Queue("high_" + V137_REPAIR, connection=redis_conn)
+    repair.enqueue("worker_tasks.task_render_to_uv", args=("queued-uv",))
+    assert generate.get_queue_position(db, log_id) == 1
+    job.delete()
+    log = db.get(models.GenerationLog, log_id)
+    log.provider_task_id = "accepted"
+    log.provider_submission_state = "accepted"
+    db.commit()
+    generate.re_enqueue_if_missing()
+    resume, = render.jobs
+    assert resume.func_name == "tasks.resume_real_to_render"
+    assert resume.args[2:6] == (intermediate, "image/jpeg", "high_", "accepted")
+    resume.delete()
+    log = db.get(models.GenerationLog, log_id)
+    assert generate.apply_generation_result_update(log, {
+        "stage": "real_to_render", "status": "pending_skin", "image_to_skin_edited_result": "render.png",
+    })
+    assert (log.source, log.edited_result) == (source, intermediate)
+    db.commit()
+    generate.re_enqueue_if_missing()
+    uv = repair.jobs[-1]
+    assert uv.args[0] == log_id and "render.png" in uv.args
+    assert uv.id in generate.cancel_generation_jobs(log_id)
+    generate.re_enqueue_if_missing()
+    assert uv.id not in repair.job_ids
+    assert not render.job_ids and not queue.job_ids
+
+
+@pytest.mark.parametrize("marker", ["sent", "failed"])
+def test_q8_missing_result_recovers_from_atomic_worker_marker(db, subscriber, redis_conn, monkeypatch, marker):
+    from conftest import TestingSessionLocal
+    from pipeline_registry import SKING_DDJ_V137, V137_RENDER
+
+    user, _ = subscriber
+    monkeypatch.setattr(generate, "SessionLocal", TestingSessionLocal)
+    log = generation(
+        db, user, id="receipt", mode="aigc_text_to_skin", model_version=SKING_DDJ_V137,
+        aux_model_version="z_image", seed=5, prompt="robot", provider_submission_state="not_started",
+        created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    redis_conn.set("generation:q8:done:receipt", marker, ex=604800)
+    generate.re_enqueue_if_missing()
+    generate.re_enqueue_if_missing()
+    db.refresh(log)
+    assert not Queue("queue_text_to_image", connection=redis_conn).job_ids
+    render = Queue(V137_RENDER, connection=redis_conn)
+    if marker == "sent":
+        assert log.status == "processing" and log.edited_result == "text_to_image_intermediate/receipt.jpg"
+        job, = render.jobs
+        assert job.args[2:4] == (log.edited_result, "image/jpeg")
+        assert not log.credits_refunded
+    else:
+        assert not render.job_ids
+        assert log.status == "failed" and log.credits_refunded
+        assert db.query(models.CreditLog).one().amount == log.credits_charged

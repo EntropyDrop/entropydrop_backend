@@ -55,9 +55,9 @@ class UserResponse(BaseModel):
     next_monthly_login_days: int = 0
     
     # Quota fields
-    text_to_skin_enabled: Optional[bool] = True
+    text_to_skin_enabled: Optional[bool] = False
     image_to_skin_enabled: Optional[bool] = True
-    image_edit_to_skin_enabled: Optional[bool] = True
+    image_edit_to_skin_enabled: Optional[bool] = False
     payment_enabled: Optional[bool] = False
     
     model_config = ConfigDict(from_attributes=True)

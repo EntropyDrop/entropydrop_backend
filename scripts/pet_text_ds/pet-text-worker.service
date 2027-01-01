@@ -1,0 +1,18 @@
+[Unit]
+Description=DS text to voxel pet (manual activation only)
+ConditionPathExists=%h/llms/pet-text-stage/run/worker.env
+Requires=qwen4-35b.service pet-photo-prod-link.service
+After=qwen4-35b.service pet-photo-prod-link.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/llms/pet-text-stage
+EnvironmentFile=%h/llms/pet-text-stage/run/worker.env
+Environment=PET_QWEN_BASE_URL=http://127.0.0.1:8796/v1
+ExecStart=%h/llms/pet-photo-prod/.venv/bin/python -B -u launch_text.py
+UMask=0077
+NoNewPrivileges=yes
+KillMode=mixed
+TimeoutStopSec=110
+Restart=on-failure
+RestartSec=20

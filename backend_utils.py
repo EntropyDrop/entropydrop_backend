@@ -18,15 +18,18 @@ redis_conn = Redis.from_url(
 
 
 
-def is_text_to_skin_enabled() -> bool:
+def _q8_mode_enabled(mode: str) -> bool:
+    if not settings.SKIN_Q8_ENABLED:
+        return False
     try:
-        val = redis_conn.get("config:text_to_skin_enabled")
-        if val is None:
-            return True
-        return val == b"1"
-    except Exception as e:
-        print(f"Failed to check config:text_to_skin_enabled in Redis: {e}")
-        return True
+        return redis_conn.get(f"config:{mode}_enabled") == b"1"
+    except Exception as exc:
+        print(f"Disabled {mode}: Redis lookup failed ({type(exc).__name__})")
+        return False
+
+
+def is_text_to_skin_enabled() -> bool:
+    return _q8_mode_enabled("text_to_skin")
 
 def is_image_to_skin_enabled() -> bool:
     try:
@@ -39,14 +42,7 @@ def is_image_to_skin_enabled() -> bool:
         return True
 
 def is_image_edit_to_skin_enabled() -> bool:
-    try:
-        val = redis_conn.get("config:image_edit_to_skin_enabled")
-        if val is None:
-            return True
-        return val == b"1"
-    except Exception as e:
-        print(f"Failed to check config:image_edit_to_skin_enabled in Redis: {e}")
-        return True
+    return _q8_mode_enabled("image_edit_to_skin")
 
 def _checkout_flag(name: str) -> bool:
     """Checkout requires an explicit opt-in, including after a Redis reset."""

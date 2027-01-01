@@ -776,7 +776,9 @@ def test_delete_user_by_email_non_admin_rejects(client, db):
     assert response.status_code in (401, 403)
 
 
-def test_mode_status_endpoints(client, db):
+def test_mode_status_endpoints(client, db, monkeypatch):
+    from config import settings
+    monkeypatch.setattr(settings, "SKIN_Q8_ENABLED", False)
     admin_user = models.User(
         id="ADMIN_MODE_STATUS_001",
         email="admin-mode-status@entropydrop.com",
@@ -802,11 +804,17 @@ def test_mode_status_endpoints(client, db):
     response = client.get("/skin/api/monitor/mode_status")
     assert response.status_code == 200
     assert response.json() == {
-        "text_to_skin_enabled": True,
+        "text_to_skin_enabled": False,
         "image_to_skin_enabled": True,
-        "image_edit_to_skin_enabled": True,
+        "image_edit_to_skin_enabled": False,
         "payment_enabled": True,
     }
+
+    for mode in ("text_to_skin", "image_edit_to_skin"):
+        assert client.post(f"/skin/api/monitor/mode_status/{mode}", json={"enabled": True}).status_code == 409
+    monkeypatch.setattr(settings, "SKIN_Q8_ENABLED", True)
+    for mode in ("text_to_skin", "image_edit_to_skin"):
+        assert client.post(f"/skin/api/monitor/mode_status/{mode}", json={"enabled": True}).status_code == 200
 
     # 5. Admin POST turn OFF image_to_skin
     response = client.post("/skin/api/monitor/mode_status/image_to_skin", json={"enabled": False})

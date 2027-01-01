@@ -282,7 +282,7 @@ class Pet(Base):
         CheckConstraint("NOT is_primary OR is_public", name="ck_pet_public_primary"),
         CheckConstraint(
             "(source_type = 'human-edited' AND photo_job_id IS NULL) OR "
-            "(source_type = 'image-to-pet' AND photo_job_id IS NOT NULL AND parent_id IS NULL)",
+            "(source_type IN ('image-to-pet', 'text-to-pet') AND photo_job_id IS NOT NULL AND parent_id IS NULL)",
             name="ck_pet_source",
         ),
         Index("uq_pet_primary_owner", "user_id", unique=True,
@@ -320,6 +320,17 @@ class PetReferenceImage(Base):
 
     pet_id = Column(String(16), ForeignKey("pets.id", ondelete="CASCADE"), primary_key=True)
     jpeg = Column(LargeBinary, nullable=False)
+    # Read-only compatibility for earlier, image-backed text originals.
+    prompt = Column(String(300))
+
+
+class PetTextPrompt(Base):
+    """Opted-in prompt of one original pet. Not part of list queries or receipts."""
+    __tablename__ = "pet_text_prompts"
+    __table_args__ = (CheckConstraint("length(prompt) BETWEEN 1 AND 300", name="ck_pet_text_prompt_length"),)
+
+    pet_id = Column(String(16), ForeignKey("pets.id", ondelete="CASCADE"), primary_key=True)
+    prompt = Column(String(300), nullable=False)
 
 
 class PetLike(Base):
@@ -689,11 +700,15 @@ class PetPhotoJob(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "request_id", name="uq_pet_photo_request"),
         Index("ix_pet_photo_active", "status", "created_at"),
+        CheckConstraint("text_species IN ('dog', 'cat')", name="ck_pet_text_species"),
     )
     id = Column(String(16), primary_key=True, default=generate_base58_id)
     user_id = Column(String(16), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     request_id = Column(String(36), nullable=False)
     license = Column(String(64), nullable=False)
+    # NULL on photo jobs. The receipt only records the choice, never the content.
+    text_species = Column(String(3))
+    retain_generation_details = Column(Boolean, nullable=False, default=False, server_default=false())
     # Only new, explicitly opted-in jobs may create a library item at settlement.
     # Older jobs carry the same visibility preference without permission to publish.
     is_public = Column(Boolean, nullable=True)

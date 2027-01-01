@@ -1988,7 +1988,7 @@ def test_generate_text_to_skin_maintenance_block(mock_is_enabled, client, db):
         "is_public": True,
         "mode": "aigc_text_to_skin",
         "aux_model_version": "z_image",
-        "model_version": "sking_v73_flux_4b_000027000"
+        "model_version": SKING_DDJ_V137
     }
     response = client.post("/skin/api/generate", data={"public_license_consent": "true", **payload})
     assert response.status_code == 403
@@ -2029,7 +2029,7 @@ def test_generate_image_edit_to_skin_maintenance_block(mock_is_enabled, client, 
         "prompt": "edit task",
         "mode": "aigc_image_edit_to_skin",
         "aux_model_version": "flux_4b",
-        "model_version": "sking_v73_flux_4b_000027000"
+        "model_version": SKING_DDJ_V137
     }
     response = client.post(
         "/skin/api/generate",
@@ -2184,3 +2184,74 @@ def test_generation_timing_cache_outage_does_not_block_paid_job(mock_enqueue, ge
     assert db.get(GenerationLog, response.json()["id"]).status == "pending"
     mock_enqueue.assert_called_once()
     assert timing.read(["mine"]) == {}
+
+
+def test_q8_failed_reference_refunds_once_and_late_progress_cannot_revive(client, db, monkeypatch):
+    from routers import generate
+    import json
+    monkeypatch.setattr(generate.settings, "SKIN_Q8_ENABLED", True)
+    monkeypatch.setattr(generate, "ack_result_message", MagicMock())
+    generate.backend_utils.redis_conn.set("config:text_to_skin_enabled", 1)
+    generate.backend_utils.redis_conn.set("config:model_price:z_image", 2)
+    with patch("rq.Queue.enqueue"):
+        response = client.post("/skin/api/generate", data={
+            "mode": "aigc_text_to_skin", "prompt": "robot", "model_version": SKING_DDJ_V137,
+            "aux_model_version": "z_image", "public_license_consent": True,
+        })
+    assert response.status_code == 200
+    log_id = response.json()["id"]
+    assert db.get(User, "test_user_generate").credits == 95
+    for status in ("processing", "failed", "failed", "processing"):
+        assert generate.process_result_message(json.dumps({
+            "status": status, "stage": "text_to_image", "log_id": log_id, "model_version": SKING_DDJ_V137,
+        }))
+    log = db.get(GenerationLog, log_id)
+    assert log.status == "failed" and log.credits_refunded
+    assert db.get(User, "test_user_generate").credits == 100
+    assert sorted(item.amount for item in db.query(CreditLog).all()) == [-5, 5]
+
+
+def test_q8_late_intermediate_only_backfills_its_own_history_asset(client, db, monkeypatch):
+    from conftest import TestingSessionLocal
+    from routers import generate
+    import json
+    monkeypatch.setattr(generate, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(generate, "ack_result_message", MagicMock())
+    mark = MagicMock()
+    monkeypatch.setattr(generate.generation_timing, "mark", mark)
+    monkeypatch.setattr("s3_utils.get_s3_url", lambda key, public: key)
+    db.add(GenerationLog(
+        id="sample", user_id="test_user_generate", mode="aigc_image_edit_to_skin",
+        model_version=SKING_DDJ_V137, aux_model_version="flux_4b", status="success",
+        source="uploads/sample.png", result="generations/sample.png",
+        image_to_skin_edited_result="real_to_render_intermediate/sample.png",
+    ))
+    db.commit()
+    for key in ("image_edit/other.jpg", "image_edit/sample.jpg", "image_edit/sample.jpg"):
+        assert generate.process_result_message(json.dumps({
+            "log_id": "sample", "stage": "image_edit", "status": "processing", "edited_result": key,
+        }))
+    mark.assert_not_called()
+    item, = client.get("/skin/api/history").json()["items"]
+    assert item["model_version"] == "flux_4b + SKING_DDJ_v137"
+    assert item["status"] == "success" and item["result"] == "generations/sample.png"
+    assert item["source"] == "uploads/sample.png"
+    assert item["edited_image_url"] == "image_edit/sample.jpg"
+    assert item["image_to_skin_edited_image_url"] == "real_to_render_intermediate/sample.png"
+
+
+@patch("routers.generate.cancel_generation_jobs")
+def test_q8_delete_withdraws_intermediate_before_its_receipt_arrives(cancel, client, db, withdrawal_storage):
+    db.add(GenerationLog(
+        id="missing", user_id="test_user_generate", mode="aigc_image_edit_to_skin", is_public=True,
+        model_version=SKING_DDJ_V137, aux_model_version="flux_4b", status="processing",
+        source="uploads/missing.webp",
+    ))
+    db.commit()
+    assert client.delete("/skin/api/logs/missing").status_code == 200
+    cancel.assert_called_once_with("missing")
+    storage, cdn = withdrawal_storage
+    assert {call.kwargs["Key"] for call in storage.delete_object.call_args_list} == {
+        "uploads/missing.webp", "image_edit/missing.jpg",
+    }
+    assert "/image_edit/missing.jpg*" in cdn.create_invalidation.call_args.kwargs["InvalidationBatch"]["Paths"]["Items"]

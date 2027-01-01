@@ -13,7 +13,7 @@ import auth
 import licenses
 from config import settings
 from database import get_db
-from models import Pet, PetLike, PetPhotoJob, PetReferenceImage, User
+from models import Pet, PetLike, PetPhotoJob, PetReferenceImage, PetTextPrompt, User
 from pet_config_migration import canonical_config
 from routers import pet_codex
 
@@ -241,15 +241,21 @@ def visible_pet(pet_id, uid):
 @router.get("/{pet_id}")
 def get_pet(pet_id: str, db: Session = Depends(get_db), viewer: User | None = Depends(auth.get_current_user_optional)):
     uid = viewer.id if viewer else None
-    # The photo belongs to the saved pet. A copy can share its job ID without inheriting the image.
-    has_reference = select(PetReferenceImage.pet_id).where(PetReferenceImage.pet_id == Pet.id).exists()
-    row = cards(db, uid).add_columns(has_reference).filter(visible_pet(pet_id, uid)).first()
+    # Only fetch detail metadata, never the JPEG. A copy may share the job ID
+    # but cannot inherit the original pet's prompt or reference.
+    row = (cards(db, uid)
+           .outerjoin(PetReferenceImage, PetReferenceImage.pet_id == Pet.id)
+           .outerjoin(PetTextPrompt, PetTextPrompt.pet_id == Pet.id)
+           .add_columns(PetReferenceImage.pet_id, func.coalesce(PetTextPrompt.prompt, PetReferenceImage.prompt))
+           .filter(visible_pet(pet_id, uid)).first())
     if not row:
         raise HTTPException(404, "pet_unavailable")
-    pet, user, count, liked, parent, has_photo = row
+    pet, user, count, liked, parent, reference_id, prompt = row
     result = describe(pet, user, uid, count, liked, parent)
-    if pet.source_type == "image-to-pet" and has_photo:
+    if pet.source_type == "image-to-pet" and reference_id:
         result["has_reference"] = True
+    if pet.source_type == "text-to-pet" and prompt:
+        result["prompt"] = prompt
     return result
 
 
@@ -305,11 +311,16 @@ def insert_pet(db, owner: User, data: NewPet, code: str, *, pet_id: str | None =
     # Older clients saved publicly without asking about reuse. Only an
     # explicit publication records the separate public license.
     publish = data.is_public and "is_public" in data.model_fields_set
+    source = "human-edited"
+    if data.photo_job_id:
+        text_species = db.query(PetPhotoJob.text_species).filter_by(
+            id=data.photo_job_id, user_id=owner.id).scalar()
+        source = "text-to-pet" if text_species else "image-to-pet"
     pet = Pet(
         id=pet_id, user_id=owner.id, name=data.name, species=data.species,
         config=validate_config(data.species, data.config),
         is_public=data.is_public, published_at=now if data.is_public else None,
-        source_type="image-to-pet" if data.photo_job_id else "human-edited",
+        source_type=source,
         parent_id=data.parent_id, photo_job_id=data.photo_job_id,
         license=code, public_license=licenses.public_license_for(code, publish, consent=publish),
         license_version=licenses.LICENSE_VERSION, license_granted_at=now,
@@ -376,6 +387,7 @@ def delete_pet(pet_id: str, revision: Revision, db: Session = Depends(get_db), u
     db.query(PetLike).filter_by(pet_id=pet.id).delete(synchronize_session=False)
     # SQLite can run without foreign-key actions. Keep private history consistent there too.
     if pet.photo_job_id:
+        db.query(PetTextPrompt).filter_by(pet_id=pet.id).delete(synchronize_session=False)
         db.query(PetReferenceImage).filter_by(pet_id=pet.id).delete(synchronize_session=False)
         db.query(PetPhotoJob).filter_by(saved_pet_id=pet.id).update({PetPhotoJob.saved_pet_id: None})
     db.delete(pet)

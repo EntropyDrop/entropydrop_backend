@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 import models
 from config import settings
+from pipeline_registry import is_q8_generation, q8_intermediate_key
 from s3_utils import s3_client
 
 logger = logging.getLogger(__name__)
@@ -32,10 +33,13 @@ def validate_begin(log):
         if log.withdrawal.get("action") != "delete":
             raise HTTPException(status_code=409, detail="A previous file withdrawal is still pending")
         return None
-    keys = sorted({getattr(log, field) for field in ASSET_FIELDS if getattr(log, field)})
+    keys = {getattr(log, field) for field in ASSET_FIELDS if getattr(log, field)}
+    # The Q8 upload may already exist while its result message is still in Redis.
+    if is_q8_generation(log):
+        keys.add(q8_intermediate_key(log))
     if any(key.startswith(("http:", "https:")) for key in keys):
         raise HTTPException(status_code=409, detail="Legacy external assets require storage migration before withdrawal")
-    return keys
+    return sorted(keys)
 
 
 def begin(db, log):

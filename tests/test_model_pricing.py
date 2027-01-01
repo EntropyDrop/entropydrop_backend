@@ -544,3 +544,120 @@ def test_v137_inherits_skin_prices_until_priced_separately(client, pricing_store
     assert backend_utils.get_model_credit_cost(SKING_DDJ_V137) == 7
     assert backend_utils.get_model_credit_cost(SKING_DDJ_V137, is_pro=True) == 0
     assert backend_utils.get_model_credit_cost(SKING_DDJ_V131) == 5
+
+
+@pytest.mark.parametrize("mode,aux", [
+    ("text_to_skin", "z_image"),
+    ("image_edit_to_skin", "flux_4b"),
+])
+def test_q8_catalog_and_submission_require_both_gates(
+    mode, aux, client, pricing_user, pricing_store, generation_io, monkeypatch
+):
+    key = f"config:{mode}_enabled"
+    fields = {"mode": "aigc_" + mode, "model_version": SKING_DDJ_V137,
+              "aux_model_version": aux, "prompt": "test", "public_license_consent": True}
+    for deployed, flag in ((False, "1"), (True, None), (True, "0")):
+        monkeypatch.setattr(generate.settings, "SKIN_Q8_ENABLED", deployed)
+        if flag is None:
+            pricing_store.delete(key)
+        else:
+            pricing_store.set(key, flag)
+        assert not client.get("/skin/api/models").json()[mode + "_options"]
+        assert client.post("/skin/api/generate", data=fields).status_code == 403
+    monkeypatch.setattr(pricing_store, "get", Mock(side_effect=ConnectionError()))
+    assert not generate.q8_mode_enabled(fields["mode"])
+    assert client.post("/skin/api/generate", data=fields).status_code == 403
+    generation_io.assert_not_called()
+    generate.upload_to_s3.assert_not_called()
+
+
+@pytest.mark.parametrize("mode,aux", [
+    ("text_to_skin", "z_image"),
+    ("image_edit_to_skin", "flux_4b"),
+])
+@pytest.mark.parametrize("tier,option,cost", [("free", "standard", 15), ("pro-plus", "pro", 6)])
+def test_q8_catalog_price_matches_debit_and_enqueue(
+    client, db, pricing_user, pricing_store, monkeypatch, mode, aux, tier, option, cost
+):
+    monkeypatch.setattr(generate.settings, "SKIN_Q8_ENABLED", True)
+    pricing_store.set(f"config:{mode}_enabled", "1")
+    set_membership(db, pricing_user, tier)
+    save_prices(client, pricing_user)
+    save_prices(client, pricing_user, model_name=aux, credits=2, free_credits=3)
+    catalog = client.get("/skin/api/models").json()
+    edit = mode == "image_edit_to_skin"
+    assert catalog["text_to_skin_options" if edit else "image_edit_to_skin_options"] == []
+    selected = next(item for item in catalog[mode + "_options"] if item["pricing_tier"] == option)
+    params = {k: v for k, v in selected.items() if k != "id"}
+    assert params["model_version"] == SKING_DDJ_V137 and params["aux_model_version"] == aux
+    assert client.get("/skin/api/generation_credit_cost", params=params).json()["credits"] == cost
+    queue = Mock()
+    monkeypatch.setattr(generate, "Queue", queue)
+    monkeypatch.setattr(generate, "upload_to_s3", Mock())
+    private = tier == "pro-plus"
+    fields = dict(params, mode="aigc_" + mode, prompt="  astronaut  ", is_public=not private,
+                  public_license_consent=not private, n_step=100, guidance=4)
+    if edit:
+        fields["seed"] = 0
+    response = submit_image(client, **fields) if edit else client.post("/skin/api/generate", data=fields)
+    assert response.status_code == 200, response.text
+    log = db.get(models.GenerationLog, response.json()["id"])
+    assert log.credits_charged == cost and pricing_user.credits == 100 - cost
+    assert db.query(models.CreditLog).one().amount == -cost
+    assert log.n_step is None and log.guidance is None
+    assert 0 <= log.seed < 2**31 and (not edit or log.seed == 0)
+    assert log.source == (f"uploads/{log.id}.png" if edit else None)
+    assert log.provider_submission_state == "not_started" and not log.recoverable
+    assert generate.upload_to_s3.call_count == int(edit)
+    if edit:
+        assert generate.upload_to_s3.call_args.args[2] == (not private)
+    stage = "image_edit" if edit else "text_to_image"
+    prefix = "high_" if private else ""
+    queue.assert_called_once_with(prefix + "queue_" + stage, connection=generate.redis_conn)
+    enqueue = queue.return_value.enqueue
+    enqueue.assert_called_once()
+    assert enqueue.call_args.args == ("q8_tasks.prepare_skin",)
+    opts = enqueue.call_args.kwargs
+    assert opts["args"] == (log.id, not private, fields["mode"], log.source, "astronaut", log.seed,
+                            "queue_real_to_render_v137", generate.real_to_render_task_payload(log))
+    assert opts["job_id"] == f"generation_{log.id}_{stage}"
+    assert opts["on_failure"].func == "q8_tasks.prepare_skin_failure"
+    assert opts["on_stopped"].func == "q8_tasks.prepare_skin_stopped"
+
+
+@pytest.mark.parametrize("change,status", [
+    ({"prompt": "  "}, 400), ({"prompt": "bad\x00input"}, 400), ({"aux_model_version": "flux_4b"}, 400),
+    ({"model_version": SKING_DDJ_V131}, 400), ({"public_license_consent": False}, 400),
+    ({"is_public": False}, 403), ({"pricing_tier": "pro"}, 403),
+    ({"mode": "aigc_image_edit_to_skin", "aux_model_version": "flux_4b"}, 400),
+])
+def test_q8_rejects_bad_input_or_permissions_before_charging(
+    change, status, client, db, pricing_user, pricing_store, monkeypatch, generation_io
+):
+    monkeypatch.setattr(generate.settings, "SKIN_Q8_ENABLED", True)
+    pricing_store.mset({"config:text_to_skin_enabled": 1, "config:image_edit_to_skin_enabled": 1})
+    response = client.post("/skin/api/generate", data={
+        "mode": "aigc_text_to_skin", "model_version": SKING_DDJ_V137, "aux_model_version": "z_image",
+        "prompt": "test", "public_license_consent": True, **change,
+    })
+    assert response.status_code == status
+    assert db.query(models.CreditLog).count() == db.query(models.GenerationLog).count() == 0
+    generation_io.assert_not_called()
+    generate.upload_to_s3.assert_not_called()
+
+
+@pytest.mark.parametrize("model", ["z_image", SKING_DDJ_V137])
+@pytest.mark.parametrize("restriction", ["under_maintenance", "is_pro"])
+def test_q8_standard_tier_cannot_bypass_model_gates(
+    model, restriction, client, db, pricing_user, pricing_store, monkeypatch, generation_io
+):
+    monkeypatch.setattr(generate.settings, "SKIN_Q8_ENABLED", True)
+    pricing_store.set("config:text_to_skin_enabled", 1)
+    save_prices(client, pricing_user, model_name=model, **{restriction: True})
+    response = client.post("/skin/api/generate", data={
+        "mode": "aigc_text_to_skin", "model_version": SKING_DDJ_V137, "aux_model_version": "z_image",
+        "prompt": "test", "public_license_consent": True, "pricing_tier": "standard",
+    })
+    assert response.status_code == 403
+    assert db.query(models.CreditLog).count() == db.query(models.GenerationLog).count() == 0
+    generation_io.assert_not_called()

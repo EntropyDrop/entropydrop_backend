@@ -22,12 +22,16 @@ from generation_priority import STAGE_QUEUES
 from config import settings
 from pipeline_registry import (
     MODEL_PIPELINES,
+    Q8_AUX_MODELS,
+    Q8_STAGES,
     SKING_DDJ_V137,
     SKIN_QUEUE_NAMES,
     skin_queues,
     SKING_DDJ_MODEL_PREFIX,
     get_pipeline,
     is_sking_ddj_model,
+    is_q8_generation,
+    q8_intermediate_key,
 )
 from redis import Redis
 from rq import Queue, Retry
@@ -50,8 +54,7 @@ ACTIVE_GENERATION_STATUSES = ["pending", "processing", "pending_skin", "processi
 RECOVERABLE_GENERATION_STATUSES = ACTIVE_GENERATION_STATUSES
 SECOND_STAGE_STATUSES = {"pending_skin", "processing_skin"}
 TWO_STAGE_GENERATION_MODES = {
-    "aigc_text_to_skin",
-    "aigc_image_edit_to_skin",
+    *Q8_AUX_MODELS,
     "aigc_image_to_skin",
 }
 LEGACY_SKIN_MODEL_VERSION = "sking_v73_flux_4b_000027000"
@@ -196,7 +199,13 @@ def uses_real_to_render_pipeline(log: models.GenerationLog) -> bool:
     return (
         log.mode == "aigc_image_to_skin"
         and is_sking_ddj_model(log.model_version)
-    )
+    ) or is_q8_generation(log)
+
+
+def render_source(log: models.GenerationLog, content_type: str) -> tuple[str | None, str]:
+    if is_q8_generation(log):
+        return log.edited_result, "image/jpeg"
+    return log.source, content_type
 
 
 def sking_ddj_model_filter():
@@ -282,12 +291,11 @@ def enqueue_real_to_render_task(
             f"Generation {log.id} is not a SKING_DDJ "
             "image-to-skin task"
         )
-    if not log.source:
+    source, content_type = render_source(log, content_type)
+    if not source:
         raise ValueError(
             f"Cannot enqueue real_to_render for {log.id}: missing source image"
         )
-
-    pipeline = get_pipeline(log.model_version)
 
     prefix = generation_queue_prefix(log, is_pro_active)
     render_queue, _ = skin_queues(log.model_version)
@@ -297,7 +305,7 @@ def enqueue_real_to_render_task(
         args=(
             log.id,
             log.is_public,
-            log.source,
+            source,
             content_type,
             prefix,
             log.model_version,
@@ -328,7 +336,7 @@ def enqueue_real_to_render_resume_task(
         raise ValueError(
             f"Cannot resume real_to_render for {log.id}: missing provider task id"
         )
-    pipeline = get_pipeline(log.model_version)
+    source, content_type = render_source(log, "image/png")
     prefix = generation_queue_prefix(log, is_pro_active)
     render_queue, _ = skin_queues(log.model_version)
     queue = Queue(prefix + render_queue, connection=redis_conn)
@@ -337,8 +345,8 @@ def enqueue_real_to_render_resume_task(
         args=(
             log.id,
             log.is_public,
-            log.source or "",
-            "image/png",
+            source or "",
+            content_type,
             prefix,
             log.provider_task_id,
             log.model_version,
@@ -405,6 +413,25 @@ def enqueue_render_to_uv_task(
 
 def enqueue_generation_task(log: models.GenerationLog, is_pro_active: bool, content_type: str = "image/png"):
     prefix = generation_queue_prefix(log, is_pro_active)
+
+    if is_q8_generation(log) and not log.edited_result:
+        stage = Q8_STAGES[log.mode]
+        if not log.prompt or not log.prompt.strip() or (stage == "image_edit" and not log.source):
+            raise ValueError(f"Missing Q8 input for {log.id}")
+        render_queue, _ = skin_queues(log.model_version)
+        queue = Queue(prefix + STAGE_QUEUES[stage], connection=redis_conn)
+        return queue.enqueue(
+            "q8_tasks.prepare_skin",
+            args=(log.id, log.is_public, log.mode, log.source, log.prompt, log.seed,
+                  render_queue, real_to_render_task_payload(log)),
+            description=f"Q8 {stage} {log.id}",
+            job_id=make_generation_job_id(log.id, stage),
+            job_timeout=600,
+            on_failure=Callback("q8_tasks.prepare_skin_failure", timeout=20),
+            on_stopped=Callback("q8_tasks.prepare_skin_stopped", timeout=20),
+            result_ttl=10,
+            failure_ttl=10,
+        )
 
     if is_sking_ddj_model(log.model_version):
         return enqueue_real_to_render_task(
@@ -482,7 +509,9 @@ def get_queue_position(db: Session, log_id: str) -> int:
     log = db.query(models.GenerationLog).filter(models.GenerationLog.id == log_id).first()
     if not log or log.status not in ACTIVE_GENERATION_STATUSES:
         return 0
-    if uses_real_to_render_pipeline(log):
+    if uses_real_to_render_pipeline(log) and (
+        not is_q8_generation(log) or log.edited_result or log.provider_task_id or log.status in SECOND_STAGE_STATUSES
+    ):
         try:
             render_queue, uv_queue = skin_queues(log.model_version)
             # One Redis snapshot counts queued stage-2 UV work ahead of queued
@@ -539,18 +568,22 @@ def display_log_name(log):
         return log.prompt[:100]
     return "Untitled"
 
-ALLOWED_MODES = {"aigc_image_to_skin", "aigc_text_to_skin", "aigc_image_edit_to_skin"}
+ALLOWED_MODES = TWO_STAGE_GENERATION_MODES
 
 # Retain v131 in the registry for history, recovery and UV, never for new purchases.
 AVAILABLE_IMAGE_TO_SKIN_MODELS = [SKING_DDJ_V137]
 
-AVAILABlE_TEXT_TO_IMAGE_MODELS = [
-    'z_image'
-]
+AVAILABlE_TEXT_TO_IMAGE_MODELS = [Q8_AUX_MODELS["aigc_text_to_skin"]]
 
-AVAILABLE_IMAGE_EDIT_MODELS = [
-    'flux_4b'
-]
+AVAILABLE_IMAGE_EDIT_MODELS = [Q8_AUX_MODELS["aigc_image_edit_to_skin"]]
+
+
+def q8_mode_enabled(mode: str) -> bool:
+    if mode == "aigc_text_to_skin":
+        return backend_utils.is_text_to_skin_enabled()
+    if mode == "aigc_image_edit_to_skin":
+        return backend_utils.is_image_edit_to_skin_enabled()
+    return False
 
 
 def get_model_pricing_tiers(model_version: str, aux_model_version: str | None = None) -> list[str]:
@@ -564,10 +597,15 @@ def get_model_pricing_tiers(model_version: str, aux_model_version: str | None = 
 
 def generation_model_pricing(model_version, aux_model_version, is_pro, pricing_tier=None):
     if pricing_tier is not None:
-        available = (
-            model_version == LEGACY_SKIN_MODEL_VERSION
-            and aux_model_version in AVAILABlE_TEXT_TO_IMAGE_MODELS + AVAILABLE_IMAGE_EDIT_MODELS
-        ) if aux_model_version else model_version in AVAILABLE_IMAGE_TO_SKIN_MODELS
+        if not aux_model_version:
+            available = model_version in AVAILABLE_IMAGE_TO_SKIN_MODELS
+        elif model_version == LEGACY_SKIN_MODEL_VERSION:
+            available = aux_model_version in AVAILABlE_TEXT_TO_IMAGE_MODELS + AVAILABLE_IMAGE_EDIT_MODELS
+        else:
+            available = model_version == SKING_DDJ_V137 and any(
+                aux_model_version == aux and q8_mode_enabled(mode)
+                for mode, aux in Q8_AUX_MODELS.items()
+            )
         if pricing_tier not in ("pro", "standard") or not available:
             raise HTTPException(status_code=400, detail="Invalid pricing option for this model")
         # Open tabs may still send an explicit tier after the prices become equal.
@@ -617,9 +655,10 @@ async def get_models(current_user: models.User = Depends(auth.get_current_user))
         "image_edit_models": edit_models,
         "image_to_skin_models": image_models,
         "image_to_skin_options": generation_model_options(image_models),
-        # Retired v73 combinations have no live skin worker.
-        "text_to_skin_options": [],
-        "image_edit_to_skin_options": [],
+        "text_to_skin_options": generation_model_options([SKING_DDJ_V137], text_models)
+        if backend_utils.is_text_to_skin_enabled() else [],
+        "image_edit_to_skin_options": generation_model_options([SKING_DDJ_V137], edit_models)
+        if backend_utils.is_image_edit_to_skin_enabled() else [],
     }
 
 
@@ -821,12 +860,8 @@ async def generate_image(
     if mode not in ALLOWED_MODES:
         raise HTTPException(status_code=400, detail=f"Invalid mode. Allowed: {', '.join(ALLOWED_MODES)}")
 
-    if mode == "aigc_text_to_skin" and not backend_utils.is_text_to_skin_enabled():
-        raise HTTPException(status_code=403, detail="Text to skin generation is temporarily under maintenance.")
     if mode == "aigc_image_to_skin" and not backend_utils.is_image_to_skin_enabled():
         raise HTTPException(status_code=403, detail="Image to skin generation is temporarily under maintenance.")
-    if mode == "aigc_image_edit_to_skin" and not backend_utils.is_image_edit_to_skin_enabled():
-        raise HTTPException(status_code=403, detail="Image edit to skin generation is temporarily under maintenance.")
 
     aux = aux_model_version if aux_model_version else None
 
@@ -834,7 +869,7 @@ async def generate_image(
     if mode == "aigc_image_to_skin":
         allowed_combinations = {(None, skin) for skin in AVAILABLE_IMAGE_TO_SKIN_MODELS}
     else:
-        allowed_combinations = set()
+        allowed_combinations = {(Q8_AUX_MODELS[mode], SKING_DDJ_V137)}
 
     if (aux, model_version) not in allowed_combinations:
         raise HTTPException(
@@ -842,7 +877,18 @@ async def generate_image(
             detail=f"Invalid model version combination: aux_model_version='{aux}', model_version='{model_version}' for mode '{mode}'."
         )
 
-    version = f"{aux_model_version} + {model_version}" if aux_model_version else model_version
+    if mode in Q8_AUX_MODELS:
+        if not q8_mode_enabled(mode):
+            name = "Text" if mode == "aigc_text_to_skin" else "Image edit"
+            raise HTTPException(status_code=403, detail=f"{name} to skin generation is temporarily under maintenance.")
+        prompt = (prompt or "").strip()
+        if not prompt or "\x00" in prompt:
+            raise HTTPException(status_code=400, detail="A non-empty prompt is required for this mode")
+        if mode == "aigc_text_to_skin" and (file is not None or parent):
+            raise HTTPException(status_code=400, detail="Text to skin does not accept a reference image")
+        # Keep replays deterministic even for clients that do not send a seed.
+        if seed is None:
+            seed = random.randrange(1 << 31)
         
     parent_log = None
     if parent:
@@ -913,12 +959,16 @@ async def generate_image(
         )
 
     # Validation and Defaults BEFORE file I/O, S3 upload, or acquiring the user DB row lock.
-    if guidance is None:
-        guidance = 4.0
-    if not (0.1 <= guidance <= 15.0):
-        raise HTTPException(status_code=400, detail="Guidance must be between 0.1 and 15.0")
-    if n_step is not None and not (20 <= n_step <= 120):
-        raise HTTPException(status_code=400, detail="n_step must be between 20 and 120")
+    if mode in Q8_AUX_MODELS:
+        # Older clients send generic diffusion controls. The Q8 workers use fixed presets.
+        guidance = n_step = None
+    else:
+        if guidance is None:
+            guidance = 4.0
+        if not (0.1 <= guidance <= 15.0):
+            raise HTTPException(status_code=400, detail="Guidance must be between 0.1 and 15.0")
+        if n_step is not None and not (20 <= n_step <= 120):
+            raise HTTPException(status_code=400, detail="n_step must be between 20 and 120")
 
     requires_file = mode in {"aigc_image_to_skin", "aigc_image_edit_to_skin"}
     if requires_file and file is None:
@@ -1266,6 +1316,25 @@ def apply_generation_result_update(log: models.GenerationLog, data: dict) -> boo
     ):
         return False
 
+    # The DS and render workers share the result stream. A listener retry may
+    # deliver the intermediate after a render, or a stale failure after handoff.
+    if is_q8_generation(log) and data.get("stage") in Q8_STAGES.values():
+        stage = Q8_STAGES[log.mode]
+        if (data["stage"] != stage or log.credits_refunded or log.withdrawal
+                or log.is_deleted or log.status in {"deleted", "failed"}):
+            return False
+        if data.get("status") == "processing" and data.get("edited_result"):
+            key = q8_intermediate_key(log)
+            if data["edited_result"] != key or log.edited_result:
+                return False
+            log.edited_result = key
+            if log.status == "pending":
+                log.status = "processing"
+            return True
+        if (log.edited_result or log.provider_task_id or log.provider_submission_state not in (None, "not_started")
+                or data.get("status") not in {"processing", "failed"}):
+            return False
+
     if not should_apply_generation_status(log, data):
         return False
 
@@ -1403,6 +1472,7 @@ def process_result_message(raw_message) -> bool:
         if log:
             previous_status = log.status
             updated = apply_generation_result_update(log, data)
+            applied_status = log.status
             refunded = (
                 refund_generation_credits(db, log)
                 if updated and status == "failed" and not log.recoverable
@@ -1410,9 +1480,9 @@ def process_result_message(raw_message) -> bool:
             )
             db.commit()
             if updated:
-                if status != previous_status:
-                    generation_timing.mark(log_id, status)
-                print(f"[*] Task {log_id} status updated to {status}")
+                if applied_status != previous_status:
+                    generation_timing.mark(log_id, applied_status)
+                print(f"[*] Task {log_id} status updated to {applied_status}")
                 if refunded:
                     print(f"[*] Task {log_id} refunded {refunded} credits")
             else:
@@ -2255,6 +2325,23 @@ def _is_generation_cancelled_in_redis(log_id: str) -> bool:
     return bool(redis_conn.get(generation_cancellation_key(log_id)))
 
 
+def _recover_q8_receipt(db: Session, log: models.GenerationLog) -> bool:
+    """Recover a missing DS receipt. Return True if no queue submission is needed."""
+    # The worker writes this seven-day marker in the same Redis transaction as
+    # the result message and render enqueue. Replaying DS after that is a no-op.
+    done = redis_conn.get(f"generation:q8:done:{log.id}")
+    if done == b"sent":
+        log.edited_result = q8_intermediate_key(log)
+        if log.status == "pending":
+            log.status = "processing"
+    elif done == b"failed" and apply_generation_result_update(log, {
+        "stage": Q8_STAGES[log.mode], "status": "failed", "error_msg": "Q8 reference generation failed",
+    }):
+        refund_generation_credits(db, log)
+        return True
+    return False
+
+
 def re_enqueue_if_missing():
     import datetime
     from rq.job import Job
@@ -2266,14 +2353,22 @@ def re_enqueue_if_missing():
             datetime.datetime.now(datetime.timezone.utc)
             - datetime.timedelta(seconds=GENERATION_RECOVERY_MIN_AGE_SECONDS)
         )
+        render_pipeline = or_(
+            and_(sking_ddj_model_filter(), models.GenerationLog.mode == "aigc_image_to_skin"),
+            and_(
+                models.GenerationLog.model_version == SKING_DDJ_V137,
+                or_(*(
+                    and_(models.GenerationLog.mode == mode, models.GenerationLog.aux_model_version == aux)
+                    for mode, aux in Q8_AUX_MODELS.items()
+                )),
+            ),
+        )
         sking_ddj_second_stage = and_(
-            sking_ddj_model_filter(),
-            models.GenerationLog.mode == "aigc_image_to_skin",
+            render_pipeline,
             models.GenerationLog.status.in_(SECOND_STAGE_STATUSES),
         )
         sking_ddj_pending_stage_one = and_(
-            sking_ddj_model_filter(),
-            models.GenerationLog.mode == "aigc_image_to_skin",
+            render_pipeline,
             models.GenerationLog.status.in_({"pending", "processing"}),
             models.GenerationLog.provider_task_id.is_(None),
             or_(
@@ -2285,8 +2380,7 @@ def re_enqueue_if_missing():
             models.GenerationLog.result.is_(None),
         )
         sking_ddj_accepted_stage_one = and_(
-            sking_ddj_model_filter(),
-            models.GenerationLog.mode == "aigc_image_to_skin",
+            render_pipeline,
             models.GenerationLog.status.in_({"pending", "processing"}),
             models.GenerationLog.provider_task_id.is_not(None),
             models.GenerationLog.image_to_skin_edited_result.is_(None),
@@ -2357,14 +2451,17 @@ def re_enqueue_if_missing():
                 if _is_generation_cancelled_in_redis(log.id):
                     db.rollback()
                     continue
+                if is_q8_generation(log) and not log.edited_result and _recover_q8_receipt(db, log):
+                    db.commit()
+                    continue
 
                 print(f"[*] Task {log.id} missing from Redis. Re-enqueueing...")
                 user = db.query(models.User).filter(models.User.id == log.user_id).first()
 
                 reused_job = False
                 if (
-                    is_sking_ddj_model(log.model_version)
-                    and log.mode == "aigc_image_to_skin"
+                    uses_real_to_render_pipeline(log)
+                    and (not is_q8_generation(log) or log.edited_result)
                     and log.status in {"pending", "processing"}
                     and not log.provider_task_id
                     and not log.image_to_skin_edited_result

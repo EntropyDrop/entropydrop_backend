@@ -1102,3 +1102,79 @@ def test_stripe_long_references_survive_migration_and_protect_downgrade(postgres
     with Session(engine) as db:
         assert db.query(models.Order).one().stripe_payment_intent_id == intent_id
         assert db.query(models.CreditLog).one().idempotency_key == "stripe_credit:" + sid
+
+
+@pytest.mark.parametrize("succeeds,retain", [(True, False), (True, True), (False, True)])
+def test_text_pet_migration_and_same_request_concurrency(postgres, monkeypatch, succeeds, retain):
+    """Real row locks protect the charge, refund and library insert across modes."""
+    from unittest.mock import Mock
+    import pet_photo
+    from test_pets import DOG
+
+    engine, url = postgres
+    migrate(url, "upgrade", "9ac0b43d7e61")
+    migrate(url, "upgrade", "head")
+    migrate(url, "downgrade", "9ac0b43d7e61")
+    migrate(url, "upgrade", "head")
+    with Session(engine) as db:
+        db.add(models.User(id="caller", email="caller@example.invalid", credits=5))
+        db.commit()
+    monkeypatch.setattr(pet_photo.settings, "PET_TEXT_ENABLED", True)
+    monkeypatch.setattr(pet_photo, "connection", Mock())
+    monkeypatch.setattr(pet_photo, "_text_queue", Mock())
+    monkeypatch.setattr(pet_photo.Worker, "all", Mock(return_value=[object()]))
+    monkeypatch.setattr(pet_photo.connection, "eval", Mock(return_value=0))
+    monkeypatch.setattr(pet_photo, "_enqueue_text", Mock())
+    request_id = uuid4()
+
+    def race(callback):
+        barrier = threading.Barrier(5)
+
+        def run(_):
+            with Session(engine) as db:
+                owner = db.get(models.User, "caller")
+                barrier.wait(timeout=10)
+                return callback(db, owner)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            return list(pool.map(run, range(5)))
+
+    prompt = "Corgi with white socks"
+    receipts = race(lambda db, owner: pet_photo.create_text_job(
+        request_id, "dog", prompt, True, True, db, owner, retain_generation_details=retain))
+    pet_photo._enqueue_text.assert_called_once()
+    assert len({receipt["id"] for receipt in receipts}) == 1
+    if retain:
+        with pytest.raises(AssertionError, match="jobs are in flight"):
+            migrate(url, "downgrade", "ebd4c1a79302")
+    pet_photo.connection.get.return_value = prompt.encode()
+    task = Mock()
+    task.get_status.return_value = "finished"
+    task.return_value.return_value = {"species": "dog", "config": DOG} if succeeds else {"error": "pet_species_mismatch"}
+    monkeypatch.setattr(pet_photo.Job, "fetch", Mock(return_value=task))
+    monkeypatch.setattr(pet_photo.settings, "PET_TEXT_ENABLED", False)
+    results = race(lambda db, owner: pet_photo.photo_job_status(request_id, db, owner))
+    assert len({result["status"] for result in results}) == 1
+    with Session(engine) as db:
+        job = db.query(models.PetPhotoJob).one()
+        assert job.text_species == "dog" and job.retain_generation_details is retain
+        assert db.query(models.PetReferenceImage).count() == 0
+        if succeeds and retain:
+            details = db.query(models.PetTextPrompt).one()
+            assert details.prompt == prompt and details.pet_id == job.saved_pet_id
+            pet_photo.connection.get.assert_called_once_with(pet_photo.TEXT_PROMPT_PREFIX + job.id)
+        else:
+            assert db.query(models.PetTextPrompt).count() == 0
+            pet_photo.connection.get.assert_not_called()
+        if succeeds:
+            assert db.query(models.Pet).one().source_type == "text-to-pet"
+            assert all(item["status"] == "completed" for item in results)
+            assert db.query(models.CreditLog).one().amount == -5
+            assert db.get(models.User, "caller").credits == 0
+        else:
+            assert db.query(models.Pet).count() == 0
+            assert all(item["credits_refunded"] for item in results)
+            assert sorted(log.amount for log in db.query(models.CreditLog)) == [-5, 5]
+            assert db.get(models.User, "caller").credits == 5
+    with pytest.raises(AssertionError, match="Text pet history exists"):
+        migrate(url, "downgrade", "9ac0b43d7e61")
