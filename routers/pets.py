@@ -389,7 +389,11 @@ def delete_pet(pet_id: str, revision: Revision, db: Session = Depends(get_db), u
     if pet.photo_job_id:
         db.query(PetTextPrompt).filter_by(pet_id=pet.id).delete(synchronize_session=False)
         db.query(PetReferenceImage).filter_by(pet_id=pet.id).delete(synchronize_session=False)
-        db.query(PetPhotoJob).filter_by(saved_pet_id=pet.id).update({PetPhotoJob.saved_pet_id: None})
+        # Copies can share photo_job_id. Only deleting the auto-saved original
+        # clears the design. Keep the receipt to prevent a second debit on retry.
+        db.query(PetPhotoJob).filter_by(user_id=pet.user_id, saved_pet_id=pet.id, auto_save=True).update(
+            {PetPhotoJob.saved_pet_id: None, PetPhotoJob.result: None}
+        )
     db.delete(pet)
     db.commit()
 

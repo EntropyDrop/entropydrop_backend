@@ -339,6 +339,15 @@ history return the original `is_public` and the automatically saved `saved_pet_i
 The ID is null for previews, unfinished or failed jobs, and after deletion.
 Use the pet endpoint for the current design and visibility after edits.
 
+Deleting an auto-saved photo or text pet removes its design from generation
+history and clears the receipt's result together with the original pet, prompt
+and reference image. Status checks and repeated submissions with the same UUID
+return the original completed receipt with `deleted: true`, `saved_pet_id: null`
+and `result: null`. Clear pending UI state on this response. The original debit
+stands and the receipt cannot create another copy. Existing copies remain
+independent. Deleting a copy leaves the original and its history intact.
+Preview-only photo receipts remain available for manual saves.
+
 Failed receipts include `error` and `credits_refunded`. Show the refund confirmation
 only when the flag is true. The worker and both settlement paths use these codes.
 
@@ -365,7 +374,7 @@ or missing worker returns 503.
 GET `/api/pets/photo-jobs` returns the signed-in account's 12 most recent completed
 designs in `items`, sorted by `created_at` and then `id`, both descending. Each entry
 contains the receipt `id`, UTC `created_at`, `is_public`, `saved_pet_id`, `license.code`, `result.species` and
-`result.config`. The private, uncached history skips refunded or invalid results.
+`result.config`. The private, uncached history skips deleted, refunded and invalid results.
 Opening a previous result neither contacts the generation queue nor costs credits.
 
 Run `python scripts/check_pet_photo.py --offline` with the sibling frontend and Chrome

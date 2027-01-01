@@ -495,7 +495,8 @@ def test_reference_visibility_and_removal(client, db, login, queue, sweep, publi
     assert client.delete(path + "?revision=2").status_code == 204
     assert db.query(PetReferenceImage).count() == 0
     assert client.get(path + "/reference").status_code == 404
-    assert client.get(URL).json()["items"][0]["saved_pet_id"] is None
+    assert not client.get(URL).json()["items"]
+    assert db.get(PetPhotoJob, job["id"]).result is None
 
 
 @pytest.fixture
@@ -549,7 +550,10 @@ def test_copy_does_not_inherit_the_original_photo(client, db, existing_photo):
         path = "/api/pets/" + copy.json()["id"]
         assert "has_reference" not in client.get(path).json()
         assert client.get(path + "/reference").status_code == 404
+        assert client.delete(path + "?revision=1").status_code == 204
     assert client.get(existing_photo + "/reference").content == b"existing photo"
+    [original] = client.get(URL).json()["items"]
+    assert original["saved_pet_id"] == job.saved_pet_id and original["result"]["config"] == CAT
 
 
 def test_reference_requires_auto_save_and_is_discarded_on_failure(client, db, queue, sweep):
@@ -582,11 +586,34 @@ def test_background_auto_save_without_polling_respects_later_edits_and_deletion(
     sweep()
     done = status(client, job).json()
     assert done["status"] == "completed" and done["saved_pet_id"] is None
+    assert done["deleted"] and done["result"] is None and not done["credits_refunded"]
     assert submit(client, job["request_id"], auto_save=True, is_public=True).json() == done
-    [item] = client.get(URL).json()["items"]
-    assert item["saved_pet_id"] is None and item["result"]["config"] == CAT
+    assert client.get(URL).json()["items"] == []
+    assert db.query(PetPhotoJob).filter(PetPhotoJob.result.is_(None)).one().id == job["id"]
+    assert client.post("/api/pets", json={**payload(), "photo_job_id": job["id"]}).status_code == 422
     assert db.query(Pet).count() == 0 and db.query(CreditLog).one().amount == -5
     queue.redis.pipeline.assert_called_once()
+
+
+def test_old_deleted_auto_save_is_hidden_without_affecting_previews(client, db, queue):
+    design = {"species": "cat", "config": CAT}
+    for name in ("preview", "deleted"):
+        db.add(PetPhotoJob(id=name, user_id="A", request_id=str(uuid4()), status="completed",
+                           license=licenses.LICENSE_CC_BY_NC_4, auto_save=name == "deleted",
+                           credits_charged=5, pro_priority=False, result=design))
+    db.commit()
+    [preview] = client.get(URL).json()["items"]
+    assert preview["id"] == "preview" and preview["result"] == design
+    request_id = db.get(PetPhotoJob, "deleted").request_id
+    old = status(client, {"request_id": request_id}).json()
+    assert old["deleted"] and old["result"] is None and old["status"] == "completed"
+    assert submit(client, request_id).json() == old
+    assert client.post("/api/pets", json={**payload(), "photo_job_id": "deleted"}).status_code == 422
+    saved = client.post("/api/pets", json={**payload(), "photo_job_id": "preview"})
+    assert saved.status_code == 201
+    assert client.delete("/api/pets/" + saved.json()["id"] + "?revision=1").status_code == 204
+    assert client.get(URL).json()["items"] == [preview]
+    assert not db.query(CreditLog).count() and not queue.redis.mock_calls
 
 
 @pytest.mark.parametrize("reason", ["pet_limit", "pet_private_pro_required", "account_unavailable"])

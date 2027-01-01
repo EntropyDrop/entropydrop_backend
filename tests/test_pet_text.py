@@ -263,10 +263,20 @@ def test_text_details_stay_on_original_pet_and_follow_visibility(client, db, tex
     queue.owner.deletion_frozen_at = None
     db.commit()
     verify_access("A", True)
+    assert client.delete(path + "?revision=2").status_code == 409
+    assert client.get(URL).json()["items"][0]["saved_pet_id"] == pet.id
     assert client.delete(path + "?revision=3").status_code == 204
     verify_access("A", False)
     assert not db.query(PetReferenceImage).count() and not db.query(PetTextPrompt).count()
-    assert client.get(URL).json()["items"][0]["saved_pet_id"] is None
+    assert not client.get(URL).json()["items"]
+    assert row.result is None and row.saved_pet_id is None
+    assert client.get(other).status_code == 200 and db.query(Pet).count() == 2
+    deleted = status(client, receipt).json()
+    assert deleted["status"] == "completed" and deleted["deleted"] and deleted["result"] is None
+    assert request(client, **args).json() == deleted
+    assert client.post("/api/pets", json={**payload(), "photo_job_id": row.id}).status_code == 422
+    assert db.query(CreditLog).one().amount == -5 and not row.credits_refunded
+    queue.redis.pipeline.assert_called_once()
 
 
 @pytest.mark.parametrize("raw", [None, bytes([255]), b" ", b"cat" * 101, b"bad\0input"])

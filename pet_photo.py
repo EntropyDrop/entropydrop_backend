@@ -70,9 +70,17 @@ def require_memory_only():
         raise RedisError("Pet photo Redis must disable RDB and AOF")
 
 
+def _deleted_result(job):
+    # A successful auto-save always commits the original pet and receipt together.
+    # Earlier deletes nulled only the link. Preview-only jobs never had a link.
+    return job.status == "completed" and job.auto_save and job.saved_pet_id is None
+
+
 def photo_license_for_save(db, user, job_id, species):
-    job = db.query(PetPhotoJob).filter_by(id=job_id, user_id=user.id, status="completed").first()
-    design = _validated_result(job.result) if job else None
+    # Serialize a copy with deletion of the original receipt's design.
+    job = (db.query(PetPhotoJob).filter_by(id=job_id, user_id=user.id, status="completed")
+           .with_for_update().populate_existing().first())
+    design = _validated_result(job.result) if job and not _deleted_result(job) else None
     if not design or job.credits_refunded or design["species"] != species:
         raise HTTPException(422, "invalid_photo_job")
     return job.license
@@ -308,6 +316,7 @@ def _source(job):
 
 def _describe(job):
     ahead = 0
+    deleted = _deleted_result(job)
     if job.status == "pending":
         try:
             group = text_worker.QUEUE if job.text_species else QUEUE
@@ -319,7 +328,8 @@ def _describe(job):
             "queue_position": ahead, "credits_charged": job.credits_charged,
             "credits_refunded": job.credits_refunded, "license": {"code": job.license},
             "is_public": job.is_public, "saved_pet_id": job.saved_pet_id,
-            "result": _validated_result(job.result), "error": job.error}
+            "result": None if deleted else _validated_result(job.result), "error": job.error,
+            **({"deleted": True} if deleted else {})}
 
 
 @router.post("/photo-jobs", status_code=202)
@@ -443,6 +453,7 @@ def recent_photo_jobs(db: Session = Depends(get_db), user: User = Depends(auth.g
                     PetPhotoJob.text_species).filter(
         PetPhotoJob.user_id == user.id, PetPhotoJob.status == "completed",
         PetPhotoJob.credits_refunded.is_(False), PetPhotoJob.result.is_not(None),
+        PetPhotoJob.auto_save.is_(False) | PetPhotoJob.saved_pet_id.is_not(None),
     ).order_by(PetPhotoJob.created_at.desc(), PetPhotoJob.id.desc())
     items = []
     for job in jobs.yield_per(HISTORY_LIMIT):
